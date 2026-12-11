@@ -880,6 +880,18 @@
       "comment": "The purest animator test the app has. login.rs's entire Scene is {spin_ms, qr_tex} and the module contains ZERO springs, so every pixel is static except a phase-driven spinner that ui::idle cannot see structurally — before Spinner::draw was made to report, this screen drew a STOPPED spinner at 0.5 presents/s. fps_floor 30 asserts it still animates; loop_floor 30 asserts the loop is alive. plxnative-login is not in the DIAG list (app.rs), so it suppresses the boot picker on its own and no token is needed — this screen is where a user with no session lands."
     },
     {
+      "name": "server-setup",
+      "tier": "ui",
+      "route": "server-setup",
+      "loop_floor": 30,
+      "run_secs": 8,
+      "warmup_s": 1,
+      "triggers": {
+        "plxnative-serversetup": true
+      },
+      "comment": "The tokenless local Plex server setup screen. The explicit trigger avoids account sign-in and network discovery, so this grades a live, idle setup surface only."
+    },
+    {
       "name": "detail-transition",
       "tier": "ui",
       "route": "detail",

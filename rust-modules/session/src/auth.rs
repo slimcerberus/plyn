@@ -47,6 +47,9 @@ pub fn run_session_work(key: owner::SessionWorkKey,
     }
     let epoch = key.epoch;
     match input {
+        owner::SessionWork::LocalDiscovery { primary, expected } => {
+            local_server_worker(epoch, primary, expected, output);
+        }
         owner::SessionWork::Login { client_id } => login_worker_with_output(epoch, client_id, &ask, output),
         owner::SessionWork::Rediscover { client_id, account_token } =>
             rediscovery_worker_with_output(client_id, account_token, epoch, &ask, output),
@@ -64,6 +67,191 @@ pub fn run_session_work(key: owner::SessionWorkKey,
                 |ac, remaining| ac.resources_with(account_timeouts(remaining)),
                 |resource, household| probe_profile_resource_live(resource, household, &ask));
         }
+    }
+}
+
+fn local_server_worker(
+    epoch: u64,
+    primary: ServerRef,
+    expected: owner::Identity,
+    output: &dyn owner::ObservationSink,
+) {
+    let expected = SessionIdentity {
+        client_id: expected.client_id,
+        account_token: expected.account_token,
+        profile_uuid: expected.profile_uuid,
+    };
+    let fail = |message: &'static str| {
+        output.terminal(AuthProgress::LocalServer(LocalServerProgress {
+            epoch,
+            expected: expected.clone(),
+            server: None,
+            message: message.to_owned(),
+        }));
+    };
+    let Some(candidate) = (if primary.origin_url.is_empty() {
+        discover_local_gdm(&primary, &|| output.live())
+    } else {
+        Some(primary)
+    }) else {
+        if output.live() {
+            fail(plx_os::i18n::msg::browse_server_setup_not_found());
+        }
+        return;
+    };
+    if !output.live() {
+        return;
+    }
+    let origin = candidate.origin();
+    if !session::anonymous_local_origin(&origin) {
+        fail(plx_os::i18n::msg::browse_server_setup_invalid_address());
+        return;
+    }
+    let reply = get_identity(&origin, candidate.resolve_pin().as_ref(), Duration::from_secs(5));
+    let ProbeReply::Answered { status, body, .. } = reply else {
+        if output.live() {
+            fail(plx_os::i18n::msg::browse_server_setup_not_found());
+        }
+        return;
+    };
+    if !(200..300).contains(&status) {
+        fail(plx_os::i18n::msg::browse_server_setup_not_found());
+        return;
+    }
+    let Some(machine_id) = machine_id_in(&body).filter(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    }) else {
+        fail(plx_os::i18n::msg::browse_server_setup_not_pms());
+        return;
+    };
+    if !candidate.machine_id.is_empty() && candidate.machine_id != machine_id {
+        fail(plx_os::i18n::msg::browse_server_setup_not_pms());
+        return;
+    }
+    let name = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("MediaContainer")
+                .and_then(|container| container.get("friendlyName"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            if candidate.name.is_empty() {
+                "Plex Media Server".to_owned()
+            } else {
+                candidate.name.clone()
+            }
+        });
+    let server = ServerRef {
+        name: name.chars().take(80).collect(),
+        machine_id,
+        address: origin.host().to_owned(),
+        port: i64::from(origin.port()),
+        token: String::new(),
+        tier: Some(probe::Location::Local),
+        origin_url: origin.base(),
+        ..Default::default()
+    };
+    if output.live() {
+        output.terminal(AuthProgress::LocalServer(LocalServerProgress {
+            epoch,
+            expected,
+            server: Some(server),
+            message: String::new(),
+        }));
+    }
+}
+
+fn discover_local_gdm(
+    primary: &ServerRef,
+    live: &dyn Fn() -> bool,
+) -> Option<ServerRef> {
+    ports::discover_local_gdm(primary, live)
+}
+
+fn parse_local_gdm(bytes: &[u8], peer: std::net::IpAddr, primary: &ServerRef) -> Option<ServerRef> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if !matches!(
+        text.lines().next()?.trim(),
+        "HTTP/1.0 200 OK" | "HTTP/1.1 200 OK"
+    ) {
+        return None;
+    }
+    let header = |name: &str| {
+        text.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    let machine_id = header("Resource-Identifier")?;
+    if header("Content-Type")? != "plex/media-server"
+        || machine_id.is_empty()
+        || (!primary.machine_id.is_empty() && machine_id != primary.machine_id)
+        || !machine_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    if primary.machine_id.is_empty()
+        && !primary.address.is_empty()
+        && primary.address.parse::<std::net::IpAddr>().ok() != Some(peer)
+    {
+        return None;
+    }
+    let port = header("Port")?.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let origin = Origin::http(&peer.to_string(), i32::from(port));
+    if !session::anonymous_local_origin(&origin) {
+        return None;
+    }
+    Some(ServerRef {
+        name: header("Name").unwrap_or("Plex Media Server").chars().take(80).collect(),
+        machine_id: machine_id.to_owned(),
+        address: peer.to_string(),
+        port: i64::from(port),
+        origin_url: origin.base(),
+        tier: Some(probe::Location::Local),
+        ..Default::default()
+    })
+}
+
+#[cfg(test)]
+mod local_server_tests {
+    use super::*;
+
+    #[test]
+    fn gdm_search_is_terminated_and_only_accepts_a_verified_local_server() {
+        assert_eq!(ports::LOCAL_GDM_SEARCH, b"M-SEARCH * HTTP/1.1\r\n\r\n");
+
+        let primary = ServerRef::default();
+        let reply = b"HTTP/1.0 200 OK\r\n\
+            Resource-Identifier: server-1\r\n\
+            Content-Type: plex/media-server\r\n\
+            Name: Living Room\r\n\
+            Port: 32400\r\n\r\n";
+        let server = parse_local_gdm(reply, "192.168.1.25".parse().unwrap(), &primary)
+            .expect("a valid private-LAN GDM reply is a candidate");
+        assert_eq!(server.machine_id, "server-1");
+        assert_eq!(server.origin_url, "http://192.168.1.25:32400");
+        assert_eq!(server.name, "Living Room");
+        assert!(server.token.is_empty());
+        assert!(parse_local_gdm(reply, "203.0.113.8".parse().unwrap(), &primary).is_none());
+        assert!(parse_local_gdm(
+            b"not HTTP/1.1 200 OK\r\nResource-Identifier: server-1\r\n\
+              Content-Type: plex/media-server\r\nPort: 32400\r\n\r\n",
+            "192.168.1.25".parse().unwrap(),
+            &primary,
+        )
+        .is_none());
     }
 }
 
@@ -625,6 +813,31 @@ pub fn execute_session_registry(plan: &owner::RegistryPlan, client_id: &str) -> 
             install_captured_registry(&primary.origin(), &primary.address, &primary.token,
                 primary.tier, primary.resolve_pin().as_ref(), extras, Some(client_id));
         }
+        owner::RegistryPlan::LocalInstall { primary, client_id } => {
+            let origin = primary.origin();
+            if !primary.token.is_empty()
+                || client_id.is_empty()
+                || !plx_plex::plex::session::anonymous_local_origin(&origin)
+                || plx_plex::plex::session::save_local_server_config(primary).is_err()
+            {
+                return false;
+            }
+            let connection = plx_plex::plex::ConnectionFacts::new(
+                primary.tier,
+                plx_plex::plex::IpVersion::of_host(&primary.address),
+            );
+            let Some(id) = plx_plex::plex::register_anonymous_local_with_client_id(
+                &primary.machine_id,
+                &origin,
+                client_id,
+                connection,
+            ) else {
+                return false;
+            };
+            if !plx_plex::plex::set_current_anonymous_local(id) {
+                return false;
+            }
+        }
         owner::RegistryPlan::Primary { server, token } => {
             // #95 step 8 / A2: carry the tier + address-derived IP into the same registration
             // write, rather than restoring them in a later separate call the boot picker's avatar
@@ -792,6 +1005,7 @@ pub struct ProfileRosterProgress {
 /// R2A adds the remaining immutable worker observations beside it without changing its variants or
 /// terminal ordering.
 pub enum AuthProgress {
+    LocalServer(LocalServerProgress),
     Login(LoginProgress),
     Registry(RegistryProgress),
     HomeRoster(HomeRosterProgress),
@@ -799,6 +1013,14 @@ pub enum AuthProgress {
     Endpoint(EndpointProgress),
     ProfileSwitch(ProfileSwitchProgress),
     ProfileRoster(ProfileRosterProgress),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct LocalServerProgress {
+    pub epoch: u64,
+    pub expected: SessionIdentity,
+    pub server: Option<ServerRef>,
+    pub message: String,
 }
 
 impl From<LoginProgress> for AuthProgress {

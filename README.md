@@ -192,8 +192,8 @@ I built this for how *I* watch, so it's narrower than Plex's:
 
 - **Movies and TV shows, and the server's Live TV channels** (a Home row; OK tunes and plays the
   channel; a Guide page lays the channels' programmes along a time ruler). No music, no photos, no DVR recording.
-- **No typing in server addresses.** Servers come from your Plex account; set them up on a phone or
-  PC and choose from what's there. Servers reached through Plex's relay, or that require an
+- **Choose a server from your Plex account, discover one on your local network, or enter a
+  private-LAN address manually.** Servers reached through Plex's relay, or that require an
   encrypted connection, are supported but haven't been watched end to end.
 - **One person's spare time.** There will be bugs I haven't hit, because I don't watch the way you do.
 

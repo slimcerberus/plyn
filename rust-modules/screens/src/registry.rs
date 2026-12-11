@@ -2076,6 +2076,8 @@ pub mod word {
     /// The QR sign-in (`screens::login::LoginScreen`). Same spelling as `app::words::route_word`'s
     /// `AppArg::Login` arm — see this module's doc for why that equality is load-bearing.
     pub const LOGIN: &str = "login";
+    /// The first-run local PMS selection screen.
+    pub const SERVER_SETUP: &str = "server-setup";
     /// The who's-watching picker (`screens::profiles::ProfilesScreen`). Same spelling as
     /// `app::words::route_word`'s `AppArg::Profiles` arm — see this module's doc.
     pub const PROFILES: &str = "profiles";
@@ -2471,6 +2473,8 @@ pub mod page_id {
 #[derive(Clone, PartialEq, Eq)]
 pub enum AppArg {
     LibraryMenu(LibraryMenuArg),
+    /// First-run local PMS discovery and manual-origin entry (`screens::server_setup`).
+    ServerSetup,
     /// The profile menu (`screens::account_menu`), presented on the shared `ModalStack` over
     /// whichever bar-wearing page the chip was pressed on. **It carries nothing**, and that is the
     /// whole of what `Route::Account { over: BarHost }` was for: the host is the page the surface
@@ -2596,6 +2600,7 @@ impl AppArg {
         use ProbeKind::*;
         let (word, kind) = match self {
             Self::Login => ("login", Login),
+            Self::ServerSetup => ("server-setup", Surface),
             Self::Profiles => ("profiles", Profiles),
             Self::Onboard => ("onboard", Onboard),
             Self::Home => ("home", Content),
@@ -2636,7 +2641,7 @@ impl AppArg {
     }
 }
 
-pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryCollections{section:u32},LibraryRecommended{section:u32},Search,Watchlist,LiveTv,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str},Catalog{hex:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,LibraryFavourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
+pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryCollections{section:u32},LibraryRecommended{section:u32},Search,Watchlist,LiveTv,Player,ServerSetup,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str},Catalog{hex:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,LibraryFavourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(page:u8),WatchParty},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
      VersionsPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>},\
@@ -2655,6 +2660,7 @@ pub fn every_page_arg() -> Vec<AppArg> {
     let sid = plx_plex::plex::ServerId::UNSET;
     vec![
         AppArg::Login, AppArg::Profiles, AppArg::Onboard, AppArg::Home, AppArg::Library,
+        AppArg::ServerSetup,
         AppArg::LibraryCollections { section: 0 }, AppArg::LibraryRecommended { section: 0 },
         AppArg::Content(ContentArg::Detail { sid, rk: String::new() }),
         AppArg::Content(ContentArg::Person {
@@ -2700,6 +2706,7 @@ impl LogicalState for AppArg {
             // byte-comparable at every page frame. Only the SHAPE STRING moved, which is what the
             // fixtures are re-recorded for.
             Self::Login => { c.u32(0).u32(0); }
+            Self::ServerSetup => { c.u32(0).u32(15); }
             Self::Profiles => { c.u32(0).u32(1); }
             Self::Onboard => { c.u32(0).u32(2); }
             Self::Home => { c.u32(0).u32(3); }
@@ -2733,6 +2740,7 @@ impl plx_ui::screen::ScreenArg for AppArg {
             // The two sub-pages of a library keep the bar, as the Library they are pushed over.
             AppArg::LibraryCollections { .. } | AppArg::LibraryRecommended { .. } => Chrome::TabBar,
             AppArg::Login
+            | AppArg::ServerSetup
             | AppArg::Profiles
             | AppArg::Onboard
             | AppArg::Player
@@ -2786,6 +2794,7 @@ impl plx_ui::screen::ScreenArg for AppArg {
             // forward and a fold may not renumber them. 5 and 6 are vacant (the two popover routes
             // phase 10 deleted); 8 and 9 belong to Detail and Person, which mount from `Content`.
             AppArg::Login => 1,
+            AppArg::ServerSetup => 35,
             AppArg::Profiles => 2,
             AppArg::Onboard => 3,
             AppArg::Home => page_id::HOME.0,
@@ -3008,6 +3017,7 @@ where
             // reset (see `input::enter_profiles_from_onboard`'s doc for the same argument made
             // about `screens::onboard` in 5b).
             AppArg::Login => Box::new(crate::login::LoginScreen::new(entry, H::auth(cx))),
+            AppArg::ServerSetup => Box::new(crate::server_setup::ServerSetupScreen::new(entry, H::auth(cx))),
             AppArg::Profiles => {
                 let screen = crate::profiles::ProfilesScreen::new(entry, H::auth(cx));
                 fx.push(plx_machine::machine::Fx::App(AppFx::Session(
@@ -3201,6 +3211,7 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             // The eight PAGE variants. Named rather than swept into a `_`, so the exhaustiveness
             // above is real and a new SURFACE variant cannot land in a catch-all.
             AppArg::Login
+            | AppArg::ServerSetup
             | AppArg::Profiles
             | AppArg::Onboard
             | AppArg::Home
@@ -3281,6 +3292,7 @@ pub const SCREEN_SHAPES: &[&str] = &[
     crate::preplay_panel::SHAPE,
     crate::channel_entry_panel::SHAPE,
     crate::livetv::filter_menu::SHAPE,
+    "ServerSetupV1{phase:u8,editing:bool,address:str,message:str}",
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -3520,7 +3532,8 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // canon tag 16), and the hero overflow's argument carries the page's item for its Delete row
 // (`HeroOverflow{rows:len,delete:Option<…>}`). Previous pin: 0x0c73_d7b2_0b49_1548.
 // Re-record incompatible replay anchors.
-const SCREEN_SHAPES_PIN: u64 = 0x4987_1f2b_9eb5_3126;
+// Server Setup joins the registered screen inventory. Previous pin: 0x4987_1f2b_9eb5_3126.
+const SCREEN_SHAPES_PIN: u64 = 0xa875_ce12_5828_f241;
 
 #[cfg(test)]
 mod arg_tests {
@@ -3906,6 +3919,10 @@ mod a11y_coverage_tests {
             AppArg::PersonBio => Covered("PersonBio", crate::person_bio::tests::person_bio_conforms),
             AppArg::CollectionAbout => Covered("CollectionAbout", crate::about_panel::tests::collection_about_conforms),
             AppArg::Login => Covered("Login", crate::login::tests::login_conforms),
+            AppArg::ServerSetup => Covered(
+                "ServerSetup",
+                crate::server_setup::tests::server_setup_conforms,
+            ),
             AppArg::Profiles => Covered("Profiles", crate::profiles::selection_tests::profiles_conforms),
             AppArg::Onboard => Covered("Onboard", crate::onboard::tests::onboard_first_run_conforms),
             AppArg::Home => Covered("Home", crate::home::cards_harness::home_conforms),
@@ -3961,7 +3978,7 @@ mod a11y_coverage_tests {
     /// How many leaf arms the table has: the length of the census `every_arm()` builds, one entry per leaf arm of
     /// [`coverage`]. A new arm fails [`coverage`] to compile, and then this to pass until the census
     /// below holds it too.
-    const ARMS: usize = 56;
+    const ARMS: usize = 57;
 
     /// **A value of every leaf arm** the table names: the registry's own page and surface censuses, plus
     /// the arms those leave out (Filmography and every Settings page).

@@ -13,7 +13,8 @@ You can skip the Developer Mode and computer setup below. If your existing Homeb
 You will need:
 
 - an LG TV running **webOS 4.0 or newer** (or webOS 3.4.3, tested on one set); check the [compatibility notes](../README.md#will-it-work-on-my-television), since playback support varies by model;
-- a Plex account with access to a **Plex Media Server**, either your own or one shared with you;
+- a Plex account with access to a **Plex Media Server** for account-based access, or a local server
+  you can reach directly on your private network;
 - a Mac, Windows PC, or Linux computer for the setup described here;
 - the TV and computer on the **same local network**.
 
@@ -94,9 +95,11 @@ For future updates, open PlxNative's entry in Homebrew Channel and select **Upda
 
 Want to try the newest build before it is released? Add the project's nightly repository to Homebrew Channel. See the [nightly builds guide](nightly-builds.md).
 
-## 4. Open PlxNative and sign in
+## 4. Connect to a server
 
-Open **PlxNative** from the TV's app launcher. Scan the on-screen QR code and sign in to the Plex account that has access to your server or shared libraries. Choose your Plex Home profile if prompted.
+Open **PlxNative** from the TV's app launcher. Server Setup lets you discover a local server or
+enter its private-network address. To use servers known to your Plex account, choose Plex sign-in
+from the account UI, scan the QR code and select your Plex Home profile if prompted.
 
 **Installation is complete.** You can now use PlxNative from the TV launcher. The remaining setup responsibility is keeping Developer Mode active, as described below.
 
@@ -211,10 +214,12 @@ Nothing. A release build compiles out the whole `/tmp` trigger surface, the remo
 
 ## Scope
 
-Movies and TV shows from a Plex Media Server your account can reach, and that server's Live TV
-channels (watch only; a Guide page lays the channels' programmes along a time ruler). No music, no photos, no DVR recording.
+Movies and TV shows from a Plex Media Server reached through your Plex account or a directly
+configured local server, and that server's Live TV channels (watch only; a Guide page lays the
+channels' programmes along a time ruler). No music, no photos, no DVR recording.
 
-There is deliberately nowhere on the television to type a server address — configure servers on a phone or PC, and the app offers what your Plex account already knows about.
+Server Setup lets you discover a local server or enter its private-network address; account-based
+servers remain available through Plex sign-in.
 
 ## The bundled FFmpeg
 

@@ -210,6 +210,11 @@ pub(crate) fn login_forced() -> bool {
     plx_base::devtrig::flag("login")
 }
 
+/// `/tmp/plxnative-serversetup` — open local PMS setup without starting account sign-in.
+pub(crate) fn server_setup_forced() -> bool {
+    plx_base::devtrig::flag("serversetup")
+}
+
 /// `/tmp/plxnative-token` — the harness/headless test identity, read once. Never logged.
 pub(crate) fn dev_token() -> String {
     match plx_base::devtrig::read("token") {

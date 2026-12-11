@@ -62,8 +62,12 @@ mod tests {
             assert_eq!(client.delete_metadata("42", ClientKey::of(&client), || true), expected);
             let requests = worker.join().unwrap();
             assert_eq!(requests.len(), 2);
-            assert!(requests[0].starts_with("GET /?X-Plex-Token= "));
-            assert!(requests[1].starts_with("DELETE /library/metadata/42?X-Plex-Token= "));
+            assert!(requests[0].starts_with("GET / HTTP/1.1 "), "{}", requests[0]);
+            assert!(
+                requests[1].starts_with("DELETE /library/metadata/42 HTTP/1.1 "),
+                "{}",
+                requests[1]
+            );
             assert!(requests[1].ends_with("\r\n\r\n"));
         }
     }

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 pub enum Observation {
+    LocalServer(super::LocalServerProgress),
     Login(LoginProgress),
     Registry(RegistryProgress),
     HomeRoster(HomeRosterProgress),
@@ -33,6 +34,12 @@ impl Observation {
     pub fn write(&self, w: &mut plx_machine::machine::Canon) {
         use owner::{write_profile, write_server, write_sources, write_tile, write_user};
         match self {
+            Self::LocalServer(progress) => {
+                w.u8(7).u64(progress.epoch);
+                write_identity(w, &progress.expected);
+                w.option(progress.server.as_ref(), write_server);
+                w.str(&progress.message);
+            }
             Self::Login(progress) => {
                 w.u8(0);
                 match progress {
@@ -146,6 +153,11 @@ impl Observation {
     pub fn matches_request(&self, pending: &owner::Pending, terminal: bool) -> bool {
         use owner::{SessionOp, StreamPhase};
         let (epoch, expected, compatible) = match self {
+            Self::LocalServer(progress) => (
+                progress.epoch,
+                Some(&progress.expected),
+                pending.key.op == SessionOp::Rediscover && terminal,
+            ),
             Self::Login(p) => {
                 let login = matches!(pending.key.op, SessionOp::Login | SessionOp::Rediscover);
                 match p {
@@ -192,6 +204,7 @@ impl Observation {
 
     pub fn from_transport(value: AuthProgress) -> (Self, Option<ClientLifecycle>) {
         let observation = match value {
+            AuthProgress::LocalServer(p) => Self::LocalServer(p),
             AuthProgress::Login(p) => Self::Login(p),
             AuthProgress::Registry(p) => Self::Registry(p),
             AuthProgress::HomeRoster(p) => Self::HomeRoster(p),

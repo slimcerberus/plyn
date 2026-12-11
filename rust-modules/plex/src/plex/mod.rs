@@ -148,8 +148,10 @@ pub use servers::{
     describe_name as describe_server_name, facts as server_facts, id_space_exhausted, ids as server_ids, install,
     facts_gen as server_facts_gen, is_ephemeral as is_ephemeral_server, is_household, owner_credit,
     probe_result as server_probe_result, publish_probe_result, register,
-    register_ephemeral_companion, retire_ephemeral as retire_ephemeral_server,
-    roster_gen as server_roster_gen, same_item, set_current, verify_companion_identity,
+    register_anonymous_local_with_client_id, register_ephemeral_companion,
+    retire_ephemeral as retire_ephemeral_server,
+    roster_gen as server_roster_gen, same_item, set_current, set_current_anonymous_local,
+    verify_companion_identity,
     CompanionIdentityCheck, Grant, GrantEvidence, ServerFacts, ServerId,
 };
 // Sign-out. `pub` like the function itself: retiring the whole table is `auth::sign_out`'s

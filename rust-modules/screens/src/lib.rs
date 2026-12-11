@@ -33,6 +33,7 @@ pub mod home;
 pub mod item_menu;
 pub mod library;
 pub mod search;
+pub mod server_setup;
 pub mod family;
 pub mod legal;
 pub mod login;

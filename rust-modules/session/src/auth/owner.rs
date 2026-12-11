@@ -113,6 +113,10 @@ pub trait ObservationSink {
 /// Fully captured worker input. No native pointer or closure can be serialized into work.
 #[derive(Clone, Serialize, Deserialize)]
 pub enum SessionWork {
+    LocalDiscovery {
+        primary: plx_plex::plex::session::ServerRef,
+        expected: Identity,
+    },
     Login { client_id: String },
     Rediscover { client_id: String, account_token: String },
     HomeRoster { client_id: String, account_token: String, expected: Identity },
@@ -128,7 +132,7 @@ impl SessionWork {
     /// What `plex::grant::PlaintextAsk::capture` keys the person's answers by.
     pub fn account_token(&self) -> &str {
         match self {
-            Self::Login { .. } => "",
+            Self::LocalDiscovery { .. } | Self::Login { .. } => "",
             Self::Rediscover { account_token, .. } | Self::HomeRoster { account_token, .. } => account_token,
             Self::ServerRoster { session, .. } | Self::ProfileSwitch { session, .. }
                 | Self::Endpoint { session, .. } => &session.account_token,
@@ -167,6 +171,8 @@ pub struct CredentialPatch {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
     ActivateDevBootstrap,
+    DiscoverLocalServers,
+    ConnectLocalServer { origin: String },
     /// Restore the captured single-user boot authority without re-saving its credentials.
     ResumeStored,
     StartLogin,
@@ -246,6 +252,7 @@ pub enum RosterCommit {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum RegistryPlan {
     DevInstall { primary: plx_plex::plex::session::ServerRef, extras: Vec<plx_plex::plex::session::SourceRef>, client_id: String },
+    LocalInstall { primary: plx_plex::plex::session::ServerRef, client_id: String },
     /// Boot picker's avatar client, before any profile is permitted to enter Home.
     Primary { server: plx_plex::plex::session::ServerRef, token: String },
     /// `same_identity`: the grant speaks for the identity already seated, so it may replace a live
@@ -1547,6 +1554,7 @@ impl EntryFx {
             AttemptEvent::CodeReplacing => Self::Creating { work: None, started: false },
             AttemptEvent::CodeReady { .. } => Self::Waiting,
             AttemptEvent::Authorized => Self::Discovering { work: None, started: false },
+            AttemptEvent::LocalStart { .. } => Self::Discovering { work: None, started: false },
             AttemptEvent::RestartDiscovery { .. } => Self::Discovering { work: None, started: false },
             AttemptEvent::RestartLogin { .. } => Self::Creating { work: None, started: false },
             AttemptEvent::ResumeBack => Self::Ready { announcement: None },
@@ -1654,6 +1662,7 @@ enum AttemptEvent {
     CodeReplacing,
     CodeReady { generation: u64, code: String, png: Vec<u8> },
     Authorized,
+    LocalStart { req: u32 },
     RestartDiscovery { req: u32 },
     RestartLogin { req: u32 },
     ResumeBack,
@@ -1700,6 +1709,7 @@ match event {
                     AttemptEvent::CodeReplacing => attempt.code_replacing(),
                     AttemptEvent::CodeReady { generation, code, png } => attempt.code_ready(generation, code, png),
                     AttemptEvent::Authorized => attempt.authorized(),
+                    AttemptEvent::LocalStart { req } => attempt.restart_discovery(req),
                     AttemptEvent::RestartDiscovery { req } => attempt.restart_discovery(req),
                     AttemptEvent::RestartLogin { req } => attempt.restart_login(req),
                     AttemptEvent::ResumeBack => attempt.resume_back(),
@@ -1746,7 +1756,8 @@ match event {
                     AttemptEvent::RestartLogin { .. } | AttemptEvent::RestartDiscovery { .. } | AttemptEvent::BeginSignin { .. } => Some(attempt::SignInNotice::Owed),
                     AttemptEvent::LoginFailed { .. } | AttemptEvent::ResumeBack | AttemptEvent::SigninProfiles { .. }
                         | AttemptEvent::SigninReady | AttemptEvent::EraseAuthority => Some(attempt::SignInNotice::Settled),
-                    AttemptEvent::CodeReplacing | AttemptEvent::CodeReady { .. } | AttemptEvent::Authorized | AttemptEvent::ResumeDevBack
+                    AttemptEvent::CodeReplacing | AttemptEvent::CodeReady { .. } | AttemptEvent::Authorized
+                        | AttemptEvent::LocalStart { .. } | AttemptEvent::ResumeDevBack
                         | AttemptEvent::BeginDevAccount { .. } | AttemptEvent::ActivateDev | AttemptEvent::ReadyExhausted | AttemptEvent::SwitchCommitRefused
                         | AttemptEvent::DevCommitRefused | AttemptEvent::SwitchAdmissionRefused | AttemptEvent::OpenDevPicker | AttemptEvent::OpenPicker { .. }
                         | AttemptEvent::ReuseProfile | AttemptEvent::SelectProfile { .. } | AttemptEvent::SwitchDropped | AttemptEvent::SwitchFailed { .. }
@@ -1798,6 +1809,54 @@ fn plan_reservation(&self, op: SessionOp, lifecycle: Option<ServerLifecycle>) ->
         expected: Identity::of(&self.common.persisted), lifecycle,
         last_arrival: None, phase: StreamPhase::Running, capture: None, admission: AdmissionState::NotRequested,
     } })
+}
+
+fn start_local_discovery(
+    &mut self,
+    primary: plx_plex::plex::session::ServerRef,
+    emit: &mut impl FnMut(SessionFx),
+) -> bool {
+    if !matches!(self.state.phase(), Phase::Idle | Phase::Error | Phase::Deleted)
+        || self.common.pending_commit.is_some()
+        || self.state.pending_erase().is_some()
+        || self.common.pending.values().any(|pending| pending.key.op == SessionOp::Rediscover)
+    {
+        return false;
+    }
+    let Some(WorkReservation { req, pending }) =
+        self.plan_reservation(SessionOp::Rediscover, None)
+    else {
+        return false;
+    };
+    let key = pending.key;
+    let expected = pending.expected.clone();
+    let admission = AdmissionId(req);
+    self.common.next_req = req;
+    self.common.pending.insert(
+        req,
+        Pending {
+            admission: AdmissionState::Awaiting(admission),
+            ..pending
+        },
+    );
+    self.common.authority = BootstrapAuthority::DevPms {
+        primary: primary.clone(),
+        extras: Vec::new(),
+    };
+    let event = AttemptEvent::LocalStart { req };
+    let exit = ExitFx::attempt(self.view(), &event);
+    let entry = EntryFx::attempt(self.view(), &event);
+    exit.emit(emit);
+    let attempt = std::mem::replace(&mut self.state, attempt::Attempt::placeholder());
+    self.state = next_attempt(attempt, event);
+    entry.emit(emit);
+    emit(SessionFx::Work {
+        req,
+        key,
+        admission,
+        input: SessionWork::LocalDiscovery { primary, expected },
+    });
+    true
 }
 
 fn plan_commit(&self, req: u32, arrival: u64, terminal: bool, plan: CommitPlan, delta: CommitDelta) -> Option<CommitPreparation> {
@@ -2409,6 +2468,37 @@ let (flow, context,): (IncidentFlow, IncidentContext,) = (IncidentFlow::SignIn, 
 
 }; true },
 
+            SessionEvent::Command(Command::DiscoverLocalServers) => {
+                if self.start_local_discovery(
+                    plx_plex::plex::session::ServerRef::default(),
+                    &mut |effect| fx.push(effect),
+                ) {
+                    publish = true;
+                    true
+                } else {
+                    false
+                }
+            },
+            SessionEvent::Command(Command::ConnectLocalServer { origin }) => 'connect_local_server: {
+                let Some(origin) = plx_plex::plex::Origin::parse(origin)
+                    .filter(plx_plex::plex::session::anonymous_local_origin)
+                else {
+                    break 'connect_local_server false;
+                };
+                let primary = plx_plex::plex::session::ServerRef {
+                    address: origin.host().to_owned(),
+                    port: i64::from(origin.port()),
+                    origin_url: origin.base(),
+                    tier: Some(plx_plex::plex::probe::Location::Local),
+                    ..Default::default()
+                };
+                if self.start_local_discovery(primary, &mut |effect| fx.push(effect)) {
+                    publish = true;
+                    true
+                } else {
+                    false
+                }
+            },
             SessionEvent::Command(Command::ActivateDevBootstrap) => 'activate_dev: {
 
         if self.state.phase() != Phase::Idle || self.common.pending_commit.is_some()
@@ -2678,7 +2768,9 @@ let (id,): (u32,) = (*id,);
         true
 
 },
-            Command::ActivateDevBootstrap | Command::ResumeStored | Command::StartLogin | Command::Retry
+            Command::ActivateDevBootstrap | Command::DiscoverLocalServers
+                | Command::ConnectLocalServer { .. } | Command::ResumeStored
+                | Command::StartLogin | Command::Retry
                 | Command::RestartWait { .. } | Command::StartSwitch(_) | Command::SelectProfile { .. }
                 | Command::SelectProfileWithReply { .. } | Command::DismissPinError | Command::BackAtRoot { .. }
                 | Command::SignOut | Command::EraseLocal | Command::NoteDeleteLeftovers(_) | Command::RefreshRoster
@@ -4299,6 +4391,43 @@ let (req,): (u32,) = (req,);
             credentials: None, registry: Vec::new(), lifecycle: pending.lifecycle,
             purpose, writes_durable: false, authority };
         match &**data {
+            Observation::LocalServer(progress) => {
+                if pending.key.op != SessionOp::Rediscover {
+                    break 'apply_resource_observation false;
+                }
+                let Some(primary) = progress.server.clone() else {
+                    let event = AttemptEvent::LoginFailed {
+                        message: progress.message.clone(),
+                        revoke: false,
+                    };
+                    let exit = ExitFx::attempt(self.view(), &event);
+                    let entry = EntryFx::attempt(self.view(), &event);
+                    if let Some(notice) = signin_notice(&event) {
+                        self.common.signin_notice = notice;
+                    }
+                    exit.emit(&mut |effect| fx.push(effect));
+                    let attempt =
+                        std::mem::replace(&mut self.state, attempt::Attempt::placeholder());
+                    self.state = next_attempt(attempt, event);
+                    entry.emit(&mut |effect| fx.push(effect));
+                    self.common.pending.remove(&req);
+                    fx.push(SessionFx::Retire { req });
+                    publish = true;
+                    break 'apply_resource_observation true;
+                };
+                self.common.authority = BootstrapAuthority::DevPms {
+                    primary: primary.clone(),
+                    extras: Vec::new(),
+                };
+                plan.registry.push(RegistryPlan::LocalInstall {
+                    primary,
+                    client_id: self.common.persisted.client_id.clone(),
+                });
+                delta.dev = Some(DevCommitDelta::Activated);
+                delta.phase = Some(Phase::Ready);
+                delta.ready = Some(true);
+                delta.clear_error = true;
+            }
             Observation::Login(super::LoginProgress::SignedIn { server, sources, users, .. }) => {
                 let mut next = self.common.persisted.clone();
                 next.server = server.clone();
@@ -4814,8 +4943,138 @@ pub mod scenarios;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::scenarios::{roster_refresh_fixture, step, step_at, OwnerHost};
+    use super::*;
+
+    #[test]
+    fn local_server_connect_verifies_before_installing_a_tokenless_registry() {
+        let persisted = PersistedSession {
+            client_id: "synthetic-client".into(),
+            ..Default::default()
+        };
+        let mut owner = SessionMachine::from_init(SessionInit::captured(persisted));
+        assert!(step(
+            &mut owner,
+            SessionEvent::Command(Command::ConnectLocalServer {
+                origin: "http://203.0.113.8:32400".into(),
+            }),
+        )
+        .is_empty());
+        assert_eq!(owner.publication().phase, Phase::Idle);
+
+        let effects = step(
+            &mut owner,
+            SessionEvent::Command(Command::ConnectLocalServer {
+                origin: "http://192.168.1.25:32400".into(),
+            }),
+        );
+        assert_eq!(owner.publication().phase, Phase::Discovering);
+        let (req, key, admission) = effects
+            .iter()
+            .find_map(|effect| match effect {
+                SessionFx::Work {
+                    req,
+                    key,
+                    admission,
+                    input: SessionWork::LocalDiscovery { primary, .. },
+                } => {
+                    assert_eq!(primary.origin_url, "http://192.168.1.25:32400");
+                    Some((*req, *key, *admission))
+                }
+                SessionFx::Commit { .. }
+                | SessionFx::Pump
+                | SessionFx::Acknowledge(_)
+                | SessionFx::Retire { .. }
+                | SessionFx::Ready { .. }
+                | SessionFx::Capture { .. }
+                | SessionFx::Work { .. }
+                | SessionFx::Cancel { .. }
+                | SessionFx::PublishProfile(_)
+                | SessionFx::Erase { .. }
+                | SessionFx::Coordinator(_)
+                | SessionFx::RestartReply { .. }
+                | SessionFx::Incident { .. }
+                | SessionFx::SelectionReply { .. }
+                | SessionFx::BackReply { .. }
+                | SessionFx::PlaintextAnswer { .. }
+                | SessionFx::RefreshCache { .. } => None,
+            })
+            .expect("local connection starts the verified discovery worker");
+        assert!(!effects
+            .iter()
+            .any(|effect| matches!(effect, SessionFx::Capture { .. })));
+
+        let addr = Addr {
+            to: MachineId::Session,
+            req: plx_machine::machine::RequestId(req),
+        };
+        step(
+            &mut owner,
+            SessionEvent::Admission(AdmissionReply {
+                addr,
+                key,
+                correlation: admission,
+                accepted: true,
+            }),
+        );
+        let progress = super::super::LocalServerProgress {
+            epoch: key.epoch,
+            expected: super::super::SessionIdentity::of(&owner.common.persisted),
+            server: Some(plx_plex::plex::session::ServerRef {
+                machine_id: "local-server".into(),
+                name: "Living Room".into(),
+                address: "192.168.1.25".into(),
+                port: 32400,
+                origin_url: "http://192.168.1.25:32400".into(),
+                tier: Some(plx_plex::plex::probe::Location::Local),
+                ..Default::default()
+            }),
+            message: String::new(),
+        };
+        let effects = step(
+            &mut owner,
+            SessionEvent::Result(SessionEnvelope {
+                addr,
+                key,
+                admission,
+                arrival: 1,
+                terminal: true,
+                lifecycle: None,
+                outcome: SessionArrival::Data(Arc::new(
+                    super::super::observation::Observation::LocalServer(progress),
+                )),
+            }),
+        );
+        let plan = effects
+            .iter()
+            .find_map(|effect| match effect {
+                SessionFx::Commit { plan, .. } => Some(plan),
+                SessionFx::Pump
+                | SessionFx::Acknowledge(_)
+                | SessionFx::Retire { .. }
+                | SessionFx::Ready { .. }
+                | SessionFx::Capture { .. }
+                | SessionFx::Work { .. }
+                | SessionFx::Cancel { .. }
+                | SessionFx::PublishProfile(_)
+                | SessionFx::Erase { .. }
+                | SessionFx::Coordinator(_)
+                | SessionFx::RestartReply { .. }
+                | SessionFx::Incident { .. }
+                | SessionFx::SelectionReply { .. }
+                | SessionFx::BackReply { .. }
+                | SessionFx::PlaintextAnswer { .. }
+                | SessionFx::RefreshCache { .. } => None,
+            })
+            .expect("verified local identity enters the registry commit path");
+        assert!(plan.credentials.is_none());
+        assert!(!plan.writes_durable);
+        assert!(plan.registry.iter().any(|entry| matches!(
+            entry,
+            RegistryPlan::LocalInstall { primary, .. }
+                if primary.machine_id == "local-server" && primary.token.is_empty()
+        )));
+    }
 
     #[test]
     fn logical_dirty_drain_is_an_owner_event_without_effects_or_publication_damage() {
@@ -7432,7 +7691,8 @@ mod tests {
         assert_eq!(patch.server.machine_id, admitted.machine_id);
         let install = plan.registry.iter().find_map(|plan| match plan {
             RegistryPlan::Install { sources, primary, commit } => Some((sources, primary, commit)),
-            RegistryPlan::DevInstall { .. } | RegistryPlan::Primary { .. }
+            RegistryPlan::DevInstall { .. } | RegistryPlan::LocalInstall { .. }
+            | RegistryPlan::Primary { .. }
             | RegistryPlan::Activate { .. } | RegistryPlan::Endpoint { .. } | RegistryPlan::Probe(_)
             | RegistryPlan::Revoke => None,
         }).expect("refresh installs an admitted roster");
@@ -7497,7 +7757,8 @@ mod tests {
         }).expect("the primary address change commits the refreshed roster");
         let install = plan.registry.iter().find_map(|plan| match plan {
             RegistryPlan::Install { sources, primary, commit } => Some((sources, primary, commit)),
-            RegistryPlan::DevInstall { .. } | RegistryPlan::Primary { .. }
+            RegistryPlan::DevInstall { .. } | RegistryPlan::LocalInstall { .. }
+            | RegistryPlan::Primary { .. }
             | RegistryPlan::Activate { .. } | RegistryPlan::Endpoint { .. } | RegistryPlan::Probe(_)
             | RegistryPlan::Revoke => None,
         }).expect("the address change replaces the live registry");

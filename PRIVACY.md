@@ -65,7 +65,9 @@ diagnostics, not trigger inputs. The recorder exists only in development builds 
 test Płyń itself, is started only by explicitly arming it on that build, and its recordings
 never leave the device it was made on.
 
-Płyń stores your Plex account token and a separate token for each server you use. For every
+Płyń stores your Plex account token and a separate token for each account-authorized server you
+use. A directly configured local server is saved as connection metadata (origin, name and machine
+identifier) without an access token. For every
 profile on your account you have switched to on this television, it also keeps that profile's own
 server access token(s), so a later switch still works with no internet, and, for a PIN-protected
 profile, a one-way check computed from that PIN rather than the PIN itself. It also keeps the

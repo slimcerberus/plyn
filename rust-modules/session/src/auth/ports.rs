@@ -10,6 +10,59 @@ fn clock_elapsed(started: Instant) -> Duration {
     plx_base::step::assert_io_allowed("session elapsed clock");
     started.elapsed()
 }
+
+pub(super) const LOCAL_GDM_SEARCH: &[u8] = b"M-SEARCH * HTTP/1.1\r\n\r\n";
+
+pub(super) fn discover_local_gdm(
+    primary: &ServerRef,
+    live: &dyn Fn() -> bool,
+) -> Option<ServerRef> {
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    if !live() {
+        return None;
+    }
+    let socket = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
+    socket.set_multicast_ttl_v4(1).ok()?;
+    socket.set_broadcast(true).ok()?;
+    let _ = socket.send_to(LOCAL_GDM_SEARCH, ("239.0.0.250", 32414));
+    let _ = socket.send_to(LOCAL_GDM_SEARCH, ("255.255.255.255", 32414));
+    if let Ok(address) = primary.address.parse::<Ipv4Addr>() {
+        let _ = socket.send_to(LOCAL_GDM_SEARCH, (address, 32414));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    let mut buffer = [0u8; 4096];
+    for _ in 0..64 {
+        if !live() || Instant::now() >= deadline {
+            break;
+        }
+        socket
+            .set_read_timeout(Some(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(150)),
+            ))
+            .ok()?;
+        match socket.recv_from(&mut buffer) {
+            Ok((size, peer)) => {
+                if let Some(server) =
+                    super::parse_local_gdm(&buffer[..size], peer.ip(), primary)
+                {
+                    return Some(server);
+                }
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            Err(_) => break,
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod scope_tests {
     use super::*;

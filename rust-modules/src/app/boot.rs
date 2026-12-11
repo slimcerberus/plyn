@@ -520,6 +520,7 @@ pub(crate) enum BootTo {
     Home,
     Login,
     Profiles,
+    ServerSetup,
 }
 
 /// Pure capture boundary shared by actual boot and owner bootstrap regression fixtures.
@@ -691,6 +692,17 @@ pub(crate) unsafe fn construct(
     let session = match &initial {
         Some(initial) => initial.session.persisted.clone(),
         None => plx_plex::plex::session::load(),
+    };
+    let local_server = if initial.is_none() {
+        match plx_plex::plex::session::load_local_server_config() {
+            Ok(server) => server,
+            Err(error) => {
+                log(&format!("local server config rejected: {error}"));
+                None
+            }
+        }
+    } else {
+        None
     };
     // The window to ask for is the PLATFORM's (`Shell::window`): a television is placed at 0,0 at exactly
     // canvas size (unless a webOS 1-3 owner picked a smaller Interface resolution, which the stored
@@ -934,6 +946,7 @@ pub(crate) unsafe fn construct(
     #[cfg(not(test))]
     plx_os::i18n::initialize(session.language, controlled);
     let forced_login = !controlled && crate::dev::scenarios::login_forced();
+    let forced_server_setup = !controlled && crate::dev::scenarios::server_setup_forced();
     let dev_primary = (!forced_login && !dev_token.is_empty()).then(|| {
         let origin = crate::dev::scenarios::pms_origin()
             .unwrap_or_else(|| plx_plex::plex::Origin::http(&host_s, pms_port));
@@ -989,7 +1002,10 @@ pub(crate) unsafe fn construct(
     let activate_session = |bridge: &mut super::bridge::Bridge,
         pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
         rec: &mut super::recorder::Recplay| {
-        if forced_login {
+        if forced_server_setup {
+            log("boot: /tmp/plxnative-serversetup — opening local server setup");
+            BootTo::ServerSetup
+        } else if forced_login {
         super::bridge::execute_session_command(pages, plx_session::auth::SessionCmd::StartLogin);
         pages.frame_with(bridge, plx_machine::machine::Tick::default(), Vec::new(), Vec::new(),
             rec, false);
@@ -1035,6 +1051,17 @@ pub(crate) unsafe fn construct(
             }
             BootTo::Home
         } else { BootTo::Login }
+    } else if let Some(server) = local_server.as_ref() {
+        log("boot: connecting to the configured local Plex server");
+        super::bridge::execute_session_command(
+            pages,
+            plx_session::auth::SessionCmd::ConnectLocalServer {
+                origin: server.origin_url.clone(),
+            },
+        );
+        pages.frame_with(bridge, plx_machine::machine::Tick::default(), Vec::new(), Vec::new(),
+            rec, false);
+        BootTo::ServerSetup
     } else if session.can_go_local() {
         if session.boot_shows_picker(pick_user.is_some()) {
             // The Session owner installs the avatar read client and retained grants, publishes
@@ -1072,17 +1099,13 @@ pub(crate) unsafe fn construct(
                 }
                 BootTo::Home
             } else {
-                super::bridge::execute_session_command(pages, plx_session::auth::SessionCmd::StartLogin);
-                log("boot: stored session could not be activated — starting QR sign-in");
-                BootTo::Login
+                log("boot: stored session could not be activated — opening server setup");
+                BootTo::ServerSetup
             }
         }
     } else {
-        super::bridge::execute_session_command(pages, plx_session::auth::SessionCmd::StartLogin);
-        pages.frame_with(bridge, plx_machine::machine::Tick::default(), Vec::new(), Vec::new(),
-            rec, false);
-        log("boot: no session — starting QR sign-in");
-        BootTo::Login
+        log("boot: no Plex account or configured local server — opening server setup");
+        BootTo::ServerSetup
     }
     };
     // Controlled Home constructs its App before executing the same bootstrap command path.
@@ -1445,6 +1468,7 @@ pub(crate) unsafe fn construct(
         // soon as the account is authorized — earlier than here, and before the picker.
         BootTo::Login => AppArg::Login,
         BootTo::Profiles => AppArg::Profiles,
+        BootTo::ServerSetup => AppArg::ServerSetup,
     };
     // (dev: /tmp/plxnative-acct used to open the profile menu HERE, beside a
     // `route = Route::Account { over: BarHost::Home }`. The menu is a `ModalStack` surface since

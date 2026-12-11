@@ -1035,10 +1035,8 @@ impl Client {
 
     /// THE token choke point. Appends `X-Plex-Token=…` with the right separator.
     pub(super) fn with_token(&self, path: &str) -> String {
-        self.with_token_at(path, None).unwrap_or_else(|| {
-            let sep = if path.contains('?') { '&' } else { '?' };
-            format!("{path}{sep}X-Plex-Token=")
-        })
+        self.with_token_at(path, None)
+            .unwrap_or_else(|| path.to_owned())
     }
 
     /// Atomically snapshot a non-empty token only if `grant_epoch` still equals `expected_grant`.
@@ -1066,6 +1064,7 @@ impl Client {
         let sep = if path.contains('?') { '&' } else { '?' };
         let tok = self.token.read().ok()?;
         if expected.is_some_and(|key| key != super::ClientKey::of(self)) { return None; }
+        if tok.is_empty() { return Some(path.to_owned()); }
         Some(format!("{path}{sep}X-Plex-Token={tok}"))
     }
 }
@@ -1374,6 +1373,7 @@ mod tests {
             Some(language) => assert_eq!(sent, Some(language)),
             None => assert_eq!(sent, None),
         }
+
         // a client built outside the registry says so rather than claiming slot 0
         assert!(!Client::new(
             ServerId::UNSET,
@@ -1384,6 +1384,13 @@ mod tests {
         )
         .id()
         .is_set());
+    }
+
+    #[test]
+    fn an_empty_local_server_token_does_not_add_an_empty_token_parameter() {
+        let client = a_client("mach-local", "");
+        assert_eq!(client.with_token("/library/sections"), "/library/sections");
+        assert_eq!(client.with_token("/x?source=local"), "/x?source=local");
     }
 
     /// **Issue #12 (Belarusian Home mixed-localization report): the client sends the LITERAL

@@ -2846,10 +2846,11 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   the point, and this line read "NO credentials" flatly — which stops a reader before they reach
   it. A build with no credential compiled in cannot report at all, which is the guarantee that
   replaced the cargo feature that used to claim it. PMS access comes
-  from the signed-in session (QR login) or, for automated runs only, `/tmp/plxnative-token` — which
+  from the signed-in session or, for automated runs only, `/tmp/plxnative-token` — which
   `tests/run.py` always injects (it reads the owner token from the gitignored
-  `src/config.local.h` on the HOST; that macro is never compiled in). An interactive boot with
-  no session lands on the QR sign-in screen.
+  `src/config.local.h` on the HOST; that macro is never compiled in). A local server can also be
+  discovered or entered on the private LAN and saved without an access token. An interactive boot
+  with no account or saved local server opens Server Setup, not QR sign-in.
 - Normal interactive flow: who's-watching picker (multi-user, unless Automatically Sign In is on) → Home; D-pad/pointer to focus a
   card → **OK** opens the detail page → Play starts playback; OK toggles play/pause, LEFT/RIGHT
   scrub-seek, **BACK/Stop** returns. The strip's **last pill is Search** (a mark, not a word) — a

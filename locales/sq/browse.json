@@ -308,5 +308,14 @@
   "browse.livetv.channel_count": {
     "one": "{count} kanal",
     "other": "{count} kanale"
-  }
+  },
+  "browse.server_setup.title": "Lidhu me serverin Plex",
+  "browse.server_setup.instructions": "Kërko një server në rrjet ose shkruaj adresën lokale.",
+  "browse.server_setup.address": "Adresa e serverit",
+  "browse.server_setup.address_hint": "192.168.1.25 ose media.local",
+  "browse.server_setup.connect": "Lidhu",
+  "browse.server_setup.discover": "Kërko serverë",
+  "browse.server_setup.invalid_address": "Shkruaj një adresë të vlefshme të rrjetit privat.",
+  "browse.server_setup.not_found": "Nuk u gjet server Plex në rrjetin lokal.",
+  "browse.server_setup.not_pms": "Kjo adresë nuk u përgjigj si Plex Media Server."
 }

@@ -50,7 +50,9 @@ fn shipping_cold_boot_degrades_gracefully_with_only_a_plaintext_stored_source() 
     assert!(plx_plex::plex::client_opt().is_none(), "ordinary callers degrade without panicking");
     let recovery = plx_plex::plex::client_for(ids[0]).expect("recovery metadata stays addressable");
     assert!(
-        recovery.image_transcode_path("/thumb", 2, 2, false).ends_with("X-Plex-Token="),
+        !recovery
+            .image_transcode_path("/thumb", 2, 2, false)
+            .contains("X-Plex-Token="),
         "the retained plaintext origin carries no credential"
     );
     assert_eq!(plx_plex::plex::server_probe_result(ids[0]), Some(Outcome::InsecureOnly));
@@ -884,8 +886,12 @@ fn a_stored_plaintext_source_stays_tokenless_without_a_fresh_grant() {
     plx_plex::plex::grant::reset_for_test();
     let id = install_stored_source(&lan_source("stored-token"), CredentialPolicy::HttpsOnly);
     assert!(plx_plex::plex::client_opt().is_none());
-    assert!(plx_plex::plex::client_for(id).unwrap()
-        .image_transcode_path("/thumb", 2, 2, false).ends_with("X-Plex-Token="));
+    assert!(
+        !plx_plex::plex::client_for(id)
+            .unwrap()
+            .image_transcode_path("/thumb", 2, 2, false)
+            .contains("X-Plex-Token=")
+    );
     assert_eq!(plx_plex::plex::server_probe_result(id), Some(Outcome::InsecureOnly));
     plx_plex::plex::reset_servers_for_test();
 }
@@ -904,8 +910,11 @@ fn another_server_at_a_granted_origin_registers_tokenless() {
     let mut other = lan_source("other-token");
     other.machine_id = "other-http".into();
     let id = install_stored_source(&other, CredentialPolicy::HttpsOnly);
-    assert!(plx_plex::plex::client_for(id).unwrap()
-        .image_transcode_path("/thumb", 2, 2, false).ends_with("X-Plex-Token="),
+    assert!(
+        !plx_plex::plex::client_for(id)
+            .unwrap()
+            .image_transcode_path("/thumb", 2, 2, false)
+            .contains("X-Plex-Token="),
         "another machine was credentialed on the granted origin");
     assert_eq!(plx_plex::plex::server_probe_result(id), Some(Outcome::InsecureOnly));
     plx_plex::plex::grant::reset_for_test();
@@ -963,7 +972,12 @@ fn revoking_a_grant_blanks_the_published_client_in_place() {
             "network" => plx_plex::plex::grant::network_changed(),
             _ => plx_plex::plex::grant::identity_changed(),
         }
-        assert!(held.image_transcode_path("/thumb", 2, 2, false).ends_with("X-Plex-Token="), "{end}");
+        assert!(
+            !held
+                .image_transcode_path("/thumb", 2, 2, false)
+                .contains("X-Plex-Token="),
+            "{end}"
+        );
         assert!(plx_plex::plex::client_opt().is_none(), "{end}");
         assert_eq!(plx_plex::plex::server_probe_result(id), Some(Outcome::InsecureOnly), "{end}");
     }

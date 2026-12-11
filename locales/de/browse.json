@@ -308,5 +308,14 @@
   "browse.livetv.channel_count": {
     "one": "{count} Sender",
     "other": "{count} Sender"
-  }
+  },
+  "browse.server_setup.title": "Mit deinem Plex Media Server verbinden",
+  "browse.server_setup.instructions": "Finde einen Server im Netzwerk oder gib seine lokale Adresse ein.",
+  "browse.server_setup.address": "Serveradresse",
+  "browse.server_setup.address_hint": "192.168.1.25 oder media.local",
+  "browse.server_setup.connect": "Verbinden",
+  "browse.server_setup.discover": "Server suchen",
+  "browse.server_setup.invalid_address": "Gib eine gültige Adresse im privaten Netzwerk ein.",
+  "browse.server_setup.not_found": "Im lokalen Netzwerk wurde kein Plex-Server gefunden.",
+  "browse.server_setup.not_pms": "Unter dieser Adresse wurde kein Plex Media Server gefunden."
 }

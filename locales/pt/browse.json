@@ -321,5 +321,14 @@
     "one": "{count} canal",
     "many": "{count} de canais",
     "other": "{count} canais"
-  }
+  },
+  "browse.server_setup.title": "Ligar ao seu servidor Plex",
+  "browse.server_setup.instructions": "Procure um servidor na sua rede ou introduza o respetivo endereço local.",
+  "browse.server_setup.address": "Endereço do servidor",
+  "browse.server_setup.address_hint": "192.168.1.25 ou media.local",
+  "browse.server_setup.connect": "Ligar",
+  "browse.server_setup.discover": "Procurar servidores",
+  "browse.server_setup.invalid_address": "Introduza um endereço válido da rede privada.",
+  "browse.server_setup.not_found": "Não foi encontrado nenhum servidor Plex na rede local.",
+  "browse.server_setup.not_pms": "O endereço não respondeu como um Plex Media Server."
 }

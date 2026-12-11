@@ -611,8 +611,8 @@ Home-sources editor, the first-run consent pair — draws a caption line above i
 left-pointing chevron (`Icon::ChevronLeft`, the mirror of the row chevron and sharing its `ink_x`
 entry) and the name of the place BACK returns to. `RouteLayout::draw_narrative` takes it as
 `Option<&str>` so a new route cannot forget to answer. **`None` means "BACK does not go anywhere
-inside the app"** — three routes qualify today (the Settings modal, the first first-run consent
-question, and the QR sign-in), but take the census with
+inside the app"** — four routes qualify today (the Settings modal, the first first-run consent
+question, the QR sign-in, and Server Setup), but take the census with
 `git grep -A2 'draw_narrative(' -- 'rust-modules/ui/src/*.rs'` rather than trusting that number.
 
 **One crumb rule, keyed on where the page's heading lives.** A page whose heading is in its header

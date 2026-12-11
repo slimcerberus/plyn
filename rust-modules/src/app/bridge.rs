@@ -5414,6 +5414,8 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
             plx_base::eventlog::log("login: server installed — entering Home");
             nav_root_if_unsettled(pages, AppArg::Home);
         }
+    } else if matches!(pages.top_arg(), Some(AppArg::ServerSetup)) {
+        return;
     } else if bridge.auth_read().0.persistence_warning.is_some() {
         // A fresh save could not be confirmed durable: keep the report reachable before
         // consent/profile routing, exactly as 0.6.6 did — the warning is answered on the login

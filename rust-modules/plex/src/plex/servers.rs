@@ -396,6 +396,9 @@ struct Slot {
     /// alone — what [`regrade_credentials`] re-asks when a grant ends. Written with
     /// `credential_eligible`, in the same registry write.
     on_grant: AtomicBool,
+    /// Explicit, tokenless access to a validated local PMS. This is deliberately separate from
+    /// `credential_eligible`: it selects a read client without making account credentials eligible.
+    anonymous_local: AtomicBool,
     /// Transient Companion guest slot (HTTPS + `transient-...`). Never in [`ids`], never
     /// `CURRENT`, never persisted, never receives account credentials.
     ephemeral: AtomicBool,
@@ -410,6 +413,7 @@ const EMPTY_SLOT: Slot = Slot {
     active: AtomicBool::new(false),
     credential_eligible: AtomicBool::new(false),
     on_grant: AtomicBool::new(false),
+    anonymous_local: AtomicBool::new(false),
     ephemeral: AtomicBool::new(false),
     retired: AtomicBool::new(false),
 };
@@ -594,6 +598,18 @@ pub fn set_current(id: ServerId) -> bool {
     if ok {
         // Release, pairing with `current()`'s Acquire: publishes the slot store that
         // `client_for` above just proved visible TO US, so it is visible to every later reader.
+        CURRENT.store(id.0 as u32, Ordering::Release);
+    }
+    ok
+}
+
+/// Select a validated anonymous local server without making its origin credential-eligible.
+pub fn set_current_anonymous_local(id: ServerId) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    plx_base::testlock::assert_held("the plex server registry (set_current_anonymous_local)");
+    let ok = client_for(id).is_some()
+        && slot_of(id).is_some_and(|slot| slot.anonymous_local.load(Ordering::Acquire));
+    if ok {
         CURRENT.store(id.0 as u32, Ordering::Release);
     }
     ok
@@ -1035,6 +1051,33 @@ pub fn register_captured_origin_with_connection(machine_id: &str, origin: &Origi
     id
 }
 
+/// Register a tokenless client for an explicitly local server. Account credential policy remains
+/// unchanged; only the separate anonymous-local bit can select this client as current.
+pub fn register_anonymous_local_with_client_id(
+    machine_id: &str,
+    origin: &Origin,
+    client_id: &str,
+    connection: ConnectionFacts,
+) -> Option<ServerId> {
+    if !super::session::anonymous_local_origin(origin) || client_id.is_empty() {
+        return None;
+    }
+    let id = register_lazy(
+        machine_id,
+        origin,
+        "",
+        None,
+        connection,
+        CredentialPolicy::AllowPlaintext,
+        &|| client_id.to_owned(),
+    );
+    if !id.is_set() {
+        return None;
+    }
+    slot_of(id)?.anonymous_local.store(true, Ordering::Release);
+    Some(id)
+}
+
 /// Register a transient, HTTPS-verified guest Companion server slot (`token` starts with
 /// `transient-`) without mutating the granted roster, `CURRENT`, `keypin`, or `serverinfo`.
 pub fn register_ephemeral_companion(
@@ -1424,6 +1467,7 @@ fn register_lazy(
         if let Some(fresh) = populated(id) {
             fresh.apply_connection(connection);
         }
+        s.anonymous_local.store(false, Ordering::Release);
         activate(id, credential_eligible);
         mark_on_grant(id, on_grant);
         if credential_eligible {
@@ -1688,6 +1732,7 @@ pub fn revoke_all() {
     for_each_slot(|_, s| {
         s.credential_eligible.store(false, Ordering::Release);
         s.on_grant.store(false, Ordering::Release);
+        s.anonymous_local.store(false, Ordering::Release);
     });
     FLOOR.store(n, Ordering::Release);
     // The per-server rows of the dependant tables go with the slots: the numbers are never
@@ -1813,8 +1858,7 @@ mod tests {
     /// The token as the wire would carry it — `with_token` is the only reader of the field.
     fn token_of(c: &Client) -> String {
         c.with_token("/x")
-            .rsplit('=')
-            .next()
+            .strip_prefix("/x?X-Plex-Token=")
             .unwrap_or_default()
             .to_owned()
     }

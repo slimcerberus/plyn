@@ -360,7 +360,8 @@ COMMENT, and four triggers (`grid`, `h265`, `playidx`, `ptype`) are named nowher
 
 Boot gate order, when you care which identity you land as: `plxnative-login` forces the QR
 screen → `plxnative-token` beats any stored session → a stored session (with the picker
-for a multi-user account) → otherwise QR sign-in. Nothing is compiled into the binary.
+for a multi-user account) → a saved local-server configuration is attempted → otherwise Server
+Setup. Only `plxnative-login` forces QR sign-in; nothing is compiled into the binary.
 
 ## Observing: pick the right capture source
 
@@ -529,7 +530,7 @@ the TV is signed in as whatever the automation chose.
 |---|---|
 | `no route= heartbeat` after launch | Check the install-scoped PID with `fuser`. No PID: `crash-triage`; live PID: `profile-tv` / `tools/plxnative-sample snapshot`. |
 | Landed on the wrong screen | A stale trigger. Re-run `up` (it clears), or check `status`, which lists what is armed. |
-| Boot shows the QR sign-in screen | No token — `src/config.local.h` is missing/unreadable, or you passed `--no-token`. |
+| Boot shows the QR sign-in screen | `plxnative-login` is armed, or you opened Plex sign-in from the account UI. A missing token alone opens Server Setup when there is no saved session or local server. |
 | Picker appeared during an automated run | Non-DIAG triggers do not bypass a multi-user stored session's picker; supply `plxnative-token`, enable Automatic Sign-In, arm an unprotected `plxnative-pickuser=<index>`, or pass `--screen profiles` deliberately. |
 | `<appdir> does not exist … the <f> flavour is not installed` | The one thing a deploy cannot do. `make FLAVOR=<f> install` once, then re-run `up`. |
 | `deploy did not land (md5 still differs)` | The TV likely slept mid-scp. Re-run `up`. **Check the install first** — if the flavour was never installed, `up` says so in the line above and no amount of re-running fixes it. |
