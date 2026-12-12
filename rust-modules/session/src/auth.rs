@@ -107,14 +107,17 @@ fn local_server_worker(
         fail(plx_os::i18n::msg::browse_server_setup_invalid_address());
         return;
     }
+    log(&format!("local server: probing {}", origin.log_form()));
     let reply = get_identity(&origin, candidate.resolve_pin().as_ref(), Duration::from_secs(5));
     let ProbeReply::Answered { status, body, .. } = reply else {
+        log(&format!("local server: probe did not answer at {}", origin.log_form()));
         if output.live() {
             fail(plx_os::i18n::msg::browse_server_setup_not_found());
         }
         return;
     };
     if !(200..300).contains(&status) {
+        log(&format!("local server: probe returned HTTP {status} at {}", origin.log_form()));
         fail(plx_os::i18n::msg::browse_server_setup_not_found());
         return;
     }
@@ -158,6 +161,7 @@ fn local_server_worker(
         origin_url: origin.base(),
         ..Default::default()
     };
+    log(&format!("local server: found {} ({}) at {}", server.name, server.machine_id, server.origin_url));
     if output.live() {
         output.terminal(AuthProgress::LocalServer(LocalServerProgress {
             epoch,
