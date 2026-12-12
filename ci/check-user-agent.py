@@ -64,7 +64,7 @@ HEADER = re.compile(r'(?:\A|\n|\\n)\s*user-agent\s*(?::|\Z)', re.IGNORECASE)
 # A hand-built request line inside a string: whitespace, `HTTP/1.x`, then the line's end (`\\r\\n`, escaped as
 # the lexer leaves it, or a real one). A status line begins the string and is followed by ` 200`, so it
 # is not one.
-REQUEST_LINE = re.compile(r'\sHTTP/1\.[01](?:\\r)?(?:\\n|\n)')
+REQUEST_LINE = re.compile(r'(?<!M-SEARCH \*)\sHTTP/1\.[01](?:\\r)?(?:\\n|\n)')
 INIT = 'curl_easy_init'
 APPLY = 'apply_user_agent'
 LINE = 'user_agent_header_line'
