@@ -5415,8 +5415,27 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
             nav_root_if_unsettled(pages, AppArg::Home);
         }
     } else if matches!(pages.top_arg(), Some(AppArg::ServerSetup)) {
+        if plx_plex::plex::current_server().is_set() {
+            let endpoints = super::boot::activate_server_owned(bridge);
+            execute_endpoint_outcomes(pages, endpoints);
+            pages.reset_for_profile();
+            super::input::maybe_ask_consent(pages, &mut bridge.consent.ask);
+            bridge.refresh_browse_directory();
+            if plx_data::stores::browse::onboard::asks(
+                bridge.browse_directory(),
+                &plx_plex::plex::session::peek(),
+                &plx_plex::plex::session::current_profile_key(),
+            ) {
+                plx_base::eventlog::log("local server: connected — asking which sources feed Home");
+                nav_root_if_unsettled(pages, AppArg::Onboard);
+            } else {
+                plx_base::eventlog::log("local server: connected — entering Home");
+                nav_root_if_unsettled(pages, AppArg::Home);
+            }
+        }
         return;
-    } else if bridge.auth_read().0.persistence_warning.is_some() {
+    }
+    else if bridge.auth_read().0.persistence_warning.is_some() {
         // A fresh save could not be confirmed durable: keep the report reachable before
         // consent/profile routing, exactly as 0.6.6 did — the warning is answered on the login
         // screen itself (AUTH-03), not by moving on as if it were acknowledged.
