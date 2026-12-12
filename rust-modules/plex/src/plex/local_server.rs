@@ -31,8 +31,9 @@ fn candidate_paths() -> Vec<PathBuf> {
             out.push(candidate);
         }
     }
-    if out.is_empty() {
-        out.push(plx_base::paths::in_runtime_dir("local-server.json"));
+    let runtime = plx_base::paths::in_runtime_dir("local-server.json");
+    if !out.contains(&runtime) {
+        out.push(runtime);
     }
     out
 }

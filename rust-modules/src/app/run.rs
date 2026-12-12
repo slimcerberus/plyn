@@ -2761,7 +2761,7 @@ pub(crate) unsafe fn land_results(app: &mut App, fr: &mut Frame) {
         // called from here and from the two tests that used to keep their own inline copy of this
         // exact `match` (see that function's doc for why sharing it, rather than restating it, is
         // what makes those tests prove anything).
-        if matches!(app.route(), AppArg::Login | AppArg::Profiles) {
+        if matches!(app.route(), AppArg::Login | AppArg::Profiles | AppArg::ServerSetup) {
             super::bridge::follow_auth_landing(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge));
         }
         // dev: an `acct` step on the LOAD DIAL asks for the REAL Account popover, so the

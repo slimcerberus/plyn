@@ -5415,7 +5415,7 @@ pub(crate) fn follow_auth_landing(pages: &mut Dispatcher<AppHost>, bridge: &mut 
             nav_root_if_unsettled(pages, AppArg::Home);
         }
     } else if matches!(pages.top_arg(), Some(AppArg::ServerSetup)) {
-        if plx_plex::plex::current_server().is_set() {
+        if bridge.retained.client_keys.current().is_set() {
             let endpoints = super::boot::activate_server_owned(bridge);
             execute_endpoint_outcomes(pages, endpoints);
             pages.reset_for_profile();
