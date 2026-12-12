@@ -11,7 +11,12 @@ fn clock_elapsed(started: Instant) -> Duration {
     started.elapsed()
 }
 
-pub(super) const LOCAL_GDM_SEARCH: &[u8] = b"M-SEARCH * HTTP/1.1\r\n\r\n";
+pub(super) fn local_gdm_search_packet() -> Vec<u8> {
+    let mut packet = b"M-SEARCH * HTTP/1.1\r\n".to_vec();
+    packet.extend_from_slice(plx_net::net::user_agent_header_line().as_bytes());
+    packet.extend_from_slice(b"\r\n");
+    packet
+}
 
 pub(super) fn discover_local_gdm(
     primary: &ServerRef,
@@ -25,10 +30,11 @@ pub(super) fn discover_local_gdm(
     let socket = UdpSocket::bind(("0.0.0.0", 0)).ok()?;
     socket.set_multicast_ttl_v4(1).ok()?;
     socket.set_broadcast(true).ok()?;
-    let _ = socket.send_to(LOCAL_GDM_SEARCH, ("239.0.0.250", 32414));
-    let _ = socket.send_to(LOCAL_GDM_SEARCH, ("255.255.255.255", 32414));
+    let search = local_gdm_search_packet();
+    let _ = socket.send_to(&search, ("239.0.0.250", 32414));
+    let _ = socket.send_to(&search, ("255.255.255.255", 32414));
     if let Ok(address) = primary.address.parse::<Ipv4Addr>() {
-        let _ = socket.send_to(LOCAL_GDM_SEARCH, (address, 32414));
+        let _ = socket.send_to(&search, (address, 32414));
     }
 
     let deadline = Instant::now() + Duration::from_millis(1200);

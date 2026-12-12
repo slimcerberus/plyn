@@ -1811,54 +1811,6 @@ fn plan_reservation(&self, op: SessionOp, lifecycle: Option<ServerLifecycle>) ->
     } })
 }
 
-fn start_local_discovery(
-    &mut self,
-    primary: plx_plex::plex::session::ServerRef,
-    emit: &mut impl FnMut(SessionFx),
-) -> bool {
-    if !matches!(self.state.phase(), Phase::Idle | Phase::Error | Phase::Deleted)
-        || self.common.pending_commit.is_some()
-        || self.state.pending_erase().is_some()
-        || self.common.pending.values().any(|pending| pending.key.op == SessionOp::Rediscover)
-    {
-        return false;
-    }
-    let Some(WorkReservation { req, pending }) =
-        self.plan_reservation(SessionOp::Rediscover, None)
-    else {
-        return false;
-    };
-    let key = pending.key;
-    let expected = pending.expected.clone();
-    let admission = AdmissionId(req);
-    self.common.next_req = req;
-    self.common.pending.insert(
-        req,
-        Pending {
-            admission: AdmissionState::Awaiting(admission),
-            ..pending
-        },
-    );
-    self.common.authority = BootstrapAuthority::DevPms {
-        primary: primary.clone(),
-        extras: Vec::new(),
-    };
-    let event = AttemptEvent::LocalStart { req };
-    let exit = ExitFx::attempt(self.view(), &event);
-    let entry = EntryFx::attempt(self.view(), &event);
-    exit.emit(emit);
-    let attempt = std::mem::replace(&mut self.state, attempt::Attempt::placeholder());
-    self.state = next_attempt(attempt, event);
-    entry.emit(emit);
-    emit(SessionFx::Work {
-        req,
-        key,
-        admission,
-        input: SessionWork::LocalDiscovery { primary, expected },
-    });
-    true
-}
-
 fn plan_commit(&self, req: u32, arrival: u64, terminal: bool, plan: CommitPlan, delta: CommitDelta) -> Option<CommitPreparation> {
     if self.common.pending_commit.is_some() { return None; }
     let pending = self.common.pending.get(&req)?;
@@ -2468,36 +2420,66 @@ let (flow, context,): (IncidentFlow, IncidentContext,) = (IncidentFlow::SignIn, 
 
 }; true },
 
-            SessionEvent::Command(Command::DiscoverLocalServers) => {
-                if self.start_local_discovery(
-                    plx_plex::plex::session::ServerRef::default(),
-                    &mut |effect| fx.push(effect),
-                ) {
-                    publish = true;
-                    true
+            SessionEvent::Command(Command::DiscoverLocalServers)
+            | SessionEvent::Command(Command::ConnectLocalServer { .. }) => 'local_discovery: {
+                let primary = if let SessionEvent::Command(Command::ConnectLocalServer { origin }) = ev {
+                    let Some(origin) = plx_plex::plex::Origin::parse(origin)
+                        .filter(plx_plex::plex::session::anonymous_local_origin)
+                    else {
+                        break 'local_discovery false;
+                    };
+                    plx_plex::plex::session::ServerRef {
+                        address: origin.host().to_owned(),
+                        port: i64::from(origin.port()),
+                        origin_url: origin.base(),
+                        tier: Some(plx_plex::plex::probe::Location::Local),
+                        ..Default::default()
+                    }
                 } else {
-                    false
+                    plx_plex::plex::session::ServerRef::default()
+                };
+                if !matches!(self.state.phase(), Phase::Idle | Phase::Error | Phase::Deleted)
+                    || self.common.pending_commit.is_some()
+                    || self.state.pending_erase().is_some()
+                    || self.common.pending.values().any(|pending| pending.key.op == SessionOp::Rediscover)
+                {
+                    break 'local_discovery false;
                 }
-            },
-            SessionEvent::Command(Command::ConnectLocalServer { origin }) => 'connect_local_server: {
-                let Some(origin) = plx_plex::plex::Origin::parse(origin)
-                    .filter(plx_plex::plex::session::anonymous_local_origin)
+                let Some(WorkReservation { req, pending }) =
+                    self.plan_reservation(SessionOp::Rediscover, None)
                 else {
-                    break 'connect_local_server false;
+                    break 'local_discovery false;
                 };
-                let primary = plx_plex::plex::session::ServerRef {
-                    address: origin.host().to_owned(),
-                    port: i64::from(origin.port()),
-                    origin_url: origin.base(),
-                    tier: Some(plx_plex::plex::probe::Location::Local),
-                    ..Default::default()
+                let key = pending.key;
+                let expected = pending.expected.clone();
+                let admission = AdmissionId(req);
+                self.common.next_req = req;
+                self.common.pending.insert(
+                    req,
+                    Pending {
+                        admission: AdmissionState::Awaiting(admission),
+                        ..pending
+                    },
+                );
+                self.common.authority = BootstrapAuthority::DevPms {
+                    primary: primary.clone(),
+                    extras: Vec::new(),
                 };
-                if self.start_local_discovery(primary, &mut |effect| fx.push(effect)) {
-                    publish = true;
-                    true
-                } else {
-                    false
-                }
+                let event = AttemptEvent::LocalStart { req };
+                let exit = ExitFx::attempt(self.view(), &event);
+                let entry = EntryFx::attempt(self.view(), &event);
+                exit.emit(&mut |effect| fx.push(effect));
+                let attempt = std::mem::replace(&mut self.state, attempt::Attempt::placeholder());
+                self.state = next_attempt(attempt, event);
+                entry.emit(&mut |effect| fx.push(effect));
+                fx.push(SessionFx::Work {
+                    req,
+                    key,
+                    admission,
+                    input: SessionWork::LocalDiscovery { primary, expected },
+                });
+                publish = true;
+                true
             },
             SessionEvent::Command(Command::ActivateDevBootstrap) => 'activate_dev: {
 
@@ -4115,7 +4097,8 @@ let (message, incident,): (&str, Option<IncidentContext>,) = (message, Some(Inci
         // refused token again, and Try again could never recover. Dropping it makes the retry a
         // new QR sign-in; the incident below is raised exactly as before, so its dedup holds.
         match incident {
-            Some(context) => 'raise_incident: {let (flow, context,): (IncidentFlow, IncidentContext,) = (IncidentFlow::SignIn, context,);
+            Some(context) => 'raise_incident: {
+let (flow, context,): (IncidentFlow, IncidentContext,) = (IncidentFlow::SignIn, context,);
 
         let key = IncidentKey { flow, kind: context.kind, link: context.link };
         if let Some(held) = self.common.incident.as_mut().filter(|held| held.key == key) {

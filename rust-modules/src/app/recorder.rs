@@ -2904,7 +2904,10 @@ mod tests {
         // 0xfe55_9a06_f7a0_5802.
         // Media deletion (#1407) adds the item menu's confirmation state and the hero overflow's Delete
         // subject (only the screen half moves): previously 0x8203_7c2e_b468_11a1.
-        assert_eq!(state_fp(), 0xa291_b164_274b_3065, "current V13 producer census");
+        // ServerSetup joins the registered screen inventory (`ARG_SHAPE` gains `ServerSetup`):
+        // previously 0xa291_b164_274b_3065.
+        assert_eq!(state_fp(), 0xe4ab_1cba_3881_b606, "current V13 producer census");
+        assert_ne!(state_fp(), 0xa291_b164_274b_3065, "the census before ServerSetup");
         assert_ne!(state_fp(), 0x0fcd_7a55_4f3e_99cb, "the census before the Watch Party panel");
         assert_ne!(state_fp(), 0x8203_7c2e_b468_11a1, "the census before media deletion");
         assert_ne!(state_fp(), 0xfe55_9a06_f7a0_5802, "the census before Live TV Browse and its filter menu");

@@ -230,7 +230,9 @@ mod local_server_tests {
 
     #[test]
     fn gdm_search_is_terminated_and_only_accepts_a_verified_local_server() {
-        assert_eq!(ports::LOCAL_GDM_SEARCH, b"M-SEARCH * HTTP/1.1\r\n\r\n");
+        let packet = ports::local_gdm_search_packet();
+        assert!(packet.starts_with(b"M-SEARCH * HTTP/1.1\r\n"));
+        assert!(packet.ends_with(b"\r\n\r\n"));
 
         let primary = ServerRef::default();
         let reply = b"HTTP/1.0 200 OK\r\n\

@@ -2077,7 +2077,7 @@ pub mod word {
     /// `AppArg::Login` arm — see this module's doc for why that equality is load-bearing.
     pub const LOGIN: &str = "login";
     /// The first-run local PMS selection screen.
-    pub const SERVER_SETUP: &str = "server-setup";
+    pub const SERVER_SETUP: &str = "server_setup";
     /// The who's-watching picker (`screens::profiles::ProfilesScreen`). Same spelling as
     /// `app::words::route_word`'s `AppArg::Profiles` arm — see this module's doc.
     pub const PROFILES: &str = "profiles";
@@ -2600,7 +2600,7 @@ impl AppArg {
         use ProbeKind::*;
         let (word, kind) = match self {
             Self::Login => ("login", Login),
-            Self::ServerSetup => ("server-setup", Surface),
+            Self::ServerSetup => ("server_setup", Surface),
             Self::Profiles => ("profiles", Profiles),
             Self::Onboard => ("onboard", Onboard),
             Self::Home => ("home", Content),
@@ -2660,7 +2660,6 @@ pub fn every_page_arg() -> Vec<AppArg> {
     let sid = plx_plex::plex::ServerId::UNSET;
     vec![
         AppArg::Login, AppArg::Profiles, AppArg::Onboard, AppArg::Home, AppArg::Library,
-        AppArg::ServerSetup,
         AppArg::LibraryCollections { section: 0 }, AppArg::LibraryRecommended { section: 0 },
         AppArg::Content(ContentArg::Detail { sid, rk: String::new() }),
         AppArg::Content(ContentArg::Person {
@@ -2669,6 +2668,7 @@ pub fn every_page_arg() -> Vec<AppArg> {
         AppArg::Content(ContentArg::Collection(plx_plex::plex::collections::CollectionRef::by_tag(sid, 0, 1, ""))),
         AppArg::Content(ContentArg::Catalog { hex: [0; 12] }),
         AppArg::Search, AppArg::Watchlist, AppArg::Player, AppArg::LiveTv,
+        AppArg::ServerSetup,
     ]
 }
 

@@ -882,7 +882,7 @@
     {
       "name": "server-setup",
       "tier": "ui",
-      "route": "server-setup",
+      "route": "server_setup",
       "loop_floor": 30,
       "run_secs": 8,
       "warmup_s": 1,
