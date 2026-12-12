@@ -78,7 +78,7 @@ crate-type = ["rlib"]
 # On by default, so every ordinary `make`, every `make test` and every on-device harness run
 # retains both backend implementations. `make RELEASE=1` drops diagnostic defaults and passes
 # the selected backend features explicitly. Inclusion does not qualify or promote URI playback.
-default = ["play-uri", "play-feed", "devtriggers", "threadcheck"]
+default = ["play-uri", "play-feed", "devtools", "devtriggers", "threadcheck"]
 # Explicit production URI transport/driver inclusion. The buffer-feed route remains the default;
 # this feature does not qualify, select or promote a URI playback attempt.
 play-uri = ["dep:plx_play_uri"]
