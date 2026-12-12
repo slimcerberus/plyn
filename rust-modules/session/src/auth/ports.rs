@@ -31,10 +31,10 @@ pub(super) fn discover_local_gdm(
     socket.set_multicast_ttl_v4(1).ok()?;
     socket.set_broadcast(true).ok()?;
     let search = local_gdm_search_packet();
-    let _ = socket.send_to(&search, ("239.0.0.250", 32414));
-    let _ = socket.send_to(&search, ("255.255.255.255", 32414));
+    let _ = socket.send_to(&search, ("239.0.0.250", 32412));
+    let _ = socket.send_to(&search, ("255.255.255.255", 32412));
     if let Ok(address) = primary.address.parse::<Ipv4Addr>() {
-        let _ = socket.send_to(&search, (address, 32414));
+        let _ = socket.send_to(&search, (address, 32412));
     }
 
     let deadline = Instant::now() + Duration::from_millis(1200);
