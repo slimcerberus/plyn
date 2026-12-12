@@ -2444,7 +2444,7 @@
     "description": "Label for the local server address field."
   },
   "browse.server_setup.address_hint": {
-    "value": "192.168.1.25 or media.local",
+    "value": "192.168.x.x or media.local",
     "description": "Example local Plex server address shown when the address field is empty."
   },
   "browse.server_setup.connect": {

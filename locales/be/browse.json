@@ -338,7 +338,7 @@
   "browse.server_setup.title": "Падключэнне да Plex Media Server",
   "browse.server_setup.instructions": "Знайдзіце сервер у сетцы або ўвядзіце яго лакальны адрас.",
   "browse.server_setup.address": "Адрас сервера",
-  "browse.server_setup.address_hint": "192.168.1.25 або media.local",
+  "browse.server_setup.address_hint": "192.168.x.x або media.local",
   "browse.server_setup.connect": "Падключыцца",
   "browse.server_setup.discover": "Знайсці серверы",
   "browse.server_setup.invalid_address": "Увядзіце сапраўдны адрас прыватнай сеткі.",

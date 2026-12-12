@@ -325,7 +325,7 @@
   "browse.server_setup.title": "Poveži se s Plexovim poslužiteljem",
   "browse.server_setup.instructions": "Pronađi poslužitelj na mreži ili unesi njegovu lokalnu adresu.",
   "browse.server_setup.address": "Adresa poslužitelja",
-  "browse.server_setup.address_hint": "192.168.1.25 ili media.local",
+  "browse.server_setup.address_hint": "192.168.x.x ili media.local",
   "browse.server_setup.connect": "Poveži se",
   "browse.server_setup.discover": "Pronađi poslužitelje",
   "browse.server_setup.invalid_address": "Unesi valjanu adresu privatne mreže.",

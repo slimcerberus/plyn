@@ -325,7 +325,7 @@
   "browse.server_setup.title": "Connetti il tuo server Plex",
   "browse.server_setup.instructions": "Trova un server sulla rete oppure inserisci il suo indirizzo locale.",
   "browse.server_setup.address": "Indirizzo del server",
-  "browse.server_setup.address_hint": "192.168.1.25 o media.local",
+  "browse.server_setup.address_hint": "192.168.x.x o media.local",
   "browse.server_setup.connect": "Connetti",
   "browse.server_setup.discover": "Trova server",
   "browse.server_setup.invalid_address": "Inserisci un indirizzo valido della rete privata.",

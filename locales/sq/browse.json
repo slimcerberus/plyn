@@ -312,7 +312,7 @@
   "browse.server_setup.title": "Lidhu me serverin Plex",
   "browse.server_setup.instructions": "Kërko një server në rrjet ose shkruaj adresën lokale.",
   "browse.server_setup.address": "Adresa e serverit",
-  "browse.server_setup.address_hint": "192.168.1.25 ose media.local",
+  "browse.server_setup.address_hint": "192.168.x.x ose media.local",
   "browse.server_setup.connect": "Lidhu",
   "browse.server_setup.discover": "Kërko serverë",
   "browse.server_setup.invalid_address": "Shkruaj një adresë të vlefshme të rrjetit privat.",

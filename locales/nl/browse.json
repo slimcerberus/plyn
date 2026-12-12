@@ -312,7 +312,7 @@
   "browse.server_setup.title": "Verbind met je Plex-server",
   "browse.server_setup.instructions": "Zoek een server op je netwerk of voer het lokale adres in.",
   "browse.server_setup.address": "Serveradres",
-  "browse.server_setup.address_hint": "192.168.1.25 of media.local",
+  "browse.server_setup.address_hint": "192.168.x.x of media.local",
   "browse.server_setup.connect": "Verbinden",
   "browse.server_setup.discover": "Servers zoeken",
   "browse.server_setup.invalid_address": "Voer een geldig adres van het privénetwerk in.",

@@ -312,7 +312,7 @@
   "browse.server_setup.title": "Csatlakozás a Plex médiaszerverhez",
   "browse.server_setup.instructions": "Keress szervert a hálózaton, vagy add meg a helyi címét.",
   "browse.server_setup.address": "Szerver címe",
-  "browse.server_setup.address_hint": "192.168.1.25 vagy media.local",
+  "browse.server_setup.address_hint": "192.168.x.x vagy media.local",
   "browse.server_setup.connect": "Csatlakozás",
   "browse.server_setup.discover": "Szerverek keresése",
   "browse.server_setup.invalid_address": "Érvényes privát hálózati címet adj meg.",
