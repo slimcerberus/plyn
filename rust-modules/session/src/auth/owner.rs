@@ -2445,22 +2445,11 @@ let (flow, context,): (IncidentFlow, IncidentContext,) = (IncidentFlow::SignIn, 
                 {
                     break 'local_discovery false;
                 }
-                let Some(WorkReservation { req, pending }) =
-                    self.plan_reservation(SessionOp::Rediscover, None)
-                else {
-                    break 'local_discovery false;
-                };
-                let key = pending.key;
-                let expected = pending.expected.clone();
+                let Some(req) = ('reservation: { let (op, lifecycle): (SessionOp, Option<ServerLifecycle>) = (SessionOp::Rediscover, None); let Some(WorkReservation { req, pending }) = self.plan_reservation(op, lifecycle) else { break 'reservation None }; self.common.next_req = req; self.common.pending.insert(req, pending); Some(req) }) else { break 'local_discovery false };
+                let key = self.common.pending[&req].key;
+                let expected = self.common.pending[&req].expected.clone();
                 let admission = AdmissionId(req);
-                self.common.next_req = req;
-                self.common.pending.insert(
-                    req,
-                    Pending {
-                        admission: AdmissionState::Awaiting(admission),
-                        ..pending
-                    },
-                );
+                self.common.pending.get_mut(&req).unwrap().admission = AdmissionState::Awaiting(admission);
                 self.common.authority = BootstrapAuthority::DevPms {
                     primary: primary.clone(),
                     extras: Vec::new(),
