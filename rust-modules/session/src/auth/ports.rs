@@ -12,10 +12,9 @@ fn clock_elapsed(started: Instant) -> Duration {
 }
 
 pub(super) fn local_gdm_search_packet() -> Vec<u8> {
-    let mut packet = b"M-SEARCH * HTTP/1.1\r\n".to_vec();
-    packet.extend_from_slice(plx_net::net::user_agent_header_line().as_bytes());
-    packet.extend_from_slice(b"\r\n");
-    packet
+    // PMS GDM responds to a bare M-SEARCH with no additional headers.
+    // Including headers (e.g. User-Agent) causes PMS to silently ignore the packet.
+    b"M-SEARCH * HTTP/1.1\r\n\r\n".to_vec()
 }
 
 pub(super) fn discover_local_gdm(
@@ -31,13 +30,13 @@ pub(super) fn discover_local_gdm(
     socket.set_multicast_ttl_v4(1).ok()?;
     socket.set_broadcast(true).ok()?;
     let search = local_gdm_search_packet();
-    let _ = socket.send_to(&search, ("239.0.0.250", 32412));
-    let _ = socket.send_to(&search, ("255.255.255.255", 32412));
+    let _ = socket.send_to(&search, ("239.0.0.250", 32414));
+    let _ = socket.send_to(&search, ("255.255.255.255", 32414));
     if let Ok(address) = primary.address.parse::<Ipv4Addr>() {
-        let _ = socket.send_to(&search, (address, 32412));
+        let _ = socket.send_to(&search, (address, 32414));
     }
 
-    let deadline = Instant::now() + Duration::from_millis(1200);
+    let deadline = Instant::now() + Duration::from_millis(5000);
     let mut buffer = [0u8; 4096];
     for _ in 0..64 {
         if !live() || Instant::now() >= deadline {

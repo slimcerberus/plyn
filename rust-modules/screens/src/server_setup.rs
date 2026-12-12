@@ -447,6 +447,14 @@ impl<H: AuthLike> Machine<H> for ServerSetupScreen {
                 self.activate(*elem, fx);
                 Handled::Yes
             }
+            ScreenEvent::PressCommit(_) => {
+                if let Some(key) = cx.focus.current {
+                    if key.entry == self.entry {
+                        self.activate(key.elem, fx);
+                    }
+                }
+                Handled::Yes
+            }
             ScreenEvent::Input(input) => match &input.kind {
                 InputKind::SystemKeyboard(up) => {
                     self.editing = *up;

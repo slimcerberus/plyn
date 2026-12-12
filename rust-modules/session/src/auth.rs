@@ -820,9 +820,13 @@ pub fn execute_session_registry(plan: &owner::RegistryPlan, client_id: &str) -> 
             if !primary.token.is_empty()
                 || client_id.is_empty()
                 || !plx_plex::plex::session::anonymous_local_origin(&origin)
-                || plx_plex::plex::session::save_local_server_config(primary).is_err()
             {
                 return false;
+            }
+            // Save the server config so the next boot auto-connects. Log but do not
+            // fail if the write is refused — the registry still works this session.
+            if let Err(error) = plx_plex::plex::session::save_local_server_config(primary) {
+                log(&format!("local server: config save failed ({error:?}) — continuing without persistence"));
             }
             let connection = plx_plex::plex::ConnectionFacts::new(
                 primary.tier,
