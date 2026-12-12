@@ -626,10 +626,16 @@ pub fn note_picture(now_ms: u32) {
 pub fn expects_landing() -> bool {
     let (expects, phase) = with_mut(|m| (m.expects_landing(), m.phase));
     if !expects {
-        crate::player::log(&format!("preview: landing discarded phase={phase:?}"));
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static LAST_LOGGED: AtomicU8 = AtomicU8::new(u8::MAX);
+        let code = phase as u8;
+        if LAST_LOGGED.swap(code, Ordering::Relaxed) != code {
+            crate::player::log(&format!("preview: landing discarded phase={phase:?}"));
+        }
     }
     expects
 }
+
 
 /// Test-only: force the process-wide singleton straight into `phase`, skipping the normal
 /// transition ladder (`start`/`admit`/`bound`/`picture`/…) so a test can probe a phase-gated
