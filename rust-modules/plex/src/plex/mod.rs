@@ -73,6 +73,7 @@ pub mod serverinfo;
 pub mod account;
 pub mod languages;
 pub mod session;
+pub mod local_server;
 
 // WHERE a server is, as one value: scheme + host + port, parsed from a URL and never assembled
 // from an address. The type every layer below the transport passes instead of a bare
