@@ -638,6 +638,156 @@ impl Layout {
     }
 }
 
+/// The cap a Red hint wears.
+const RED_CAP: [f32; 4] = [0.95, 0.25, 0.22, 1.0];
+const RED_CAP_INK: [f32; 4] = [0.08, 0.04, 0.04, 1.0];
+
+/// A repeatable bottom capsule in the hold hint's liquid-glass style, for the remote colour
+/// buttons. Unlike [`HoldHint`] it has no once-per-install lesson: the detail page shows it
+/// whenever a season or the Play disc is highlighted, and hides it when focus leaves, so it
+/// comes back every time. `message` carries one `{key}` object-replacement placeholder for the
+/// Red cap; the detail page supplies the localized text.
+#[derive(Default)]
+pub struct ColorHint {
+    fade: Spring,
+    rise: Spring,
+    visible: bool,
+    message: String,
+}
+
+impl ColorHint {
+    pub fn show(&mut self, message: String) {
+        self.message = message;
+        self.visible = true;
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    pub fn visible(&self) -> bool {
+        self.fade.pos > VISIBLE
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn step(&mut self, dt: f32) {
+        if !self.visible && self.fade.pos <= 0.0 {
+            return;
+        }
+        let target = if self.visible { 1.0 } else { 0.0 };
+        plx_machine::motion::report::decorative(|| self.fade.step(target, K_FADE, dt));
+        plx_machine::motion::report::decorative(|| self.rise.step(target, K_RISE, dt));
+        if !self.visible && self.fade.pos <= 0.0 {
+            self.fade.jump(0.0);
+            self.rise.jump(0.0);
+        }
+    }
+
+    pub fn draw(&self, p: Painter, measure: &dyn Measure) {
+        if !self.visible() {
+            return;
+        }
+        let lay = ColorLayout::resolve(measure, &self.message);
+        let lift = (1.0 - self.rise.pos.clamp(0.0, 1.0)) * RISE_PX;
+        let r = lay.rect(lift);
+        let opacity = self.fade.pos.clamp(0.0, 1.0);
+        let glass = widgets::Glass::DYNAMIC_BACKDROP.backdrop_rising(
+            p,
+            r,
+            lift,
+            r.h * 0.5,
+            [1.0, 1.0, 1.0, opacity],
+            plx_gfx::gfx::GlassRim::Standing,
+            widgets::chip_face(glass_face(), opacity),
+            theme::Material::UltraThin,
+        );
+        let p = p.alpha(opacity);
+        if !glass {
+            let boost = theme::GLASS_RIM_LIGHT[3] - theme::GLASS_RIM[3];
+            p.rect_rimmed(
+                r,
+                r.h * 0.5,
+                theme::TAB_TRACK_TOP,
+                theme::TAB_TRACK_BOT,
+                theme::GLASS_RIM,
+                boost,
+            );
+        }
+        let cy = r.cy();
+        let sz = theme::size::CAPTION;
+        let ty = plx_gfx::text::text_vcenter_y(sz, 0, cy);
+        let x = r.x + PAD_X;
+        if !lay.pre.is_empty() {
+            p.text(lay.pre.as_ptr(), x, ty, sz, theme::TEXT_SECONDARY, 0, 0);
+        }
+        widgets::key_cap_with(
+            p,
+            x + lay.cap_x,
+            cy,
+            CapFace::Label(c"Red"),
+            CapLook {
+                ring: RED_CAP,
+                label: RED_CAP_INK,
+                fill: None,
+                metrics: CapMetrics::HINT,
+            },
+            measure,
+        );
+        if !lay.post.is_empty() {
+            p.text(lay.post.as_ptr(), x + lay.post_x, ty, sz, theme::TEXT_SECONDARY, 0, 0);
+        }
+    }
+}
+
+/// One measured arrangement of a [`ColorHint`] message around its Red cap; the same rule as the
+/// hold hint's layout, with the cap label fixed.
+struct ColorLayout {
+    pre: CString,
+    post: CString,
+    pre_w: f32,
+    cap_w: f32,
+    post_gap: f32,
+    cap_x: f32,
+    post_x: f32,
+    width: f32,
+}
+
+impl ColorLayout {
+    fn resolve(measure: &dyn Measure, message: &str) -> Self {
+        let (pre, post) = widgets::key_hint_parts(message);
+        let trim = |s: CString| CString::new(s.to_string_lossy().trim()).unwrap_or_default();
+        let (pre, post) = (trim(pre), trim(post));
+        let sz = theme::size::CAPTION;
+        let pre_w = if pre.is_empty() { 0.0 } else { measure.width(&pre, sz, false) };
+        let post_w = if post.is_empty() { 0.0 } else { measure.width(&post, sz, false) };
+        let cap_w = widgets::key_cap_w_with(CapFace::Label(c"Red"), CapMetrics::HINT, measure);
+        let post_gap = match post.to_bytes().first() {
+            None | Some(b',' | b'.' | b';' | b':' | b'!' | b'?') => 0.0,
+            Some(_) => RUN_GAP,
+        };
+        let items = [
+            if pre.is_empty() { Item::absent() } else { Item::new(pre_w) },
+            Item::new(cap_w).after(post_gap),
+            if post.is_empty() { Item::absent() } else { Item::new(post_w) },
+        ];
+        let run = HStack::new(&items, RUN_GAP, Align::Leading(0.0));
+        let at = |i: usize| run.span(i).map_or(0.0, |s| s.0);
+        Self { pre, post, pre_w, cap_w, post_gap, cap_x: at(1), post_x: at(2), width: 2.0 * PAD_X + run.width() }
+    }
+
+    fn rect(&self, lift: f32) -> Rect {
+        Rect::new(
+            (crate::consts::SCR_W - self.width) * 0.5,
+            crate::consts::SCR_H - BOTTOM - HEIGHT + lift,
+            self.width,
+            HEIGHT,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The schedule is pure arithmetic over `dt`; the motion half touches `plx_machine::idle`'s

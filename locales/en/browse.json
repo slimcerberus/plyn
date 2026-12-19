@@ -330,6 +330,16 @@
     "translate": false,
     "description": "Item menu row on a show: build and play a shuffled, repeating playlist of every episode in every season."
   },
+  "browse.menu.red_shuffle_season_hint": {
+    "value": "Shuffles this season with \ufffc",
+    "translate": false,
+    "description": "Detail page repeatable hint: Red on a season pill shuffles that season."
+  },
+  "browse.menu.red_shuffle_series_hint": {
+    "value": "Shuffles the series with \ufffc",
+    "translate": false,
+    "description": "Detail page repeatable hint: Red on the Play disc shuffles the whole series."
+  },
   "browse.menu.remove_deck": {
     "value": "Remove from Deck",
     "description": "browse menu remove_deck"

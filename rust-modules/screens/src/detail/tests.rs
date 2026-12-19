@@ -161,6 +161,8 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
         entry: EntryId(7),
         sid,
         rk: rk.into(),
+        color_hint: Default::default(),
+        color_dwell: None,
         keys: vec![], next_elem: FIRST_ITEM_ELEM, key_by_local: Default::default(),
         local_by_key: Default::default(), prev_by_key: Default::default(), gone: Default::default(), return_pending: false,
         pending_season: None,
@@ -2121,6 +2123,163 @@ fn episode_text_ok_activates_on_down_without_arming_a_holdable_press() {
         &effect.fx,
         Fx::App(AppFx::Content(ContentReq::Push(ContentArg::Detail { rk, .. }))) if rk == "e2"
     )));
+    clear();
+}
+
+#[test]
+fn red_on_a_season_pill_shuffles_that_season() {
+    let sid = ServerId::UNSET;
+    let mut d = detail(sid, "show");
+    d.rk = "show-rk".into();
+    d.seasons[0].rk = "season-rk".into();
+    let show_rk = d.rk.clone();
+    let first_index = d.seasons[0].index;
+    let _guard = install(d.clone());
+    let mut screen = bare(&_guard, sid, "show-rk");
+    screen.sync_keys(test_store().view());
+    let tab = season::elem(0).unwrap();
+    let event = ScreenEvent::Input(InputEvent {
+        at: Default::default(),
+        source: plx_machine::machine::Source::Script,
+        kind: InputKind::Key {
+            key: Key::Other,
+            sym: 0,
+            wcode: plx_ui::consts::WCODE_RED,
+            edge: Edge::Down,
+            at_edge: false,
+        },
+    });
+    let (handled, effects) = step(&mut screen, &event, Some(tab));
+    assert_eq!(handled, Handled::Yes, "Red must be consumed, not fall through to the focus engine");
+    assert!(
+        effects.iter().any(|effect| matches!(
+            &effect.fx,
+            Fx::App(AppFx::ItemMenu(req))
+                if matches!(
+                    req.act,
+                    crate::item_menu::Action::ShuffleSeason(ref rk, index)
+                        if rk.as_str() == "season-rk" && index as i64 == first_index
+                ) && req.item.is_none()
+                    && matches!(req.season, Some((ref show, index)) if show == &show_rk && index == first_index)
+        )),
+        "Red on a season pill must request that season's shuffled playlist"
+    );
+    // The hint is the repeatable reminder, not a one-shot toast: let it fade in and check it.
+    for ms in (0..256).step_by(16) {
+        let (_, _) = step(
+            &mut screen,
+            &ScreenEvent::Tick(plx_machine::machine::Tick { ms, dt_us: 16_667 }),
+            Some(tab),
+        );
+    }
+    assert!(screen.color_hint.visible(), "Red must leave the hold-hint-style capsule up");
+    assert!(
+        screen.color_hint.message().contains("Shuffles this season"),
+        "the season hint names the season action"
+    );
+    clear();
+}
+
+#[test]
+fn red_on_the_play_disc_shuffles_the_series() {
+    let sid = ServerId::UNSET;
+    let mut d = detail(sid, "show");
+    d.rk = "show-rk".into();
+    let show_rk = d.rk.clone();
+    let _guard = install(d.clone());
+    let mut screen = bare(&_guard, sid, "show-rk");
+    screen.sync_keys(test_store().view());
+    let event = ScreenEvent::Input(InputEvent {
+        at: Default::default(),
+        source: plx_machine::machine::Source::Script,
+        kind: InputKind::Key {
+            key: Key::Other,
+            sym: 0,
+            wcode: plx_ui::consts::WCODE_RED,
+            edge: Edge::Down,
+            at_edge: false,
+        },
+    });
+    let (handled, effects) = step(&mut screen, &event, Some(hero::HeroCtl::Play.elem()));
+    assert_eq!(handled, Handled::Yes, "Red must be consumed, not fall through to the focus engine");
+    assert!(
+        effects.iter().any(|effect| matches!(
+            &effect.fx,
+            Fx::App(AppFx::ItemMenu(req))
+                if matches!(
+                    req.act,
+                    crate::item_menu::Action::ShuffleSeries(ref rk) if rk == &show_rk
+                )
+                    && req.item.is_none()
+                    && req.season.is_none()
+        )),
+        "Red on Play must request the whole series' shuffled playlist"
+    );
+    // The same repeatable hint, on the Play disc.
+    for ms in (0..256).step_by(16) {
+        let (_, _) = step(
+            &mut screen,
+            &ScreenEvent::Tick(plx_machine::machine::Tick { ms, dt_us: 16_667 }),
+            Some(hero::HeroCtl::Play.elem()),
+        );
+    }
+    assert!(screen.color_hint.visible(), "Red must leave the hold-hint-style capsule up");
+    assert!(
+        screen.color_hint.message().contains("Shuffles the series"),
+        "the Play hint names the series action"
+    );
+    clear();
+}
+
+#[test]
+fn the_red_hint_returns_on_every_highlight() {
+    let sid = ServerId::UNSET;
+    let mut d = detail(sid, "show");
+    d.rk = "show-rk".into();
+    d.seasons[0].rk = "season-rk".into();
+    let _guard = install(d.clone());
+    let mut screen = bare(&_guard, sid, "show-rk");
+    screen.sync_keys(test_store().view());
+    let tab = screen.engine_key(season::elem(0).unwrap()).unwrap();
+    let other = episodes::elem(0, episodes::Row::Text).unwrap();
+
+    // Highlight the season: the hint appears after its dwell and fade.
+    for ms in (0..1200).step_by(16) {
+        let (_, _) = step(
+            &mut screen,
+            &ScreenEvent::Tick(plx_machine::machine::Tick { ms, dt_us: 16_667 }),
+            Some(tab),
+        );
+    }
+    assert!(screen.color_hint.visible(), "the hint should appear on the first highlight");
+    assert!(
+        screen.color_hint.message().contains("Shuffles this season"),
+        "the season hint"
+    );
+
+    // Move focus off both colour targets: it hides...
+    for ms in (1200..2000).step_by(16) {
+        let (_, _) = step(
+            &mut screen,
+            &ScreenEvent::Tick(plx_machine::machine::Tick { ms, dt_us: 16_667 }),
+            Some(other),
+        );
+    }
+    assert!(!screen.color_hint.visible(), "the hint should hide when focus leaves the controls");
+
+    // ...and come back, with its own dwell, the next time the season is highlighted.
+    for ms in (2000..3400).step_by(16) {
+        let (_, _) = step(
+            &mut screen,
+            &ScreenEvent::Tick(plx_machine::machine::Tick { ms, dt_us: 16_667 }),
+            Some(tab),
+        );
+    }
+    assert!(screen.color_hint.visible(), "the hint must return on the next highlight");
+    assert!(
+        screen.color_hint.message().contains("Shuffles this season"),
+        "the returned hint is still the season hint"
+    );
     clear();
 }
 

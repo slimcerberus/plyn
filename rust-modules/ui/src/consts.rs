@@ -179,6 +179,13 @@ pub const SDLK_CLEAR: c_uint = 156 | (1 << 30);
 // beside them, so nothing is lost. Those two do NOT inherit the freed names: a constant that
 // silently changes value is how a doc or a log predating the change comes to read as the opposite
 // of what it says.
+/// The LG colour-button wcodes, from the dev-remote table (`labcfg::config`): RED 486,
+/// GREEN 487, YELLOW 488, BLUE 489. They arrive in the `wcode` field alone on the LG remote.
+pub const WCODE_RED: c_uint = 486;
+pub const WCODE_GREEN: c_uint = 487;
+pub const WCODE_YELLOW: c_uint = 488;
+pub const WCODE_BLUE: c_uint = 489;
+
 /// Magic-Remote transport keys. The ONE home for these wcodes: [`classify`] below resolves them
 /// for the key handler, and `app.rs`'s remote-injection token map and desktop-keyboard stand-in
 /// both build presses from these names.

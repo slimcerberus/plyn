@@ -90,6 +90,8 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
         entry: EntryId(8),
         sid,
         rk: rk.into(),
+        color_hint: Default::default(),
+        color_dwell: None,
         keys: Vec::new(),
         next_elem: FIRST_ITEM_ELEM,
         key_by_local: Default::default(),

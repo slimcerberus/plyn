@@ -846,23 +846,95 @@ pub(crate) unsafe fn menu_play_tick_with(
 /// the server, open the queue) and must not run on the press frame. The worker
 /// sends the finished queue through a one-shot channel; [`menu_play_tick`] polls
 /// it and starts playback with that queue, so the player follows the playlist.
+/// The playlist name a build should use: the captured row when it is the target, else the
+/// loaded show (the detail page passes no row, only its season/show keys). The name is display
+/// metadata only; the playlist itself is keyed by `rk`.
+fn playlist_request_name(
+    item: Option<&plx_data::pms::PmsMovie>,
+    current: Option<&plx_data::metadata::Detail>,
+    series: bool,
+    season: Option<i64>,
+    scope: Option<&(String, i64)>,
+    rk: &str,
+) -> String {
+    if let Some(m) = item.filter(|m| m.rk == rk) {
+        return if series {
+            format!("{} (Shuffled)", m.title)
+        } else {
+            format!("{} - {}", m.show_title, m.title)
+        };
+    }
+    if let Some(d) = current {
+        if series {
+            if d.rk == rk || d.kind == "show" {
+                return format!("{} (Shuffled)", d.title);
+            }
+        } else if let Some((show_rk, index)) = scope {
+            if d.rk == *show_rk || d.kind == "show" {
+                return format!("{} - Season {}", d.title, index.max(&0));
+            }
+        }
+    }
+    if series {
+        format!("{} (Shuffled)", rk)
+    } else {
+        format!("Season {}", season.unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod playlist_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_detail_season_and_series_use_the_loaded_show() {
+        let show = plx_data::metadata::Detail {
+            rk: "show".into(),
+            kind: "show".into(),
+            title: "Show".into(),
+            ..Default::default()
+        };
+        let scope = ("show".into(), 2);
+        assert_eq!(
+            playlist_request_name(
+                None,
+                Some(&show),
+                false,
+                Some(2),
+                Some(&scope),
+                "season-rk",
+            ),
+            "Show - Season 2"
+        );
+        assert_eq!(
+            playlist_request_name(None, Some(&show), true, None, None, "show"),
+            "Show (Shuffled)"
+        );
+
+        let season = plx_data::pms::PmsMovie {
+            rk: "season-rk".into(),
+            show_rk: "show".into(),
+            title: "S2".into(),
+            show_title: "Show".into(),
+            kind: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            playlist_request_name(Some(&season), None, false, Some(2), None, "season-rk"),
+            "Show - S2"
+        );
+    }
+}
+
 fn start_playlist_build(
     sid: plx_plex::plex::ServerId,
     rk: &str,
     series: bool,
     shuffle: bool,
-    item: Option<&plx_data::pms::PmsMovie>,
+    name: String,
     now: u32,
     menu_play_await: &mut Option<MenuPlayAwait>,
 ) {
-    let Some(item) = item.filter(|m| m.rk == rk) else {
-        return;
-    };
-    let name = if series {
-        format!("{} (Shuffled)", item.title)
-    } else {
-        format!("{} - {}", item.show_title, item.title)
-    };
     let rk_owned = rk.to_string();
     let rk_queue = rk_owned.clone();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1506,14 +1578,34 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
         // Build a playlist from this season or show and play it from a queue opened on
         // that playlist. The build runs off the press frame; the wait plays the queue's
         // first item once the worker lands (see `start_playlist_build`).
-        Action::PlaylistSeason(rk, _) => {
-            start_playlist_build(sid, &rk, false, false, item.as_ref(), now, menu_play_await);
+        Action::PlaylistSeason(rk, season_index) => {
+            let current = bridge.metadata_view().current();
+            let name = playlist_request_name(
+                item.as_ref(),
+                current,
+                false,
+                Some(season_index as i64),
+                season.as_ref(),
+                &rk,
+            );
+            start_playlist_build(sid, &rk, false, false, name, now, menu_play_await);
         }
-        Action::ShuffleSeason(rk, _) => {
-            start_playlist_build(sid, &rk, false, true, item.as_ref(), now, menu_play_await);
+        Action::ShuffleSeason(rk, season_index) => {
+            let current = bridge.metadata_view().current();
+            let name = playlist_request_name(
+                item.as_ref(),
+                current,
+                false,
+                Some(season_index as i64),
+                season.as_ref(),
+                &rk,
+            );
+            start_playlist_build(sid, &rk, false, true, name, now, menu_play_await);
         }
         Action::ShuffleSeries(rk) => {
-            start_playlist_build(sid, &rk, true, true, item.as_ref(), now, menu_play_await);
+            let current = bridge.metadata_view().current();
+            let name = playlist_request_name(item.as_ref(), current, true, None, None, &rk);
+            start_playlist_build(sid, &rk, true, true, name, now, menu_play_await);
         }
         // The deck card's Play row (OK opens the page): the same captured-row launch as Play from
         // Start, resuming instead of restarting. The row only exists on a Card menu, never on the

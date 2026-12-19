@@ -386,6 +386,13 @@ pub struct DetailScreen {
     /// per surface). Paint-only: not hashed,
     /// not in [`SHAPE`].
     hold_hint: plx_ui::hold_hint::HoldHint,
+    /// The repeatable Red-button capsule in the hold hint's glass style. Unlike the hold hint it
+    /// has no once-per-install lesson: the detail page shows it while a season or the Play disc is
+    /// highlighted and hides it when focus leaves, so it returns every time. Paint-only.
+    color_hint: plx_ui::hold_hint::ColorHint,
+    /// The focus element the Red hint's dwell is counting from, and the tick it started; None
+    /// when focus is not on a season/Play control. Paint-only.
+    color_dwell: Option<(u32, u32)>,
 }
 
 /// Snapshot of every metadata-dependent read [`DetailScreen::spot`] needs, taken while a real
@@ -629,6 +636,8 @@ impl DetailScreen {
             layout_pinned: Cell::new(false),
             spot_facts: SpotFacts::default(),
             hold_hint: plx_ui::hold_hint::HoldHint::new(),
+            color_hint: Default::default(),
+            color_dwell: None,
         }
     }
 
@@ -2576,6 +2585,74 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                         }
                     }
                 }
+                // LG colour button: Red on a focused season pill shuffles that season, and Red on the
+                // focused Play disc shuffles the whole series. Both are direct, not hold-OK: the
+                // C2's OK repeats on a short press, while Red is one press. The toast is the same
+                // bottom reminder the hold hint teaches; the action runs through the app's own
+                // playlist worker.
+                if let InputKind::Key { wcode, edge: Edge::Down, .. } = input.kind {
+                    if wcode == plx_ui::consts::WCODE_RED {
+                        let focus_key = cx.focus.current.filter(|k| k.entry == self.entry);
+                        let focused_located = focus_key.and_then(|k| self.locate(k.elem, meta));
+                        if let Some(located) = focused_located {
+                            match located {
+                                Located::Season(i) => {
+                                    // The focused season's own row, not a focus lookup by key:
+                                    // the tab's engine key and the season's local key can differ.
+                                    if let Some(d) = self.detail(meta) {
+                                        if let Some(s) = d.seasons.get(i) {
+                                            if !s.rk.is_empty() {
+                                                let req = crate::registry::ItemMenuReq {
+                                                    act: crate::item_menu::Action::ShuffleSeason(
+                                                        s.rk.clone(),
+                                                        s.index as i32,
+                                                    ),
+                                                    sid: self.sid,
+                                                    item: None,
+                                                    season: Some((d.rk.clone(), s.index)),
+                                                    loaded_episode: false,
+                                                    from_home: false,
+                                                };
+                                                self.color_hint.show(
+                                                    plx_os::i18n::msg::browse_menu_red_shuffle_season_hint().to_owned(),
+                                                );
+                                                self.color_dwell =
+                                                    Some((focus_key.map(|k| k.elem).unwrap_or(0), input.at.ms));
+                                                fx.push(Fx::App(AppFx::ItemMenu(req)));
+                                                return Handled::Yes;
+                                            }
+                                        }
+                                    }
+                                }
+                                Located::Hero(hero::HeroCtl::Play) => {
+                                    if let Some(d) = self.detail(meta) {
+                                        let show_rk = if d.kind == "season" {
+                                            d.parent_rk.clone()
+                                        } else {
+                                            d.rk.clone()
+                                        };
+                                        let req = crate::registry::ItemMenuReq {
+                                            act: crate::item_menu::Action::ShuffleSeries(show_rk),
+                                            sid: self.sid,
+                                            item: None,
+                                            season: None,
+                                            loaded_episode: false,
+                                            from_home: false,
+                                        };
+                                        self.color_hint.show(
+                                            plx_os::i18n::msg::browse_menu_red_shuffle_series_hint().to_owned(),
+                                        );
+                                        self.color_dwell =
+                                            Some((focus_key.map(|k| k.elem).unwrap_or(0), input.at.ms));
+                                        fx.push(Fx::App(AppFx::ItemMenu(req)));
+                                        return Handled::Yes;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 // Any key-down, pointer motion, click, drag or wheel is the viewer acting at the seat
                 // they hold, the Library's rule (`LibraryScreen`'s `Input` arm): a wheel or a hover on
                 // the focused control moves no focus, so no `FocusMoved` ends the claim. It counts
@@ -3093,6 +3170,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         self.record_stops(f);
         // A standing note, never a target: over the page, records no stop and no hit rect.
         self.hold_hint.draw(f.painter, f.measure);
+        self.color_hint.draw(f.painter, f.measure);
         // **This page draws no panel at all any more.** All three of its own — *Also available*,
         // *Track information* and *About* — are `ModalStack` surfaces since phase 10, so the
         // container draws each after this page, with its scrim, on its own appear spring.
@@ -4394,10 +4472,43 @@ impl DetailScreen {
             self.preview_tick(t.ms, dt, focused, plx_media::player::duration_ns(H::session(cx)),
                 plx_media::route::is_preview(H::session(cx)) && H::transport_paused(cx), fx, meta);
         }
+        // The repeatable Red reminder: while a season pill or the Play disc is highlighted,
+        // show the hold-hint-style capsule after a short dwell; focus elsewhere hides it, and a
+        // new highlight starts its own dwell, so it returns every time. It is not the once-per-
+        // install hold hint.
+        let color_target = match focused.as_ref() {
+            Some(Located::Season(_)) => {
+                Some(plx_os::i18n::msg::browse_menu_red_shuffle_season_hint().to_owned())
+            }
+            Some(Located::Hero(hero::HeroCtl::Play)) => {
+                Some(plx_os::i18n::msg::browse_menu_red_shuffle_series_hint().to_owned())
+            }
+            _ => None,
+        };
+        let color_elem = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
+        match color_target {
+            Some(msg) => {
+                let elem = color_elem.unwrap_or(0);
+                if !matches!(self.color_dwell, Some((e, _)) if e == elem) {
+                    self.color_dwell = Some((elem, t.ms));
+                    self.color_hint.hide();
+                }
+                let started = self.color_dwell.map(|(_, s)| s).unwrap_or(t.ms);
+                if !self.color_hint.visible() && t.ms.saturating_sub(started) >= 700 {
+                    self.color_hint.show(msg);
+                }
+            }
+            None => {
+                self.color_dwell = None;
+                self.color_hint.hide();
+            }
+        }
+
         let hint = self.hint_input(cx, focused);
         if let Some(event) = self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
             fx.push(Fx::HoldHint(event));
         }
+        self.color_hint.step(dt);
     }
 
     /// The two screen-specific answers the hold hint needs (`ui::hold_hint`, "Adopting it"): the
