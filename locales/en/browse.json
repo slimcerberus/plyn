@@ -315,6 +315,21 @@
     "value": "Go to Movie",
     "description": "browse menu go_movie"
   },
+  "browse.menu.play_season": {
+    "value": "Play Season",
+    "translate": false,
+    "description": "Item menu row on a season: build and play a playlist of every episode in the season."
+  },
+  "browse.menu.shuffle_season": {
+    "value": "Shuffle Season",
+    "translate": false,
+    "description": "Item menu row on a season: build and play a shuffled, repeating playlist of every episode in the season."
+  },
+  "browse.menu.shuffle_series": {
+    "value": "Shuffle Series",
+    "translate": false,
+    "description": "Item menu row on a show: build and play a shuffled, repeating playlist of every episode in every season."
+  },
   "browse.menu.remove_deck": {
     "value": "Remove from Deck",
     "description": "browse menu remove_deck"

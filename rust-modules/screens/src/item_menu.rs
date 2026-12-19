@@ -519,13 +519,13 @@ fn build_card(
                 ItemRow::PlaylistSeason,
                 RowKind::Button,
                 Action::PlaylistSeason(m.rk.clone(), m.season_index),
-                Row::new("Play Season").licon(Icon::Play),
+                Row::new(plx_os::i18n::msg::browse_menu_play_season()).licon(Icon::Play),
             );
             sec = sec.item(
                 ItemRow::ShuffleSeason,
                 RowKind::Button,
                 Action::ShuffleSeason(m.rk.clone(), m.season_index),
-                Row::new("Shuffle Season").licon(Icon::Collection),
+                Row::new(plx_os::i18n::msg::browse_menu_shuffle_season()).licon(Icon::Collection),
             );
             sec = sec.separator();
         }
@@ -534,7 +534,7 @@ fn build_card(
                 ItemRow::ShuffleSeries,
                 RowKind::Button,
                 Action::ShuffleSeries(m.rk.clone()),
-                Row::new("Shuffle Series").licon(Icon::Collection),
+                Row::new(plx_os::i18n::msg::browse_menu_shuffle_series()).licon(Icon::Collection),
             );
             sec = sec.separator();
         }
