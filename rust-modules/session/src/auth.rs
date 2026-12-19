@@ -829,7 +829,7 @@ pub fn execute_session_registry(plan: &owner::RegistryPlan, client_id: &str) -> 
             }
             // Save the server config so the next boot auto-connects. Log but do not
             // fail if the write is refused — the registry still works this session.
-            if let Err(error) = plx_plex::plex::session::save_local_server_config(primary) {
+            if let Err(error) = plx_plex::plex::local_server::save_local_server_config(primary) {
                 log(&format!("local server: config save failed ({error:?}) — continuing without persistence"));
             }
             let connection = plx_plex::plex::ConnectionFacts::new(

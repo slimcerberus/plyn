@@ -694,7 +694,7 @@ pub(crate) unsafe fn construct(
         None => plx_plex::plex::session::load(),
     };
     let local_server = if initial.is_none() {
-        match plx_plex::plex::session::load_local_server_config() {
+        match plx_plex::plex::local_server::load_local_server_config() {
             Ok(server) => server,
             Err(error) => {
                 log(&format!("local server config rejected: {error}"));
@@ -1051,17 +1051,6 @@ pub(crate) unsafe fn construct(
             }
             BootTo::Home
         } else { BootTo::Login }
-    } else if let Some(server) = local_server.as_ref() {
-        log("boot: connecting to the configured local Plex server");
-        super::bridge::execute_session_command(
-            pages,
-            plx_session::auth::SessionCmd::ConnectLocalServer {
-                origin: server.origin_url.clone(),
-            },
-        );
-        pages.frame_with(bridge, plx_machine::machine::Tick::default(), Vec::new(), Vec::new(),
-            rec, false);
-        BootTo::ServerSetup
     } else if session.can_go_local() {
         if session.boot_shows_picker(pick_user.is_some()) {
             // The Session owner installs the avatar read client and retained grants, publishes
@@ -1103,6 +1092,17 @@ pub(crate) unsafe fn construct(
                 BootTo::ServerSetup
             }
         }
+    } else if let Some(server) = local_server.as_ref() {
+        log("boot: connecting to the configured local Plex server");
+        super::bridge::execute_session_command(
+            pages,
+            plx_session::auth::SessionCmd::ConnectLocalServer {
+                origin: server.origin_url.clone(),
+            },
+        );
+        pages.frame_with(bridge, plx_machine::machine::Tick::default(), Vec::new(), Vec::new(),
+            rec, false);
+        BootTo::ServerSetup
     } else {
         log("boot: no Plex account or configured local server — opening server setup");
         BootTo::ServerSetup

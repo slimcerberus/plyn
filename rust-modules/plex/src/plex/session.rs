@@ -530,161 +530,38 @@ impl std::fmt::Debug for OpaqueExtensions {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LocalServerConfig {
-    version: u32,
-    origin: String,
-    name: String,
-    #[serde(rename = "machineId")]
-    machine_id: String,
+pub use super::local_server::{
+    anonymous_local_origin, load_local_server_config, parse_local_server_config,
+    save_local_server_config,
+};
+
+pub(super) fn load_local_server_from_session() -> Option<Value> {
+    let _io = io();
+    peek_locked().extensions.0.get("local_server").cloned()
 }
 
-/// Whether an origin is explicitly local enough for credential-free access.
-pub fn anonymous_local_origin(origin: &Origin) -> bool {
-    match origin.host().parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback(),
-        Ok(std::net::IpAddr::V6(ip)) => ip.is_unique_local() || ip.is_loopback(),
-        Err(_) => origin.host().ends_with(".local") && origin.host().len() > 6,
-    }
-}
-
-fn local_server_config_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(format!(
-        "/media/internal/.{}-local-server.json",
-        plx_base::paths::app_id()
-    ))
-}
-
-fn local_config_server(config: LocalServerConfig) -> Result<ServerRef, String> {
-    if config.version != 1
-        || config.name.len() > 80
-        || config.machine_id.len() > 128
-        || !config
-            .machine_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err("unsupported local server configuration".into());
-    }
-    let origin =
-        Origin::parse(&config.origin).ok_or_else(|| "invalid local server origin".to_owned())?;
-    if !anonymous_local_origin(&origin) {
-        return Err("anonymous server must use a local origin".into());
-    }
-    Ok(ServerRef {
-        name: config.name,
-        machine_id: config.machine_id,
-        address: origin.host().to_owned(),
-        port: i64::from(origin.port()),
-        origin_url: origin.base(),
-        tier: Some(Location::Local),
-        ..Default::default()
-    })
-}
-
-pub fn parse_local_server_config(bytes: &[u8]) -> Result<ServerRef, String> {
-    if bytes.len() > 4096 {
-        return Err("local server configuration exceeds 4096 bytes".into());
-    }
-    let config: LocalServerConfig = serde_json::from_slice(bytes)
-        .map_err(|_| "invalid local server configuration".to_owned())?;
-    local_config_server(config)
-}
-
-pub fn load_local_server_config() -> Result<Option<ServerRef>, String> {
-    use std::io::Read;
-
-    let path = local_server_config_path();
-    let (mut file, _) = match open_owned_regular(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("could not read local server configuration".into()),
-    };
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "could not read local server configuration".to_owned())?;
-    parse_local_server_config(&bytes).map(Some)
-}
-
-pub fn save_local_server_config(server: &ServerRef) -> Result<(), String> {
-    let origin = server.origin();
-    if !server.token.is_empty() || !anonymous_local_origin(&origin) {
-        return Err("anonymous server must use a tokenless local origin".into());
-    }
-    let bytes = serde_json::to_vec(&LocalServerConfig {
-        version: 1,
-        origin: origin.base(),
-        name: server.name.clone(),
-        machine_id: server.machine_id.clone(),
-    })
-    .map_err(|_| "could not encode local server configuration".to_owned())?;
-    parse_local_server_config(&bytes)?;
-    write_atomic(&local_server_config_path(), &bytes)
-        .map_err(|error| format!("could not save local server configuration: {error:?}"))
-}
-
-#[cfg(test)]
-mod local_server_config_tests {
-    use super::*;
-
-    #[test]
-    fn anonymous_local_origins_accept_private_addresses_and_mdns_names_only() {
-        for value in [
-            "http://192.168.1.25:32400",
-            "http://[fd00::25]:32400",
-            "http://[::1]:32400",
-            "http://media.local:32400",
-        ] {
-            let origin = Origin::parse(value).unwrap();
-            assert!(anonymous_local_origin(&origin), "{value}");
+pub(super) fn save_local_server_in_session(value: Value) -> bool {
+    let mut already = false;
+    let outcome = update_with_outcome(|current| {
+        if current.extensions.0.get("local_server") == Some(&value) {
+            already = true;
+            return None;
         }
-        for value in [
-            "http://203.0.113.8:32400",
-            "http://example.com:32400",
-            "http://169.254.1.3:32400",
-            "http://[2001:db8::1]:32400",
-        ] {
-            let origin = Origin::parse(value).unwrap();
-            assert!(!anonymous_local_origin(&origin), "{value}");
-        }
-    }
-
-    #[test]
-    fn local_config_round_trip_is_tokenless_and_validates_identity() {
-        let server = ServerRef {
-            name: "Living room".into(),
-            machine_id: "machine-123".into(),
-            address: "192.168.1.25".into(),
-            port: 32400,
-            origin_url: "http://192.168.1.25:32400".into(),
-            tier: Some(Location::Local),
-            ..Default::default()
-        };
-        let bytes = serde_json::to_vec(&LocalServerConfig {
-            version: 1,
-            origin: server.origin_url.clone(),
-            name: server.name.clone(),
-            machine_id: server.machine_id.clone(),
+        let mut next = current.clone();
+        next.extensions.0.insert("local_server".to_owned(), value);
+        Some(next)
+    });
+    already
+        || outcome.is_some_and(|write| {
+            matches!(
+                write.classify(),
+                async_persistence::CompletionOutcome::Durable(_)
+            ) || matches!(
+                write.outcome,
+                async_persistence::PersistOutcome::PersistedSealed
+                    | async_persistence::PersistOutcome::PersistedPlaintext
+            )
         })
-        .unwrap();
-        let restored = parse_local_server_config(&bytes).unwrap();
-        assert_eq!(restored.origin().base(), server.origin().base());
-        assert_eq!(restored.machine_id, server.machine_id);
-        assert!(restored.token.is_empty());
-
-        assert!(parse_local_server_config(
-            br#"{"version":1,"origin":"http://192.168.1.25:32400","name":"PMS","machineId":"bad/id"}"#
-        )
-        .is_err());
-        assert!(parse_local_server_config(
-            br#"{"version":1,"origin":"http://203.0.113.8:32400","name":"PMS","machineId":"machine-123"}"#
-        )
-        .is_err());
-        assert!(parse_local_server_config(&vec![b'x'; 4097]).is_err());
-    }
 }
 
 /// The full persisted session. Empty fields mean "not logged in yet" for that stage.
