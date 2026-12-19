@@ -258,3 +258,4 @@ rust-modules/target*-none/
 
 # Empryo local workspace state, reviews and scratch artifacts.
 /.empryo/
+.kilo/kilo.jsonc

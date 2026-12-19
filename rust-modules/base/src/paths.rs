@@ -68,7 +68,7 @@ pub const STABLE_APP_ID: &str = "com.beb.plxnative";
 /// more: the directory a process falls back to when its executable path cannot be read is the
 /// platform's to state ([`Layout::fallback_dir`]); the webOS platform spells the same directory in its
 /// own table, and a test there holds the two together through [`session_candidates`].
-const LEGACY_APP_DIR: &str = "/media/developer/apps/usr/palm/applications/com.beb.plxnative";
+pub const LEGACY_APP_DIR: &str = "/media/developer/apps/usr/palm/applications/com.beb.plxnative";
 
 /// **Which install this process is** — `com.beb.plxnative` for the app users get, or
 /// `com.beb.plxnative.<flavour>` for a developer build sitting beside it on the same television.
