@@ -866,7 +866,9 @@ fn start_playlist_build(
     let rk_owned = rk.to_string();
     let rk_queue = rk_owned.clone();
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    // The app's only worker door (`task::spawn_small`), not a raw `thread::spawn`: the deps gate
+    // allows zero raw spawns outside task.rs, and the worker lane is what store fetches use.
+    let spawned = plx_base::task::spawn_small("playlist-build", move || {
         let result = if series {
             plx_plex::plex::playlist::build_series_playlist(sid, &name, &rk_queue, shuffle, shuffle)
         } else {
@@ -874,6 +876,11 @@ fn start_playlist_build(
         };
         let _ = tx.send(result);
     });
+    if !spawned {
+        *menu_play_await = None;
+        plx_base::eventlog::log("playlist: build worker refused");
+        return;
+    }
     *menu_play_await = Some(MenuPlayAwait {
         playlist_rx: Some(Arc::new(Mutex::new(Some(rx)))),
         deadline: now.wrapping_add(300_000),
