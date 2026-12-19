@@ -2603,7 +2603,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                                         if let Some(s) = d.seasons.get(i) {
                                             if !s.rk.is_empty() {
                                                 let req = crate::registry::ItemMenuReq {
-                                                    act: crate::item_menu::Action::ShuffleSeason(
+                                                    act: crate::registry::ItemMenuAction::ShuffleSeason(
                                                         s.rk.clone(),
                                                         s.index as i32,
                                                     ),
@@ -2632,7 +2632,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                                             d.rk.clone()
                                         };
                                         let req = crate::registry::ItemMenuReq {
-                                            act: crate::item_menu::Action::ShuffleSeries(show_rk),
+                                            act: crate::registry::ItemMenuAction::ShuffleSeries(show_rk),
                                             sid: self.sid,
                                             item: None,
                                             season: None,

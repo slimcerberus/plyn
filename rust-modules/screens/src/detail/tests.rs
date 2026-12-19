@@ -2157,7 +2157,7 @@ fn red_on_a_season_pill_shuffles_that_season() {
             Fx::App(AppFx::ItemMenu(req))
                 if matches!(
                     req.act,
-                    crate::item_menu::Action::ShuffleSeason(ref rk, index)
+                    crate::registry::ItemMenuAction::ShuffleSeason(ref rk, index)
                         if rk.as_str() == "season-rk" && index as i64 == first_index
                 ) && req.item.is_none()
                     && matches!(req.season, Some((ref show, index)) if show == &show_rk && index == first_index)
@@ -2208,7 +2208,7 @@ fn red_on_the_play_disc_shuffles_the_series() {
             Fx::App(AppFx::ItemMenu(req))
                 if matches!(
                     req.act,
-                    crate::item_menu::Action::ShuffleSeries(ref rk) if rk == &show_rk
+                    crate::registry::ItemMenuAction::ShuffleSeries(ref rk) if rk == &show_rk
                 )
                     && req.item.is_none()
                     && req.season.is_none()
