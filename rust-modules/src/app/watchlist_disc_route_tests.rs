@@ -206,15 +206,30 @@ fn a_focused_icon_only_hero_control_draws_no_name_on_the_home_hero_and_the_detai
     use plx_os::i18n::msg::{
         browse_menu_go_episode, browse_menu_go_movie, browse_menu_go_season, browse_menu_go_show,
         watchlist_action_add, watchlist_action_on_list,
+        // The Red reminder is a focus-dependent hint, not a control name; exclude it from the
+        // exact page-text guard so the icon-only control's own text is what is compared.
+        browse_menu_red_shuffle_series_hint,
     };
     let names = [
         watchlist_action_add(), watchlist_action_on_list(), browse_menu_go_movie(),
         browse_menu_go_show(), browse_menu_go_season(), browse_menu_go_episode(),
     ];
+    let hint_pre = browse_menu_red_shuffle_series_hint()
+        .replace('\u{fffc}', "")
+        .trim()
+        .to_string();
     // Every word the frame draws, sorted: what the page says with the Play control focused (no
-    // name belongs to it) is what every other focus must leave exactly as it is.
+    // name belongs to it) is what every other focus must leave exactly as it is. The Red hint
+    // is a focus-dependent reminder tied to the Play/season focus, so its words are excluded
+    // here; the icon-only control must not add a control name or band text of its own.
     let said = |w: &mut World| {
-        let mut said: Vec<String> = w.drawn().words.into_iter().map(|(text, _)| text).collect();
+        let mut said: Vec<String> = w
+            .drawn()
+            .words
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| text != "Red" && *text != hint_pre && !text.contains(&hint_pre))
+            .collect();
         said.sort();
         said
     };
