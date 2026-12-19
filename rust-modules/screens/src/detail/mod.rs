@@ -2613,8 +2613,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                                                     loaded_episode: false,
                                                     from_home: false,
                                                 };
-                                                self.color_hint.show(
-                                                    plx_os::i18n::msg::browse_menu_red_shuffle_season_hint().to_owned(),
+self.color_hint.show(
+                                                    format!(
+                                                        "{} \u{fffc}",
+                                                        plx_os::i18n::msg::browse_menu_red_shuffle_season_hint()
+                                                    ),
                                                 );
                                                 self.color_dwell =
                                                     Some((focus_key.map(|k| k.elem).unwrap_or(0), input.at.ms));
@@ -2640,7 +2643,10 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                                             from_home: false,
                                         };
                                         self.color_hint.show(
-                                            plx_os::i18n::msg::browse_menu_red_shuffle_series_hint().to_owned(),
+                                            format!(
+                                                "{} \u{fffc}",
+                                                plx_os::i18n::msg::browse_menu_red_shuffle_series_hint()
+                                            ),
                                         );
                                         self.color_dwell =
                                             Some((focus_key.map(|k| k.elem).unwrap_or(0), input.at.ms));
