@@ -4476,39 +4476,44 @@ impl DetailScreen {
         // show the hold-hint-style capsule after a short dwell; focus elsewhere hides it, and a
         // new highlight starts its own dwell, so it returns every time. It is not the once-per-
         // install hold hint.
-        let color_target = match focused.as_ref() {
-            Some(Located::Season(_)) => {
-                Some(plx_os::i18n::msg::browse_menu_red_shuffle_season_hint().to_owned())
-            }
-            Some(Located::Hero(hero::HeroCtl::Play)) => {
-                Some(plx_os::i18n::msg::browse_menu_red_shuffle_series_hint().to_owned())
-            }
-            _ => None,
-        };
-        let color_elem = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
-        match color_target {
-            Some(msg) => {
-                let elem = color_elem.unwrap_or(0);
-                if !matches!(self.color_dwell, Some((e, _)) if e == elem) {
-                    self.color_dwell = Some((elem, t.ms));
+        if cx.modal.input_covered || cx.modal.page_veiled() {
+            // A menu/panel covers the page; the hint must not stand under it.
+            self.color_dwell = None;
+            self.color_hint.hide();
+        } else {
+            let color_target = match focused.as_ref() {
+                Some(Located::Season(_)) => {
+                    Some(plx_os::i18n::msg::browse_menu_red_shuffle_season_hint().to_owned())
+                }
+                Some(Located::Hero(hero::HeroCtl::Play)) => {
+                    Some(plx_os::i18n::msg::browse_menu_red_shuffle_series_hint().to_owned())
+                }
+                _ => None,
+            };
+            let color_elem = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);
+            match color_target {
+                Some(msg) => {
+                    let elem = color_elem.unwrap_or(0);
+                    if !matches!(self.color_dwell, Some((e, _)) if e == elem) {
+                        self.color_dwell = Some((elem, t.ms));
+                        self.color_hint.hide();
+                    }
+                    let started = self.color_dwell.map(|(_, s)| s).unwrap_or(t.ms);
+                    if !self.color_hint.visible() && t.ms.saturating_sub(started) >= 700 {
+                        self.color_hint.show(msg);
+                    }
+                }
+                None => {
+                    self.color_dwell = None;
                     self.color_hint.hide();
                 }
-                let started = self.color_dwell.map(|(_, s)| s).unwrap_or(t.ms);
-                if !self.color_hint.visible() && t.ms.saturating_sub(started) >= 700 {
-                    self.color_hint.show(msg);
-                }
-            }
-            None => {
-                self.color_dwell = None;
-                self.color_hint.hide();
             }
         }
-
+        self.color_hint.step(dt);
         let hint = self.hint_input(cx, focused);
         if let Some(event) = self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
             fx.push(Fx::HoldHint(event));
         }
-        self.color_hint.step(dt);
     }
 
     /// The two screen-specific answers the hold hint needs (`ui::hold_hint`, "Adopting it"): the
