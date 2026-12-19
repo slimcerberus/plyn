@@ -1,4 +1,4 @@
-use super::origin::Origin;
+use super::origin::{Origin, Scheme};
 use super::probe::Location;
 use super::session::{open_owned_regular, write_atomic, ServerRef};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,10 @@ struct LocalServerConfig {
 
 /// Whether an origin is explicitly local enough for credential-free access.
 pub fn anonymous_local_origin(origin: &Origin) -> bool {
+    // HTTPS to a private address still requires TLS trust — anonymous local access is HTTP only.
+    if origin.scheme() != Scheme::Http {
+        return false;
+    }
     match origin.host().parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback(),
         Ok(std::net::IpAddr::V6(ip)) => ip.is_unique_local() || ip.is_loopback(),
@@ -281,10 +285,12 @@ mod local_server_config_tests {
             ]
         );
 
-        let dir = tempfile::tempdir().unwrap();
-        let missing_dir_path = dir.path().join("readonly-missing").join("local-server.json");
-        let writable_path = dir.path().join("writable-local-server.json");
-        let stale_path = dir.path().join("stale-local-server.json");
+        let dir = std::env::temp_dir().join(format!("plxnative-local-server-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing_dir_path = dir.join("readonly-missing").join("local-server.json");
+        let writable_path = dir.join("writable-local-server.json");
+        let stale_path = dir.join("stale-local-server.json");
         std::fs::write(&stale_path, br#"{"version":1,"origin":"http://192.168.1.9:32400","name":"Old","machineId":"old"}"#).unwrap();
 
         let bytes = br#"{"version":1,"origin":"http://192.168.1.25:32400","name":"Living Room","machineId":"s1"}"#;
