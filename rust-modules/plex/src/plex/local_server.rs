@@ -298,6 +298,7 @@ mod local_server_config_tests {
         assert!(!stale_path.exists());
         let restored = load_from_paths(&[missing_dir_path, writable_path]).unwrap().unwrap();
         assert_eq!(restored.origin_url, "http://192.168.1.25:32400");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
