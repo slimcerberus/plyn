@@ -19,6 +19,8 @@
 
 use super::*;
 use super::platform::Shell;
+use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// The Magic Remote POINTER, as one value: which input mode the remote is in, what the
 /// cursor is doing, and the two gestures that outlive a single event (a scrub drag and the
@@ -377,6 +379,8 @@ pub(crate) struct MenuPlayAwait {
     /// "this never got where it was going".
     deadline: u32,
     phase: MenuPlayPhase,
+    /// Some when the wait is for a playlist build (a worker thread sends the result here).
+    playlist_rx: Option<Arc<Mutex<Option<Receiver<Option<plx_plex::plex::playlist::PlaylistStart>>>>>>,
     /// A landing opens the page instead of playing (a launch link's `open`).
     open: bool,
     /// A miss logs and leaves the stack as it is instead of opening the page: a launch link's key
@@ -417,6 +421,7 @@ impl MenuPlayAwait {
     fn new(sid: plx_plex::plex::ServerId, expect: String, season_index: Option<i64>, hud_ms: u32, now: u32) -> Self {
         Self {
             sid, expect, season_index, hud_ms, deadline: now.wrapping_add(12_000), phase: MenuPlayPhase::Detail,
+            playlist_rx: None,
             open: false, stay_on_miss: false, offset_ns: None, play_queue_id: None, version: None,
             suppress_unplayable_detail: false,
             from_companion: false,
@@ -665,6 +670,7 @@ pub(crate) unsafe fn menu_play_tick_with(
         hud_ms,
         deadline,
         phase,
+        ref playlist_rx,
         open,
         stay_on_miss,
         offset_ns,
@@ -687,6 +693,40 @@ pub(crate) unsafe fn menu_play_tick_with(
                 || plx_media::route::request_sid(ps) == Some(cleared.sid);
             if !in_use {
                 super::playback::retire_ephemeral_if_live(cleared.sid);
+            }
+        }
+        return;
+    }
+    if let Some(rx) = playlist_rx {
+        // The playlist build runs on a worker; the frame only polls it. When it lands, play the
+        // queue's first item with that queue so "up next" follows the playlist, not the show.
+        let mut slot = match rx.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let Some(rx) = slot.as_mut() else {
+            return;
+        };
+        if expired {
+            slot.take();
+            *menu_play_await = None;
+            plx_base::eventlog::log("playlist: build timed out");
+            return;
+        }
+        match rx.try_recv() {
+            Ok(result) => {
+                slot.take();
+                *menu_play_await = None;
+                match result {
+                    Some(start) => play_playlist_start(ps, pa, pages, bridge, start, sid, hud_ms),
+                    None => plx_base::eventlog::log("playlist: build failed"),
+                }
+            }
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => {
+                slot.take();
+                *menu_play_await = None;
+                plx_base::eventlog::log("playlist: build worker disconnected");
             }
         }
         return;
@@ -786,7 +826,7 @@ pub(crate) unsafe fn menu_play_tick_with(
                 // The bare store leaves the season job on its outbox: start it in this call.
                 bridge.start_store_jobs();
                 let gen = bridge.metadata_view().season_gen();
-                *menu_play_await = Some(MenuPlayAwait { phase: MenuPlayPhase::Season { gen, idx }, ..wait });
+                *menu_play_await = Some(MenuPlayAwait { phase: MenuPlayPhase::Season { gen, idx }, ..wait.clone() });
                 return;
             }
         }
@@ -798,6 +838,110 @@ pub(crate) unsafe fn menu_play_tick_with(
     play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id, version);
     *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
         .then(plx_media::route::resolve_gen);
+}
+
+/// Start the playlist build on a worker and arm the wait that plays its result.
+///
+/// Building a playlist is network work (resolve the season/series, create it on
+/// the server, open the queue) and must not run on the press frame. The worker
+/// sends the finished queue through a one-shot channel; [`menu_play_tick`] polls
+/// it and starts playback with that queue, so the player follows the playlist.
+fn start_playlist_build(
+    sid: plx_plex::plex::ServerId,
+    rk: &str,
+    series: bool,
+    shuffle: bool,
+    item: Option<&plx_data::pms::PmsMovie>,
+    now: u32,
+    menu_play_await: &mut Option<MenuPlayAwait>,
+) {
+    let Some(item) = item.filter(|m| m.rk == rk) else {
+        return;
+    };
+    let name = if series {
+        format!("{} (Shuffled)", item.title)
+    } else {
+        format!("{} - {}", item.show_title, item.title)
+    };
+    let rk_owned = rk.to_string();
+    let rk_queue = rk_owned.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = if series {
+            plx_plex::plex::playlist::build_series_playlist(sid, &name, &rk_queue, shuffle, shuffle)
+        } else {
+            plx_plex::plex::playlist::build_season_playlist(sid, &name, &rk_queue, shuffle, shuffle)
+        };
+        let _ = tx.send(result);
+    });
+    *menu_play_await = Some(MenuPlayAwait {
+        playlist_rx: Some(Arc::new(Mutex::new(Some(rx)))),
+        deadline: now.wrapping_add(300_000),
+        ..MenuPlayAwait::new(
+            sid,
+            rk_owned,
+            None,
+            plx_screens::player::input::HUD_LINGER_MS,
+            now,
+        )
+    });
+}
+
+/// Play the first item of a finished playlist build through the playlist's queue.
+fn play_playlist_start(
+    ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    start: plx_plex::plex::playlist::PlaylistStart,
+    sid: plx_plex::plex::ServerId,
+    hud_ms: u32,
+) {
+    let meta = plx_data::pms::parse_item(&start.first, sid);
+    bridge
+        .metadata_mut()
+        .run(plx_data::stores::metadata::MetadataCmd::SetNowPlaying(
+            Some(plx_data::metadata::NowPlaying {
+                is_episode: true,
+                is_real_episode: true,
+                is_movie: false,
+                title: meta.show_title.clone(),
+                ep_title: meta.title.clone(),
+                season: meta.season_index as i64,
+                index: meta.ep_index as i64,
+                summary: String::new(),
+                year: 0,
+                dur_ms: meta.dur_ns / 1_000_000,
+                rating: meta.rating.clone(),
+                thumb: meta.thumb.clone(),
+                detail_rk: meta.show_rk.clone(),
+            }),
+        ));
+    let context = plx_ui::fmt::episode_context(
+        &meta.show_title,
+        meta.season_index as i64,
+        meta.ep_index as i64,
+    );
+    let ok = plx_media::route::request_play_adopted_queue(
+        ps,
+        bridge.metadata_mut(),
+        super::playback::start_caps(),
+        sid,
+        &meta.rk,
+        &meta.part,
+        &meta.vcodec,
+        &meta.acodec,
+        &meta.title,
+        &context,
+        &meta.show_rk,
+        start.queue_id,
+    );
+    if ok {
+        let _ =
+            super::playback::start_playback(ps, pa, 0, Origin::Here, hud_ms, None, pages, bridge);
+    } else {
+        plx_base::eventlog::log(&format!("playlist: queue play refused rk={}", meta.rk));
+    }
 }
 
 /// **The play door of a [`MenuPlayAwait`]:** the landing may play only through the one door every
@@ -1351,6 +1495,18 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
                 scope: plx_data::viewstate::Scope::Leaf, guid: String::new(),
             });
             super::bridge::execute_endpoint_outcomes(pages, outcome.endpoints);
+        }
+        // Build a playlist from this season or show and play it from a queue opened on
+        // that playlist. The build runs off the press frame; the wait plays the queue's
+        // first item once the worker lands (see `start_playlist_build`).
+        Action::PlaylistSeason(rk, _) => {
+            start_playlist_build(sid, &rk, false, false, item.as_ref(), now, menu_play_await);
+        }
+        Action::ShuffleSeason(rk, _) => {
+            start_playlist_build(sid, &rk, false, true, item.as_ref(), now, menu_play_await);
+        }
+        Action::ShuffleSeries(rk) => {
+            start_playlist_build(sid, &rk, true, true, item.as_ref(), now, menu_play_await);
         }
         // The deck card's Play row (OK opens the page): the same captured-row launch as Play from
         // Start, resuming instead of restarting. The row only exists on a Card menu, never on the

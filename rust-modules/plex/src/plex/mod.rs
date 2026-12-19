@@ -37,6 +37,8 @@ mod servers;
 // type across a crate) — declared here so those methods compile onto `Client`.
 mod hubs;
 mod library;
+/// Server-side playlist construction: build a season/series playlist and open its playback queue.
+pub mod playlist;
 pub mod collections;
 /// Live TV reads: DVRs, their guide lineups and what is airing now. `docs/pms-api.md` §10.
 pub mod livetv;

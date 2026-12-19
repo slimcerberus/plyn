@@ -120,6 +120,12 @@ pub enum Action {
     Play(String),
     /// play this leaf ignoring its resume point
     PlayFromStart(String),
+    /// Build a playlist of this season (all episodes, in order) and play it.
+    PlaylistSeason(String, c_int),
+    /// Build a shuffled playlist of this season and play it in a loop.
+    ShuffleSeason(String, c_int),
+    /// Build a shuffled playlist of every season of this show and play it in a loop.
+    ShuffleSeries(String),
     /// play the item's already-loaded trailer extra — never the parent, never a PMS fetch
     PlayTrailer {
         rk: String,
@@ -196,6 +202,9 @@ impl Action {
             | Action::MarkUnwatched(rk)
             | Action::Play(rk)
             | Action::PlayFromStart(rk)
+            | Action::PlaylistSeason(rk, _)
+            | Action::ShuffleSeason(rk, _)
+            | Action::ShuffleSeries(rk)
             | Action::RemoveFromDeck(rk)
             | Action::GoToCatalog(rk)
             | Action::WatchlistRemove(rk)
@@ -218,6 +227,9 @@ impl Action {
             Action::RemoveFromDeck(_) => 6,
             Action::PlayTrailer { .. } => 7,
             Action::Play(_) => 8,
+            Action::PlaylistSeason(_, _) => 17,
+            Action::ShuffleSeason(_, _) => 18,
+            Action::ShuffleSeries(_) => 19,
             Action::GoToCatalog(_) => 9,
             Action::WatchlistRemove(_) => 10,
             Action::WatchlistAdd { .. } => 11,
@@ -233,6 +245,9 @@ impl Action {
             c.str(&plx_data::watchlist::encode_hex(hex));
         }
         if let Action::GoToShow(_, season) = self {
+            c.u32(*season as u32);
+        }
+        if let Action::PlaylistSeason(_, season) | Action::ShuffleSeason(_, season) = self {
             c.u32(*season as u32);
         }
         if let Action::SelectVersion { media, .. } = self {
@@ -286,6 +301,12 @@ pub enum ItemRow {
     PlayTrailer,
     RemoveFromDeck,
     Play,
+    /// Build a playlist of this season (all episodes, in order) and play it.
+    PlaylistSeason,
+    /// Build a shuffled playlist of this season and play it in a loop.
+    ShuffleSeason,
+    /// Build a shuffled playlist of every season of this show and play it in a loop.
+    ShuffleSeries,
     /// Watchlist hold menu: the catalog page.
     GoToCatalog,
     /// Watchlist hold menu: Remove from Watchlist (destructive).
@@ -323,6 +344,9 @@ impl ItemRow {
             ItemRow::PlayTrailer => "play_trailer",
             ItemRow::RemoveFromDeck => "remove_from_deck",
             ItemRow::Play => "play",
+            ItemRow::PlaylistSeason => "play_season_playlist",
+            ItemRow::ShuffleSeason => "shuffle_season_playlist",
+            ItemRow::ShuffleSeries => "shuffle_series_playlist",
             ItemRow::GoToCatalog => "go_to_catalog",
             ItemRow::WatchlistRemove => "watchlist_remove",
             ItemRow::WatchlistAdd => "watchlist_add",
@@ -348,6 +372,9 @@ impl FormId for ItemRow {
             ItemRow::PlayTrailer => 6,
             ItemRow::RemoveFromDeck => 7,
             ItemRow::Play => 8,
+            ItemRow::PlaylistSeason => 17,
+            ItemRow::ShuffleSeason => 18,
+            ItemRow::ShuffleSeries => 19,
             ItemRow::GoToCatalog => 9,
             ItemRow::WatchlistRemove => 10,
             ItemRow::WatchlistAdd => 11,
@@ -480,6 +507,38 @@ fn build_card(
     }
     if had_nav {
         sec = sec.separator();
+    }
+
+    // ---- playlist rows: show/season only ----
+    // A season's playlist holds every episode in that season; a show's holds every
+    // episode in every season. Both are server-side playlists, and the queue opened
+    // from them carries the shuffle/repeat the viewer asked for.
+    match m.kind {
+        2 => {
+            sec = sec.item(
+                ItemRow::PlaylistSeason,
+                RowKind::Button,
+                Action::PlaylistSeason(m.rk.clone(), m.season_index),
+                Row::new("Play Season").licon(Icon::Play),
+            );
+            sec = sec.item(
+                ItemRow::ShuffleSeason,
+                RowKind::Button,
+                Action::ShuffleSeason(m.rk.clone(), m.season_index),
+                Row::new("Shuffle Season").licon(Icon::Collection),
+            );
+            sec = sec.separator();
+        }
+        1 => {
+            sec = sec.item(
+                ItemRow::ShuffleSeries,
+                RowKind::Button,
+                Action::ShuffleSeries(m.rk.clone()),
+                Row::new("Shuffle Series").licon(Icon::Collection),
+            );
+            sec = sec.separator();
+        }
+        _ => {}
     }
 
     // ---- state ----
@@ -1725,7 +1784,7 @@ pub(crate) mod tests {
         let menu = build(&item(1, PosterMark::InProgress), false);
         assert_eq!(
             labels(&menu),
-            ["Go to Show", "—", "Mark as Watched", "Mark as Unwatched"]
+            ["Go to Show", "—", "Shuffle Series", "—", "Mark as Watched", "Mark as Unwatched"]
         );
         assert_eq!(
             menu.action(ItemRow::MarkWatched).watch_write(),
@@ -1739,10 +1798,10 @@ pub(crate) mod tests {
         // a show whose every leaf is seen is DONE, and offering to mark it watched again was the
         // old row set's other wrong answer (it read `!unwatched`, which cannot tell the two apart)
         let menu = build(&item(1, PosterMark::Watched), false);
-        assert_eq!(labels(&menu), ["Go to Show", "—", "Mark as Unwatched"]);
+        assert_eq!(labels(&menu), ["Go to Show", "—", "Shuffle Series", "—", "Mark as Unwatched"]);
         // …and one nobody has opened offers only the way forward
         let menu = build(&item(1, PosterMark::None), false);
-        assert_eq!(labels(&menu), ["Go to Show", "—", "Mark as Watched"]);
+        assert_eq!(labels(&menu), ["Go to Show", "—", "Shuffle Series", "—", "Mark as Watched"]);
     }
 
     #[test]
@@ -1758,11 +1817,12 @@ pub(crate) mod tests {
         );
         assert!(!menu.offers(ItemRow::GoToShow));
         // and a SEASON with no parent has no navigation at all — so no leading separator either,
-        // which would otherwise open the menu with a rule above its first row
+        // which would otherwise open the menu with a rule above its first row. It still offers
+        // its playlist rows: those build from the season's own key, not the missing parent.
         let mut s = item(2, PosterMark::None);
         s.show_rk.clear();
         let menu = build(&s, false);
-        assert_eq!(labels(&menu), ["Mark as Watched"]);
+        assert_eq!(labels(&menu), ["Play Season", "Shuffle Season", "—", "Mark as Watched"]);
     }
 
     /// **Remove from Continue Watching** is gated on the SHELF, not on the item: only a card that
@@ -1969,17 +2029,17 @@ pub(crate) mod tests {
             |extra: &str| format!(r#"{{"ratingKey":"14","type":"show","leafCount":10{extra}}}"#);
         assert_eq!(
             set(&show("")),
-            ["Go to Show", "—", "Mark as Watched"],
+            ["Go to Show", "—", "Shuffle Series", "—", "Mark as Watched"],
             "no leaf viewed"
         );
         assert_eq!(
             set(&show(r#","viewedLeafCount":3"#)),
-            ["Go to Show", "—", "Mark as Watched", "Mark as Unwatched"],
+            ["Go to Show", "—", "Shuffle Series", "—", "Mark as Watched", "Mark as Unwatched"],
             "3 of 10: neither watched nor unwatched, so BOTH verbs — the case `viewCount > 0` misses"
         );
         assert_eq!(
             set(&show(r#","viewedLeafCount":10"#)),
-            ["Go to Show", "—", "Mark as Unwatched"],
+            ["Go to Show", "—", "Shuffle Series", "—", "Mark as Unwatched"],
             "all 10"
         );
 
