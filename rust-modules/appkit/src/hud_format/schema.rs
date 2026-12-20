@@ -1738,7 +1738,7 @@ mod freeze_tests {
         let unique_conditions: HashSet<_> = CONDITIONS.iter().map(|c| c.name).collect();
         assert_eq!(
             (unique_commands.len(), unique_conditions.len()),
-            (10, 11),
+            (11, 11),
             "names are unique"
         );
     }

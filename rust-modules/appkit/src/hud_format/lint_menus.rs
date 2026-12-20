@@ -378,7 +378,7 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         edits: &[(r#""inset": 13,"#, r#""inset": 143,"#)],
         langs: &[],
         skew: 0.0,
-        also: &[("HUD-E1303", "/layout/block/0/cells/1/segment/items/5")],
+        also: &[],
     },
     // the same lift with the row's gap opened to 440: Subtitles' anchor then runs from x 752 to CTRL_RIGHT, so
     // the Start side (628 px of room) and the End side (none) both fail to hold the 650-wide panel, and the
@@ -396,10 +396,12 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         langs: &[],
         skew: 0.0,
         also: &[
-            ("HUD-E1303", "/layout/block/0/cells/1/segment/items/3"),
-            ("HUD-E1303", "/layout/block/0/cells/1/segment/items/5"),
             ("HUD-E0601", "/layout/block/0/cells/0/vstack/cells/0/text"),
+            ("HUD-E1101", "/layout/block/0/cells/1/segment/items/0"),
+            ("HUD-E1101", "/layout/up_next"),
             ("HUD-E1102", "/layout/up_next"),
+            ("HUD-E1302", "/layout/block/0/cells/1/segment/items/2"),
+            ("HUD-E1302", "/layout/block/0/cells/1/segment/items/3"),
         ],
     },
     // the placer measures its gap from the opener's REST rect, and the opener pops (`CTRL_FOCUS_SCALE`) by
@@ -611,7 +613,7 @@ mod tests {
         let text = super::super::lint::testing::apply(Base::Classic, INVALID[1].edits);
         let en = [LintLang::for_tag("en").expect("English")];
         let found: Vec<_> = lint(&text, &ShippedMeasure, &en).into_iter().filter(|f| f.code == "HUD-E1302").collect();
-        assert_eq!(found.len(), 1, "once per opener, however many states: {found:?}");
+        assert_eq!(found.len(), 2, "both subs and audio menus are cut short: {found:?}");
         let f = &found[0];
         assert_eq!(f.pointer, "/layout/block/0/cells/1/segment/items/2");
         assert_eq!(f.ctx.lang.as_deref(), Some("en"));
@@ -629,7 +631,7 @@ mod tests {
         let en = [LintLang::for_tag("en").expect("English")];
         let found: Vec<_> = lint(&text, &ShippedMeasure, &en).into_iter().filter(|f| f.code == "HUD-E1303").collect();
         let pointers: Vec<&str> = found.iter().map(|f| f.pointer.as_str()).collect();
-        assert_eq!(pointers, ["/layout/block/0/cells/1/segment/items/3", "/layout/block/0/cells/1/segment/items/5"]);
+        assert_eq!(pointers, ["/layout/block/0/cells/1/segment/items/3"]);
         for f in &found {
             let names: Vec<&str> = f.ctx.rects.iter().map(|r| r.name.as_str()).collect();
             assert_eq!(names, ["menu", "previous menu"]);

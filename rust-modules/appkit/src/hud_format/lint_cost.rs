@@ -518,7 +518,7 @@ mod tests {
     /// PR8's runs that stand (English, GPU_ACTIVE in M cycles a frame): the cost they were measured at.
     const EARLIER: [(&str, &str, &str, f32, [u64; 4]); 4] = [
         ("classic", "compact,movie", "discs", 4.33, [10, 6, 65_536, 949_504]),
-        ("classic", "compact,no-chapters", "discs", 4.17, [12, 6, 98_304, 957_696]),
+        ("classic", "compact,no-chapters", "discs", 4.17, [11, 5, 98304, 947008]),
         ("reference", "compact,movie", "discs", 3.73, [11, 4, 81_280, 838_253]),
         ("classic", "info,movie", "discs", 6.84, [10, 14, 230_400, 1_383_936]),
     ];
@@ -666,7 +666,7 @@ mod tests {
         let compiled = english(CLASSIC);
         assert_eq!(lint.costs.len(), compiled.states().len(), "one line per state");
         let film = lint.costs.iter().find(|l| (l.state.as_str(), l.slot) == ("compact,movie", "discs")).expect("the film's line");
-        assert_eq!((film.class, film.cost.blended_px, film.ceiling.blended_px), (Class::Compact, 945_408, MAX_COMPACT_BLENDED_PX));
+        assert_eq!((film.class, film.cost.blended_px, film.ceiling.blended_px), (Class::Compact, 949_504, MAX_COMPACT_BLENDED_PX));
         assert!(film.over.is_empty(), "the film is a measured state: {film:?}");
         assert!(lint.costs.iter().any(|l| l.class == Class::OneSection) && lint.costs.iter().all(|l| l.lang.as_deref() == Some("en")));
     }

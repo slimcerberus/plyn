@@ -957,7 +957,7 @@ const LABEL_BEHIND_AN_IMAGE_IN_A_VSTACK: &[(&str, &str)] = &[(
 const BUTTON_IN_NARROW_VSTACK: &[(&str, &str)] = &[
     ("\"vstack\": { \"gap\": 6, \"w\": \"fill\", \"cells\": [", "\"vstack\": { \"gap\": 6, \"w\": 200, \"cells\": ["),
     (
-        "{ \"text\": { \"bind\": \"info.summary\", \"size\": \"LABEL\", \"ink\": \"TEXT_SECONDARY\", \"leading\": 29, \"max_lines\": 2 } },",
+        "{ \"text\": { \"bind\": \"info.summary\", \"size\": \"LABEL\", \"ink\": \"TEXT_SECONDARY\", \"leading\": 29, \"max_lines\": 2}},",
         "{ \"actions\": { \"axis\": \"row\", \"gap\": 16, \"item_h\": 50, \"items\": [ \
          { \"id\": \"fb2\", \"command\": \"from_beginning\", \"widget\": \"button\", \"size\": 50 } ] } },",
     ),

@@ -119,7 +119,7 @@ fn frozen_base() -> HudGeometry {
     HudGeometry {
         grab: Rect::new(96.0, 810.0, 1728.0, 160.0),
         playbar: Rect::new(96.0, 882.0, 1728.0, 8.0),
-        row: Rect::new(1592.0, 792.0, 232.0, 64.0),
+        row: Rect::new(1508.0, 792.0, 316.0, 64.0),
         row_anchor: RowAnchor { right: 1824.0, top: 792.0, h: 64.0 },
         items: [None; crate::player_hud::geometry::MAX_ROW_ITEMS],
         tab_row: Rect::new(96.0, 949.0, 0.0, 64.0),
@@ -632,7 +632,7 @@ fn the_replaced_segments_leave_the_frame_but_not_the_layout() {
     let discs = compiled.lookup(0, Slot::Discs, true, true, false).unwrap();
     let up_next = compiled.lookup(0, Slot::UpNext, true, true, false).unwrap();
     let ids = |s: &CompiledState| s.controls.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
-    assert_eq!(ids(discs), ["prev", "next", "subs", "audio", "more", "tab_info", "tab_chapters"]);
+    assert_eq!(ids(discs), ["prev", "next", "subs", "audio", "playlist", "more", "tab_info", "tab_chapters"]);
     assert_eq!(ids(up_next), ["tab_info", "tab_chapters"], "the discs are replaced, the tabs stay");
     assert_eq!(discs.standin, up_next.standin, "the offer lands in the same place in every slot's state");
     assert_eq!(discs.bands, up_next.bands, "the transport does not jump when the offer appears");

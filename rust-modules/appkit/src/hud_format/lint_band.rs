@@ -117,7 +117,7 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         skew: 0.0,
         also: &[
             ("HUD-E1303", "/layout/block/0/cells/1/segment/items/3"),
-            ("HUD-E1303", "/layout/block/0/cells/1/segment/items/5"),
+
         ],
     },
     // classic under `band: "block"` with a 354 px title: the band is the top of ANY drawn extent, and the

@@ -262,7 +262,7 @@ fn rows() -> Vec<Row> {
             "r1_more_when_episode",
             c(MORE, &MORE.replace(" }", r#", "when": "title.is_episode" }"#)),
             &codes::E0801,
-            &format!("{ROW}/4/when"),
+            &format!("{ROW}/5/when"),
         ),
         row(
             "r1_more_absent",
@@ -274,7 +274,7 @@ fn rows() -> Vec<Row> {
             "r1_more_opens_a_page_not_the_root",
             c(r#""command": "open_more", "widget""#, r#""command": "open_more", "page": "quality", "widget""#),
             &codes::E0801,
-            &format!("{ROW}/4"),
+            &format!("{ROW}/5"),
         ),
         row(
             "r1_more_in_a_band_shown_only_in_a_section",
@@ -427,13 +427,13 @@ fn parse_rows() {
             "i8_solid_rest_with_accent_focus",
             c(MORE, &MORE.replace(r#""rest": "film""#, r#""rest": "solid""#)),
             &codes::E0106,
-            format!("{ROW}/4"),
+            format!("{ROW}/5"),
         ),
         (
             "i8_solid_rest_without_a_stated_focus",
             c(MORE, &MORE.replace(r#""rest": "film", "focus": "accent""#, r#""rest": "solid""#)),
             &codes::E0103,
-            format!("{ROW}/4"),
+            format!("{ROW}/5"),
         ),
         // I13: the anchor is bottom.
         ("i13_anchor_top", c(r#""anchor": "bottom""#, r#""anchor": "top""#), &codes::E0201, "/layout/anchor".into()),
