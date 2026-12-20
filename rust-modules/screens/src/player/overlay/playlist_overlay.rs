@@ -6,17 +6,16 @@
 //! `playback::player_requests` resolves through `queue_transport::play`, keeping the playlist's
 //! own "up next".
 
-use plx_machine::machine::{AxisMask, Cx, Dir, EdgeRule, FocusKey, GroupId, GroupSpec, Placed, Seat, Step};
-use plx_os::i18n::msg;
+use crate::registry::AppLike;
 use plx_plex::plex::QueueRow;
 use plx_ui::a11y::{A11y, A11yPath, Role};
-use plx_ui::screen::{At, Placed};
+use plx_ui::screen::{At, AxisMask, Dir, EdgeRule, ElemKind, Focusable, GroupKind, GroupSpec, Placed, Seat, Step};
 use plx_ui::theme;
 use plx_ui::{Painter, Rect};
-use plx_ui::screen::Focusable;
+use plx_machine::machine::{Cx, EntryId, FocusKey, GroupId};
 
 /// The playlist overlay's state: the queue's rows and the cursor's row.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PlaylistOverlayState {
     /// Every row of the current PlayQueue.
     pub rows: Vec<QueueRow>,
@@ -71,6 +70,7 @@ impl PlaylistOverlayState {
             Some(row.title.clone())
         }
     }
+}
 
 /// **The GROUP id the playlist's rows stand in.**
 const GROUP: GroupId = GroupId(0);
@@ -82,31 +82,31 @@ fn row_elem(index: usize) -> u32 {
     ROW_BASE + index as u32
 }
 
-fn row_index(elem: u32) -> Option<usize> {
+pub fn row_index(elem: u32) -> Option<usize> {
     elem.checked_sub(ROW_BASE).map(|i| i as usize)
 }
 
 impl<H: AppLike> Focusable<H> for PlaylistOverlayState {
-    fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
+    fn groups(&self, _cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
         if self.rows.is_empty() {
             return;
         }
         out.push(GroupSpec {
             id: GROUP,
-            kind: plx_machine::machine::GroupKind::Column,
+            kind: GroupKind::Column,
             seat: Seat::Remembered,
             reachable: AxisMask::VERTICAL,
             edge: [EdgeRule::Stop; 4],
             extent: Rect::new(0.0, 0.0, 0.0, self.rows.len() as f32 * 60.0),
-            len: self.rows.len() as u32,
-            elem: plx_ui::geom::ElemKind::Bare,
+            len: self.rows.len(),
+            elem: ElemKind::Bare,
         });
     }
     fn group_of(&self, key: &u32, _cx: &Cx<'_, H>) -> Option<GroupId> {
         row_index(*key).map(|_| GROUP)
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, _cx: &Cx<'_, H>) -> Step<u32> {
-        let i = row_index(key.elem)?;
+        let Some(i) = row_index(key.elem) else { return Step::Edge; };
         let delta = match dir {
             Dir::Up => -1,
             Dir::Down => 1,
@@ -115,11 +115,11 @@ impl<H: AppLike> Focusable<H> for PlaylistOverlayState {
         let new = (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
         Step::Move(FocusKey { entry: key.entry, elem: row_elem(new) })
     }
-    fn place(&self, elem: &u32, cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
+    fn place(&self, elem: &u32, _cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
         let i = row_index(*elem)?;
         let row_h = 60.0;
         let y = i as f32 * row_h;
-        let rect = Rect::new(0.0, y, cx.measure.text_width(msg::browse_detail_title(), theme::size::BODY) + 120.0, row_h);
+        let rect = Rect::new(0.0, y, 1200.0, row_h);
         Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(i as u32) })
     }
     fn reconcile(&self, want: FocusKey<u32>, _cx: &Cx<'_, H>) -> FocusKey<u32> {
@@ -130,17 +130,18 @@ impl<H: AppLike> Focusable<H> for PlaylistOverlayState {
         }
     }
     fn seat(&self, _g: GroupId, _from: Placed, _cx: &Cx<'_, H>) -> FocusKey<u32> {
-        FocusKey { entry: 0, elem: row_elem(self.selected) }
+        FocusKey { entry: EntryId(0), elem: row_elem(self.selected) }
     }
     fn a11y(&self, elem: &u32, _cx: &Cx<'_, H>) -> Option<A11y<'_>> {
         let i = row_index(*elem)?;
-        let row = self.rows.get(i)?;
+        let _row = self.rows.get(i)?;
         let mut path = A11yPath::new().name("playlist");
         if i == self.current {
             path = path.name("playing");
         }
         path = path.index(i);
-        Some(A11y::new(path, Role::Row).with_label(&self.row_label(i).unwrap_or_default()))
+        let label = self.row_label(i).unwrap_or_default();
+        Some(A11y::new(path, Role::Row).with_label(label))
     }
     fn a11y_elems(&self, g: GroupId, _cx: &Cx<'_, H>, out: &mut Vec<u32>) {
         if g == GROUP {
@@ -180,7 +181,10 @@ fn draw_row(q: Painter, rect: Rect, label: &str, current: bool, focused: bool) {
         theme::TEXT_SECONDARY
     };
     let size = if current { theme::size::BODY } else { theme::size::LABEL };
-    plx_ui::label::Label::new(label, size, ink)
-        .bold(current)
-        .draw(q, rect);
+    let Ok(c_label) = std::ffi::CString::new(label) else { return };
+    let mut label_widget = plx_ui::label::Label::new(c_label.as_ptr(), size, ink);
+    if current {
+        label_widget = label_widget.bold();
+    }
+    label_widget.draw(q, rect);
 }

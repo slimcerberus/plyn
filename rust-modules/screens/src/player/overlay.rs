@@ -645,7 +645,7 @@ impl PlayerOverlayScreen {
                 }
                 Out::Stay | Out::Edge => {}
             },
-            Panel::Playlist(p) => {
+            Panel::Playlist(_p) => {
                 // OK on a playlist row: dismiss the panel and ask the app to play that queue row.
                 if let Some(idx) = playlist_overlay::row_index(elem) {
                     self.dismiss(fx);
@@ -701,10 +701,14 @@ impl PlayerOverlayScreen {
                 Keyed::Event(ev) => matches!(p.step(ev), Out::Dismiss),
                 Keyed::Swallow | Keyed::Pass => return Handled::Yes,
             },
-            Panel::Playlist(_) => match read(back, kind, focus) {
-                Keyed::Event(ev) => matches!(ev, Event::Back),
-                Keyed::Swallow | Keyed::Pass => return Handled::Yes,
-            },
+            Panel::Playlist(_) => {
+                let result = if back {
+                    plx_ui::menu::Keyed::Event(plx_ui::menu::Event::<u32>::Back)
+                } else {
+                    keyed(kind, focus)
+                };
+                matches!(result, plx_ui::menu::Keyed::Event(plx_ui::menu::Event::<u32>::Back))
+            }
             // the capsule owns every key itself (`key`, above): nothing reaches here
             Panel::Timing(_) => return Handled::Yes,
         };
@@ -1106,7 +1110,7 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
                 })
             }
             Panel::Room(p) => p.a11y(key),
-            Panel::Playlist(p) => p.a11y(key, _cx),
+            Panel::Playlist(p) => p.a11y(key, cx),
             Panel::Timing(_) => None,
         }
     }
@@ -1178,7 +1182,7 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
             Panel::Tracks(p) => p.menu().scrim(),
             Panel::More(p) => p.menu().scrim(),
             Panel::Room(p) => p.menu().scrim(),
-            Panel::Playlist(_) => plx_ui::screen::Scrim::MODAL,
+            Panel::Playlist(_) => plx_ui::screen::Scrim::over_video(plx_ui::theme::underlay::DIM_PLAYER),
             // The capsule sits over the video in the transport's own band — no dim.
             Panel::Timing(_) => plx_ui::screen::Scrim::NONE,
         }
