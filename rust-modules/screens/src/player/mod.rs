@@ -4181,7 +4181,7 @@ pub(crate) mod step_ladder_tests {
         assert!(failure_n >= 1, "Back is always offered");
         let cases: [(&str, ControlSlot, Busy, Vec<u32>); 5] = [
             ("discs", ControlSlot::Discs(player_hud::Controls::NONE), Busy::None, [(2..5).map(|i| ELEM_CONTROL_BASE + i).collect::<Vec<_>>(), vec![ELEM_TAB_BASE]].concat()),
-            ("episode", ControlSlot::Discs(player_hud::Controls { previous: true, next: true }),
+            ("episode", ControlSlot::Discs(player_hud::Controls { previous: true, next: true, playlist: false }),
                 Busy::None, [row(5), vec![ELEM_TAB_BASE]].concat()),
             ("skip", skip, Busy::None, [row(1), vec![ELEM_TAB_BASE]].concat()),
             ("up next", up_next, Busy::None, [row(2), vec![ELEM_TAB_BASE]].concat()),
@@ -7209,7 +7209,7 @@ mod automatic_marker_tests {
             intro: Automatic,
             ..Default::default()
         };
-        page.model.controls = player_hud::Controls { previous: true, next: false };
+        page.model.controls = player_hud::Controls { previous: true, next: false, playlist: false };
         page.model.is_episode = true;
         page.model.playback_id = 3;
         page.model.playpos_ns = 36_000_000_000;

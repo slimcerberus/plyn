@@ -1026,7 +1026,7 @@ mod tests {
     }
 
     const FM: FixtureMeasure = FixtureMeasure;
-    const PAIR: Controls = Controls { previous: true, next: true };
+    const PAIR: Controls = Controls { previous: true, next: true, playlist: false };
 
     /// Every primitive a frame hands the painter: the command census, the text runs, the glyphs and the
     /// fills with their effective alpha, in draw order.

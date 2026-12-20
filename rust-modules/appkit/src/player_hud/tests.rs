@@ -93,7 +93,7 @@ fn long_hud_titles_fit_before_every_control_slot() {
         let compiled = super::loaded::load_classic("test", plx_os::i18n::current(), measure).compiled;
         let slots = [
             ControlSlot::Discs(Controls::NONE),
-            ControlSlot::Discs(Controls { previous: true, next: true }),
+            ControlSlot::Discs(Controls { previous: true, next: true, playlist: false }),
             slot_for(Some(marker(MarkerKind::Intro, false)), false, NextEpisodeMode::Countdown),
             slot_for(Some(marker(MarkerKind::Credits, true)), true, NextEpisodeMode::Countdown),
         ];
@@ -1565,7 +1565,7 @@ fn the_layouts_band_is_classics_in_every_slot() {
     let compiled = super::loaded::classic_for_test();
     let slots = [
         ControlSlot::Discs(Controls::NONE),
-        ControlSlot::Discs(Controls { previous: true, next: true }),
+        ControlSlot::Discs(Controls { previous: true, next: true, playlist: false }),
         slot_for(Some(marker(MarkerKind::Intro, false)), false, NextEpisodeMode::Countdown),
         slot_for(Some(marker(MarkerKind::Credits, true)), true, NextEpisodeMode::Countdown),
     ];
@@ -1639,7 +1639,7 @@ mod playback_navigation_tests {
     #[test]
     fn episode_pair_uses_custom_gap_without_moving_existing_discs() {
         let compiled = super::super::loaded::classic_for_test();
-        let pair = Controls::for_item(true, false, true);
+        let pair = Controls::for_item(true, false, true, false);
         let rects = |c: Controls| geometry(&compiled, 0, ControlSlot::Discs(c), false, false).items;
         let (pair_rects, none_rects) = (rects(pair), rects(Controls::NONE));
         for i in BTN_SUBTITLES..=BTN_MORE {
@@ -1663,25 +1663,25 @@ mod playback_navigation_tests {
     /// the Previous glyph: there is no restart state to wear a different one.
     #[test]
     fn previous_is_enabled_by_a_predecessor_alone_and_always_wears_the_previous_glyph() {
-        let middle = Controls::for_item(true, true, true);
+        let middle = Controls::for_item(true, true, true, false);
         assert_eq!(middle.action(BTN_PREVIOUS), Some(Action::Previous));
         assert_eq!(middle.icon(BTN_PREVIOUS), Icon::Previous);
-        let last = Controls::for_item(true, true, false);
+        let last = Controls::for_item(true, true, false, false);
         assert_eq!(last.action(BTN_PREVIOUS), Some(Action::Previous));
         assert_eq!(last.icon(BTN_PREVIOUS), Icon::Previous);
-        let first = Controls::for_item(true, false, true);
+        let first = Controls::for_item(true, false, true, false);
         assert_eq!(first.action(BTN_PREVIOUS), None, "the first episode of the queue has no Previous");
         assert!(!first.enabled(BTN_PREVIOUS));
     }
 
     #[test]
     fn episode_pair_is_absent_for_movies_extras_and_single_items() {
-        for controls in [Controls::for_item(false, true, true),
-            Controls::for_item(true, false, false)] {
+        for controls in [Controls::for_item(false, true, true, false),
+            Controls::for_item(true, false, false, false)] {
             assert_eq!(controls, Controls::NONE);
             assert_eq!(controls.primary(), BTN_SUBTITLES);
         }
-        let last = Controls::for_item(true, true, false);
+        let last = Controls::for_item(true, true, false, false);
         assert_eq!(last.primary(), BTN_PREVIOUS);
         assert_eq!(last.action(BTN_NEXT), None);
     }
@@ -1702,7 +1702,7 @@ fn classic_resolved_through_the_compile_is_classics_table() {
     for episode in [false, true] {
         for previous in [false, true] {
             for next in [false, true] {
-                let controls = Controls::for_item(episode, previous, next);
+                let controls = Controls::for_item(episode, previous, next, false);
                 let slot = ControlSlot::Discs(controls);
                 for i in -1..=BTN_N + 2 {
                     let want: Option<HudCommand> = controls.command(i);

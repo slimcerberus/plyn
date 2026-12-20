@@ -1508,6 +1508,7 @@ fn every_kind_is_listed_once() {
     let listed = |k: OverlayKind| match k {
         OverlayKind::Tracks { .. }
         | OverlayKind::More { .. }
+        | OverlayKind::Playlist
         | OverlayKind::Timing
         | OverlayKind::WatchParty => OverlayKind::ALL.iter().any(|a| a.slot() == k.slot()),
     };

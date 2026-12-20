@@ -173,9 +173,7 @@ pub fn draw(state: &PlaylistOverlayState, q: Painter) {
 
 /// **Draw one playlist row**: the row's title, with the playing row highlighted.
 fn draw_row(q: Painter, rect: Rect, label: &str, current: bool, focused: bool) {
-    let ink = if current {
-        theme::TEXT_PRIMARY
-    } else if focused {
+    let ink = if current || focused {
         theme::TEXT_PRIMARY
     } else {
         theme::TEXT_SECONDARY
