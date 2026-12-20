@@ -141,6 +141,8 @@ pub enum HudCommand {
     FromBeginning,
     /// Leave playback for the playing item's own page.
     GoToDetail,
+    /// Open the playlist overlay over the playing item.
+    Playlist,
     /// Show or hide Stats for nerds.
     ToggleStats,
 }
@@ -169,6 +171,7 @@ impl HudCommand {
             HudCommand::ToggleSection(Section::Info) => "info",
             HudCommand::FromBeginning => "from_beginning",
             HudCommand::GoToDetail => "go_to_detail",
+            HudCommand::Playlist => "playlist",
             HudCommand::ToggleStats => "stats",
         }
     }
@@ -192,6 +195,7 @@ impl HudCommand {
             | HudCommand::OpenTracks(_)
             | HudCommand::OpenMore(_)
             | HudCommand::ToggleSection(_)
+            | HudCommand::Playlist
             | HudCommand::GoToDetail
             | HudCommand::ToggleStats => return None,
         };
@@ -207,6 +211,8 @@ impl HudCommand {
             // the playing row has a predecessor in the queue (`Controls::for_item`)
             HudCommand::Previous => model.controls.previous,
             HudCommand::Next => model.controls.next,
+            // the playing row belongs to a queue with more than one row (`Controls::playlist`)
+            HudCommand::Playlist => model.controls.playlist,
             HudCommand::ToggleSection(Section::Chapters) => model.chapters,
             HudCommand::GoToDetail => model.detail,
             HudCommand::TogglePlay
@@ -277,25 +283,27 @@ impl HudCommand {
             }),
             "from_beginning" => HudCommand::FromBeginning,
             "go_to_detail" => HudCommand::GoToDetail,
+            "playlist" => HudCommand::Playlist,
             "toggle_stats" => HudCommand::ToggleStats,
             _ => return None,
         })
     }
 }
 
-/// Classic's five discs as the controls they are, in the order they are drawn and walked:
-/// Previous, Next, Subtitles, Audio, More. The index is the control's ordinal and
+/// Classic's six discs as the controls they are, in the order they are drawn and walked:
+/// Previous, Next, Subtitles, Audio, Playlist, More. The index is the control's ordinal and
 /// [`super::BTN_PREVIOUS`] .. [`super::BTN_MORE`] name them.
 pub const CLASSIC_COMMANDS: [HudCommand; BTN_N as usize] = [
     HudCommand::Previous,
     HudCommand::Next,
     HudCommand::OpenTracks(TrackTab::Subtitles),
     HudCommand::OpenTracks(TrackTab::Audio),
+    HudCommand::Playlist,
     HudCommand::OpenMore(MorePage::Root),
 ];
 
 impl From<Action> for HudCommand {
-    /// The slot-addressed form of the five classic controls, one for one. [`Action`] is what
+    /// The slot-addressed form of the six classic controls, one for one. [`Action`] is what
     /// `Controls::action` answers (the HUD pins grade it); this is what the app performs.
     fn from(action: Action) -> Self {
         match action {
@@ -303,6 +311,7 @@ impl From<Action> for HudCommand {
             Action::Next => HudCommand::Next,
             Action::Subtitles => HudCommand::OpenTracks(TrackTab::Subtitles),
             Action::Audio => HudCommand::OpenTracks(TrackTab::Audio),
+            Action::Playlist => HudCommand::Playlist,
             Action::More => HudCommand::OpenMore(MorePage::Root),
         }
     }
@@ -330,12 +339,13 @@ mod tests {
     /// performer used to spell as a `match` on `Action`.
     #[test]
     fn each_classic_control_is_the_command_of_the_action_it_always_performed() {
-        let episode = Controls::for_item(true, true, true);
+        let episode = Controls::for_item(true, true, true, false);
         let want = [
             (BTN_PREVIOUS, Action::Previous, HudCommand::Previous),
             (BTN_NEXT, Action::Next, HudCommand::Next),
             (BTN_SUBTITLES, Action::Subtitles, HudCommand::OpenTracks(TrackTab::Subtitles)),
             (BTN_AUDIO, Action::Audio, HudCommand::OpenTracks(TrackTab::Audio)),
+            (BTN_PLAYLIST, Action::Playlist, HudCommand::Playlist),
             (BTN_MORE, Action::More, HudCommand::OpenMore(MorePage::Root)),
         ];
         for (i, action, command) in want {
@@ -350,8 +360,8 @@ mod tests {
         assert_eq!(TrackTab::Audio.index(), 0);
     }
 
-    /// **A control's id word is a name in the id grammar for every command**, classic's five are
-    /// five different words, and the closed parameters (a seek's direction, More's page) do not
+    /// **A control's id word is a name in the id grammar for every command**, classic's six are
+    /// six different words, and the closed parameters (a seek's direction, More's page) do not
     /// share one. The `match` that names them has no wildcard, so a new command fails to compile
     /// there until it has a word.
     #[test]
@@ -373,13 +383,14 @@ mod tests {
             HudCommand::ToggleSection(Section::Info),
             HudCommand::FromBeginning,
             HudCommand::GoToDetail,
+            HudCommand::Playlist,
             HudCommand::ToggleStats,
         ];
         for command in every {
             assert!(plx_ui::a11y::is_name(command.a11y_word()), "{command:?}: {:?}", command.a11y_word());
         }
         let classic: Vec<&str> = CLASSIC_COMMANDS.iter().map(|c| c.a11y_word()).collect();
-        assert_eq!(classic, ["previous", "next", "subtitles", "audio", "more"]);
+        assert_eq!(classic, ["previous", "next", "subtitles", "audio", "playlist", "more"]);
         assert_ne!(HudCommand::Seek(secs(-10)).a11y_word(), HudCommand::Seek(secs(30)).a11y_word());
         assert_eq!(
             HudCommand::Seek(secs(-10)).a11y_word(),
@@ -394,13 +405,15 @@ mod tests {
     fn command_and_action_agree_for_every_row_the_discs_can_hold() {
         for previous in [false, true] {
             for next in [false, true] {
-                let controls = Controls { previous, next };
-                for i in -1..=BTN_N {
-                    assert_eq!(
-                        controls.command(i),
-                        controls.action(i).map(HudCommand::from),
-                        "{controls:?} control {i}"
-                    );
+                for playlist in [false, true] {
+                    let controls = Controls { previous, next, playlist };
+                    for i in -1..=BTN_N {
+                        assert_eq!(
+                            controls.command(i),
+                            controls.action(i).map(HudCommand::from),
+                            "{controls:?} control {i}"
+                        );
+                    }
                 }
             }
         }
@@ -433,7 +446,7 @@ mod tests {
         }
 
         // Previous is enabled by `previous` (a predecessor in the queue, and nothing else), Next by `next`
-        let controls = |previous, next| model(|m| m.controls = Controls::for_item(true, previous, next));
+        let controls = |previous, next| model(|m| m.controls = Controls::for_item(true, previous, next, false));
         assert!(!HudCommand::Previous.enabled(&idle) && !HudCommand::Next.enabled(&idle), "not an episode");
         assert!(!HudCommand::Previous.enabled(&controls(false, true)), "first episode: there is no episode before it");
         assert!(HudCommand::Previous.enabled(&controls(true, false)));
@@ -442,6 +455,12 @@ mod tests {
         assert!(HudCommand::Next.enabled(&controls(false, true)));
         assert!(!HudCommand::Next.enabled(&controls(false, false)), "neither neighbour: no pair");
 
+        // Playlist is enabled by `playlist` (the queue has more than one row)
+        let playlist = |playlist| model(|m| m.controls = Controls::for_item(true, false, false, playlist));
+        assert!(!HudCommand::Playlist.enabled(&idle), "no queue");
+        assert!(!HudCommand::Playlist.enabled(&playlist(false)), "single-row queue");
+        assert!(HudCommand::Playlist.enabled(&playlist(true)), "multi-row queue");
+
         // sections and the detail page need what they open
         assert!(!HudCommand::ToggleSection(Section::Chapters).enabled(&idle));
         assert!(HudCommand::ToggleSection(Section::Chapters).enabled(&model(|m| m.chapters = true)));
@@ -449,20 +468,22 @@ mod tests {
         assert!(HudCommand::GoToDetail.enabled(&model(|m| m.detail = true)));
     }
 
-    /// A control's predicate is the one the row's focus stop uses: for classic's five discs,
+    /// A control's predicate is the one the row's focus stop uses: for classic's six discs,
     /// `HudCommand::enabled` over the model sampled from `Controls` is `Controls::enabled`.
     #[test]
     fn a_discs_command_is_enabled_exactly_when_its_disc_has_a_stop() {
         for previous in [false, true] {
             for next in [false, true] {
-                let controls = Controls::for_item(true, previous, next);
-                let m = model(|m| m.controls = controls);
-                for i in 0..BTN_N {
-                    assert_eq!(
-                        CLASSIC_COMMANDS[i as usize].enabled(&m),
-                        controls.enabled(i),
-                        "{controls:?} control {i}"
-                    );
+                for playlist in [false, true] {
+                    let controls = Controls::for_item(true, previous, next, playlist);
+                    let m = model(|m| m.controls = controls);
+                    for i in 0..BTN_N {
+                        assert_eq!(
+                            CLASSIC_COMMANDS[i as usize].enabled(&m),
+                            controls.enabled(i),
+                            "{controls:?} control {i}"
+                        );
+                    }
                 }
             }
         }

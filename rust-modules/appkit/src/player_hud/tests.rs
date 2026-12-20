@@ -354,15 +354,16 @@ fn disc_rects() -> [Option<Rect>; MAX_ROW_ITEMS] {
     geometry(&super::loaded::classic_for_test(), 0, ControlSlot::Discs(Controls::NONE), false, false).items
 }
 
-/// **Q5: the discs stand `CONTROL_GAP` (20) apart, not the old 22**, and the row's width is the three discs
-/// and two of those gaps.
+/// **Q5: the discs stand `CONTROL_GAP` (20) apart, not the old 22**, and the row's width is the four
+/// always-present discs and three of those gaps (the playlist disc stands between Audio and More
+/// when a queue is playing).
 #[test]
 fn the_control_row_gap_is_the_shared_control_gap() {
     let discs = disc_rects();
     let at = |i: i32| discs[i as usize].expect("a present disc");
     assert_eq!(plx_ui::widgets::CONTROL_GAP, 20.0);
     assert_eq!(at(BTN_AUDIO).x - (at(BTN_SUBTITLES).x + BTN_S), 20.0);
-    assert_eq!(ctrl_row_w(), 3.0 * BTN_S + 2.0 * 20.0);
+    assert_eq!(ctrl_row_w(), 4.0 * BTN_S + 3.0 * 20.0);
 }
 
 /// **The bottom tabs are one run `space::SM` apart**, read off the compile's tab pills; with no chapters

@@ -331,12 +331,12 @@
     "description": "Item menu row on a show: build and play a shuffled, repeating playlist of every episode in every season."
   },
   "browse.menu.red_shuffle_season_hint": {
-    "value": "Shuffles this season with",
+    "value": "Shuffle this season with",
     "translate": false,
     "description": "Detail page repeatable hint: Red on a season pill shuffles that season."
   },
   "browse.menu.red_shuffle_series_hint": {
-    "value": "Shuffles the series with",
+    "value": "Shuffle the series with",
     "translate": false,
     "description": "Detail page repeatable hint: Red on the Play disc shuffles the whole series."
   },

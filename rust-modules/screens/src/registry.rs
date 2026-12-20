@@ -433,6 +433,10 @@ pub enum PlayerReq {
     /// the discs; the same set also retires a synthesized tail, which is what keeps a silent
     /// credits marker from coming back.
     DismissOffer(plx_data::metadata::Marker),
+    /// **Play the queue row at this index** (the playlist overlay's pick): looks the row up in the
+    /// session's queue and starts it through `queue_transport::play`, keeping the playlist's own
+    /// "up next".
+    PlayQueueRow(usize),
     /// **Leave the player** — the one ritual the STOP key, a BACK with nothing else open, and the
     /// failure read-out's own BACK escape all perform (`exit_player`; restructure phase 12,
     /// replacing `app/run.rs`'s direct calls to it from the player's own key arms).

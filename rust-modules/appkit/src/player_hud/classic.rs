@@ -105,11 +105,12 @@ pub fn ctrl_row_w() -> f32 {
     disc_row().width()
 }
 
-/// **The baseline disc row as ONE run**: absent Previous/Next followed by the three always-present
+/// **The baseline disc row as ONE run**: absent Previous/Next followed by the always-present
 /// discs of [`BTN_S`], `CONTROL_GAP` apart, anchored on [`CTRL_RIGHT`]. The row's width ([`ctrl_row_w`])
-/// and its band ([`ctrl_row_hit_rect`]) read this one stack.
+/// and its band ([`ctrl_row_hit_rect`]) read this one stack — measured with every always-present
+/// disc standing, so the floor covers the playlist disc too.
 fn disc_row() -> HStack<'static> {
-    const DISCS: [Item; BTN_N as usize] = disc_items(false);
+    const DISCS: [Item; BTN_N as usize] = disc_items(true, true);
     disc_stack(&DISCS)
 }
 
@@ -128,12 +129,15 @@ pub fn stand_in_w(advance: f32, floor: f32) -> f32 {
     (advance + 2.0 * STAND_IN_PAD_X).max(floor)
 }
 
-/// The five possible discs, in one right-anchored layout. Absent episode controls contribute
-/// neither width nor gaps, so Subtitles, Audio and More never move when the pair appears.
-const fn disc_items(pair: bool) -> [Item; BTN_N as usize] {
+/// The possible discs, in one right-anchored layout. Absent episode controls (Previous/Next)
+/// contribute neither width nor gaps, so Subtitles, Audio, Playlist and More never move when
+/// the pair appears.
+const fn disc_items(pair: bool, playlist: bool) -> [Item; BTN_N as usize] {
     [if pair { Item::new(BTN_S) } else { Item::absent() },
      if pair { Item::new(BTN_S).after(2.0 * plx_ui::widgets::CONTROL_GAP) } else { Item::absent() },
-     Item::new(BTN_S), Item::new(BTN_S), Item::new(BTN_S)]
+     Item::new(BTN_S), Item::new(BTN_S),
+     if playlist { Item::new(BTN_S) } else { Item::absent() },
+     Item::new(BTN_S)]
 }
 
 /// The bottom scrim's height — the transport's dark ground, transparent at its top edge and

@@ -829,6 +829,7 @@ fn classic_glyph(act: Option<HudCommand>, m: &HudModel) -> Icon {
         },
         Some(HudCommand::FromBeginning) => Icon::Restart,
         Some(HudCommand::GoToDetail | HudCommand::ToggleStats | HudCommand::ToggleSection(_)) => Icon::Info,
+        Some(HudCommand::Playlist) => Icon::Playlist,
         Some(HudCommand::OpenTracks(TrackTab::Subtitles)) | None => Icon::Cc,
     }
 }

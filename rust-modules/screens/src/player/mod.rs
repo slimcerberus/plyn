@@ -4826,8 +4826,8 @@ pub(crate) mod step_ladder_tests {
             assert_eq!(by_id(id), Some(player_hud::control_elem(ordinal)), "{id} is classic's control {ordinal}");
         }
         assert_eq!(by_id("tab.info"), Some(player_hud::ELEM_TAB_BASE));
-        assert_eq!(by_id("control.5"), None, "classic has five controls");
-        for id in ["control.previous", "control.next", "control.0", "control.1"] {
+        assert_eq!(by_id("control.6"), None, "classic has six controls");
+        for id in ["control.previous", "control.next", "control.0", "control.1", "control.4"] {
             assert_eq!(by_id(id), None, "{id}: a film's row has no Previous or Next to name");
         }
         let previous = player_hud::control_elem(player_hud::BTN_PREVIOUS);
@@ -4847,7 +4847,7 @@ pub(crate) mod step_ladder_tests {
     fn the_live_button_of_a_pair_has_an_id_and_the_disabled_one_none() {
         let _g = plx_base::testlock::serial();
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let controls = player_hud::Controls::for_item(true, false, true);
+        let controls = player_hud::Controls::for_item(true, false, true, false);
         page.slot = ControlSlot::Discs(controls);
         page.model.controls = controls;
         page.model.is_episode = true;
@@ -4877,7 +4877,7 @@ pub(crate) mod step_ladder_tests {
     fn a_middle_episode_names_both_previous_and_next() {
         let _g = plx_base::testlock::serial();
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let controls = player_hud::Controls::for_item(true, true, true);
+        let controls = player_hud::Controls::for_item(true, true, true, false);
         assert!(controls.previous && controls.next, "rig: both neighbours are live");
         page.slot = ControlSlot::Discs(controls);
         page.model.controls = controls;
@@ -4926,7 +4926,7 @@ pub(crate) mod step_ladder_tests {
         let _g = plx_base::testlock::serial();
         let ps = super::overlay_tests::middle_episode_session();
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let controls = player_hud::Controls::for_item(true, true, true);
+        let controls = player_hud::Controls::for_item(true, true, true, false);
         page.slot = ControlSlot::Discs(controls);
         page.model.controls = controls;
         page.model.is_episode = true;
@@ -4960,7 +4960,7 @@ pub(crate) mod step_ladder_tests {
     fn a_position_spelled_control_carries_a_subject_whatever_its_command() {
         let _g = plx_base::testlock::serial();
         let ps = super::overlay_tests::middle_episode_session();
-        let controls = player_hud::Controls::for_item(true, true, true);
+        let controls = player_hud::Controls::for_item(true, true, true, false);
         let positional = |command: &str| {
             let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::reference_with_forward_as_for_test(command));
             page.slot = ControlSlot::Discs(controls);

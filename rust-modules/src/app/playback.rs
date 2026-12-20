@@ -1181,7 +1181,8 @@ pub(crate) fn player_requests(
     // Accepted user intent always wins the frame, even if its terminal effect was queued later.
     let auto_retired = reqs.iter().any(|r| matches!(r, PlayerReq::Exit | PlayerReq::CancelAutoSkip(_)));
     let auto_blocked = reqs.iter().any(|r| matches!(r, PlayerReq::Exit | PlayerReq::SeekTo(_)
-        | PlayerReq::Transport(_) | PlayerReq::Command(_) | PlayerReq::StandIn | PlayerReq::CancelAutoSkip(_)));
+        | PlayerReq::Transport(_) | PlayerReq::Command(_) | PlayerReq::PlayQueueRow(_)
+        | PlayerReq::StandIn | PlayerReq::CancelAutoSkip(_)));
     for req in reqs {
         match req {
             PlayerReq::BackCursor { owner, playback, change } => {
@@ -1304,6 +1305,16 @@ pub(crate) fn player_requests(
             PlayerReq::DismissOffer(marker) => {
                 bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(marker));
                 performed.slot_refresh = true;
+            }
+            // Play the queue row at this index (the playlist overlay's pick): close overlays,
+            // look the row up in the session's queue and start it, keeping the playlist's own
+            // "up next".
+            PlayerReq::PlayQueueRow(idx) => {
+                close_player_overlays(pages);
+                let Some(row) = plx_media::route::with_queue(&player.session, |rows| {
+                    rows.get(idx).cloned()
+                }) else { continue };
+                queue_transport::play(&mut player.session, pa, row, HUD_LINGER_MS, pages, bridge);
             }
             // The STOP key, a BACK with nothing else open and the failure read-out's own BACK
             // escape all reach the same ritual.
@@ -1889,6 +1900,11 @@ pub(crate) fn perform_hud_command(
         }
         HudCommand::OpenMore(page) => {
             let kind = OverlayKind::More { page: page.page() };
+            seed_menu_anchor(pages, bridge, kind);
+            super::bridge::open_player_overlay(&mut player.session, bridge.metadata_view(), pages, kind);
+        }
+        HudCommand::Playlist => {
+            let kind = OverlayKind::Playlist;
             seed_menu_anchor(pages, bridge, kind);
             super::bridge::open_player_overlay(&mut player.session, bridge.metadata_view(), pages, kind);
         }
