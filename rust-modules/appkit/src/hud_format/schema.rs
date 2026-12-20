@@ -1715,7 +1715,8 @@ mod freeze_tests {
                 "toggle_section",
                 "from_beginning",
                 "go_to_detail",
-                "toggle_stats"
+                "toggle_stats",
+                "playlist"
             ]
         );
         assert_eq!(CONDITIONS.len(), 11);

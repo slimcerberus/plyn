@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn each_classic_control_is_the_command_of_the_action_it_always_performed() {
         use crate::player_hud::BTN_PLAYLIST;
-        let episode = Controls::for_item(true, true, true, false);
+        let episode = Controls::for_item(true, true, true, true);
         let want = [
             (BTN_PREVIOUS, Action::Previous, HudCommand::Previous),
             (BTN_NEXT, Action::Next, HudCommand::Next),

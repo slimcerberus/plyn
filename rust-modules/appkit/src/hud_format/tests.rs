@@ -1459,7 +1459,7 @@ mod commands {
             let found = judge(&valid_item(cmd, ""));
             assert!(found.is_empty(), "{}: {}", cmd.name, dump(&found));
         }
-        assert_eq!(schema::COMMANDS.len(), 10, "the ten commands of 1.0");
+        assert_eq!(schema::COMMANDS.len(), 11, "the eleven commands of 1.0");
     }
 
     #[test]
@@ -2894,7 +2894,7 @@ mod drift {
     #[test]
     fn the_table_has_the_shape_the_spec_freezes() {
         assert_eq!(schema::all_nodes().len(), 27, "nodes");
-        assert_eq!(schema::COMMANDS.len(), 10, "commands");
+        assert_eq!(schema::COMMANDS.len(), 11, "commands");
         assert_eq!(schema::CONDITIONS.len(), 11, "conditions");
         assert_eq!(schema::all_nodes()[0].name, "hud");
         let mut names: Vec<&str> = schema::all_nodes().iter().map(|n| n.name).collect();

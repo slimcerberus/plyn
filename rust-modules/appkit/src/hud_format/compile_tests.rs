@@ -436,8 +436,8 @@ fn classic_compact_cost_is_pinned() {
     let c = &state.cost;
     assert_eq!(
         (c.draw_ops, c.glyph_runs, c.texture_bytes, c.blended_px),
-        (11, 6, 81_920, 953_088),
-        "classic's compact cost: the scrim, the two title lines, five discs, the bar and two tabs"
+        (12, 6, 98_304, 957_184),
+        "classic's compact cost: the scrim, the two title lines, six discs, the bar and two tabs"
     );
     let top: Vec<(&str, u64)> = state.top_contributors().iter().map(|t| (kind_of(&state.ops[t.op]), t.blended_px)).collect();
     assert_eq!(top, [("scrim", 902_400), ("playbar", 13_824), ("control", 9_984)], "the three largest contributors");
