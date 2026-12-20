@@ -351,7 +351,9 @@ const DUR: i64 = 1_000;
 
 /// The classic discs' rects, as the compile reports them (what the page places and hit-tests from).
 fn disc_rects() -> [Option<Rect>; MAX_ROW_ITEMS] {
-    geometry(&super::loaded::classic_for_test(), 0, ControlSlot::Discs(Controls::NONE), false, false).items
+    let rects = geometry(&super::loaded::classic_for_test(), 0, ControlSlot::Discs(Controls { previous: true, next: true, playlist: true }), false, false).items;
+    eprintln!("DEBUG: discs = {:?}", rects);
+    rects
 }
 
 /// **Q5: the discs stand `CONTROL_GAP` (20) apart, not the old 22**, and the row's width is the four

@@ -102,7 +102,9 @@ pub const CTRL_RIGHT: f32 = SCR_W - plx_ui::consts::MARGIN_X;
 pub const ROW_ANCHOR: RowAnchor = RowAnchor { right: CTRL_RIGHT, top: CTRL_Y, h: CTRL_H };
 /// width the disc row occupies, the floor for anything replacing it
 pub fn ctrl_row_w() -> f32 {
-    disc_row().width()
+    // Width of the always-present discs: Subtitles, Audio, Playlist, More.
+    // Previous and Next are conditionally present and not included here.
+    disc_stack(&disc_items(false, true)).width()
 }
 
 /// **The baseline disc row as ONE run**: absent Previous/Next followed by the always-present
