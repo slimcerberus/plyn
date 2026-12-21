@@ -97,9 +97,9 @@ fn the_row_group_is_as_long_as_the_packages_row() {
     let _g = plx_base::testlock::serial();
     let compiled = moved();
     let declared = compiled.lookup(0, Slot::Discs, false, false, false).expect("the compact state").row_ids.len();
-    assert_eq!(declared, 6, "the sixth control is in the row");
-    assert_eq!(row_spec(&page_with(compiled)).len, 6);
-    assert_eq!(row_spec(&page_with(classic())).len, 5, "classic's row");
+    assert_eq!(declared, 7, "the seventh control is in the row");
+    assert_eq!(row_spec(&page_with(compiled)).len, 7);
+    assert_eq!(row_spec(&page_with(classic())).len, 6, "classic's row");
 }
 
 /// The caption band and the pointer's mapping onto the bar take the package's numbers.

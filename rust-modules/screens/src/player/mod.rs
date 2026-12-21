@@ -4124,7 +4124,7 @@ pub(crate) mod step_ladder_tests {
         let g = player_hud::audit_geometry();
         let disc = |i: i32| g.items[i as usize].expect("a present disc");
         let cy = disc(player_hud::BTN_SUBTITLES).cy();
-        let mut map = map_of(ControlSlot::Discs(player_hud::Controls::NONE));
+        let mut map = map_of(ControlSlot::Discs(player_hud::Controls { previous: false, next: false, playlist: true }));
         for i in player_hud::BTN_SUBTITLES..player_hud::BTN_N {
             let r = disc(i);
             assert_eq!(click(&mut map, r.cx(), r.cy()), Some(ELEM_CONTROL_BASE + i as u32), "disc {i} centre");
@@ -4180,9 +4180,9 @@ pub(crate) mod step_ladder_tests {
         let failure_n = failure.actions().len() as u32;
         assert!(failure_n >= 1, "Back is always offered");
         let cases: [(&str, ControlSlot, Busy, Vec<u32>); 5] = [
-            ("discs", ControlSlot::Discs(player_hud::Controls::NONE), Busy::None, [(2..5).map(|i| ELEM_CONTROL_BASE + i).collect::<Vec<_>>(), vec![ELEM_TAB_BASE]].concat()),
+            ("discs", ControlSlot::Discs(player_hud::Controls::NONE), Busy::None, [vec![2, 3, 5].into_iter().map(|i| ELEM_CONTROL_BASE + i).collect::<Vec<_>>(), vec![ELEM_TAB_BASE]].concat()),
             ("episode", ControlSlot::Discs(player_hud::Controls { previous: true, next: true, playlist: true }),
-                Busy::None, [row(5), vec![ELEM_TAB_BASE]].concat()),
+                Busy::None, [row(6), vec![ELEM_TAB_BASE]].concat()),
             ("skip", skip, Busy::None, [row(1), vec![ELEM_TAB_BASE]].concat()),
             ("up next", up_next, Busy::None, [row(2), vec![ELEM_TAB_BASE]].concat()),
             ("failed", ControlSlot::Discs(player_hud::Controls::NONE), failed, (0..failure_n).map(|i| ELEM_FAILURE_BASE + i).collect()),
@@ -4865,7 +4865,7 @@ pub(crate) mod step_ladder_tests {
         let row = groups.iter().find(|g| g.id == GROUP_ROW).expect("the row is declared");
         let mut elems = Vec::new();
         Focusable::<TestHost>::a11y_elems(&page, GROUP_ROW, &cx, &mut elems);
-        assert_eq!(elems.len(), 4, "Next, Subtitles, Audio and More");
+        assert_eq!(elems.len(), 5, "Next, Subtitles, Audio, Playlist and More");
         assert!(row.len > elems.len(), "the group counts the disabled Previous too: {} cells", row.len);
     }
 
@@ -4901,7 +4901,7 @@ pub(crate) mod step_ladder_tests {
                 "{id}: a11y_find(a11y(k).path) == Some(k)"
             );
         }
-        assert_eq!(elems.len(), 5, "Previous, Next, Subtitles, Audio and More");
+        assert_eq!(elems.len(), 6, "Previous, Next, Subtitles, Audio, Playlist and More");
         let mut groups = Vec::new();
         Focusable::<TestHost>::groups(&page, &cx, &mut groups);
         let row = groups.iter().find(|g| g.id == GROUP_ROW).expect("the row is declared");

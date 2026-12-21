@@ -722,9 +722,9 @@ fn a_report_with_findings_at_several_pointers_reads_in_document_order() {
 /// compare, `/block/2` before `/block/10`, is `report`'s own test; this pins a real lint's order.)
 const EXPECTED_POINTERS: [&str; 5] = [
     "/layout/block/0/cells/0/vstack/cells/0/text",
+    "/layout/block/0/cells/1/segment/items/0",
     "/layout/block/0/cells/1/segment/items/2",
     "/layout/block/0/cells/1/segment/items/3",
-    "/layout/block/0/cells/1/segment/items/5",
     "/layout/up_next",
 ];
 

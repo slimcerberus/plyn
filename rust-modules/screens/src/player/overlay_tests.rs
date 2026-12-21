@@ -1183,7 +1183,7 @@ fn open_timing_dismisses_tracks_and_opens_the_capsule_with_no_extend_hud() {
 #[test]
 fn timings_word_and_slot() {
     assert_eq!(OverlayKind::Timing.word(), "timing");
-    assert_eq!(OverlayKind::Timing.slot(), 2);
+    assert_eq!(OverlayKind::Timing.slot(), 3);
 }
 
 /// LEFT/RIGHT on the capsule commit a new `SubtitleOffset` through the ordinary `CommitTrack`

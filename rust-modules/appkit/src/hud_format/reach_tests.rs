@@ -266,7 +266,7 @@ fn rows() -> Vec<Row> {
         ),
         row(
             "r1_more_absent",
-            c(&format!(", {MORE} "), ""),
+            c(&format!(", {MORE}"), ""),
             &codes::E0801,
             "/layout/block",
         ),
@@ -295,13 +295,13 @@ fn rows() -> Vec<Row> {
         // R4: what Up Next names exists.
         row(
             "r4_up_next_replaces_nothing",
-            c(r#""replaces": [ "row" ]"#, r#""replaces": [ ]"#),
+            c(r#""replaces": ["row"]"#, r#""replaces": []"#),
             &codes::E0803,
             "/layout/up_next/replaces",
         ),
         row(
             "r4_up_next_replaces_an_unknown_segment",
-            c(r#""replaces": [ "row" ]"#, r#""replaces": [ "nope" ]"#),
+            c(r#""replaces": ["row"]"#, r#""replaces": ["nope"]"#),
             &codes::E0803,
             "/layout/up_next/replaces/0",
         ),
@@ -466,7 +466,7 @@ fn parse_rows() {
         (
             "r4_countdown_missing",
             c(
-                "\"play_next\": { \"rest\": \"film\", \"focus\": \"accent\" },\n                 \"countdown\": \"fill_sweep\" }",
+                "\"play_next\": { \"rest\": \"film\", \"focus\": \"accent\" }, \"countdown\": \"fill_sweep\" }",
                 "\"play_next\": { \"rest\": \"film\", \"focus\": \"accent\" } }",
             ),
             &codes::E0103,
@@ -513,8 +513,8 @@ fn with_when(item: &str, when: &str) -> String {
 #[test]
 fn previous_and_next_not_placed_fold() {
     let text = edit(
-        &edit(CLASSIC, &format!("{PREV} , "), ""),
-        &format!("{NEXT} , "),
+        &edit(CLASSIC, &format!("{PREV},"), ""),
+        &format!("{NEXT},"),
         "",
     );
     assert_eq!(folds_of(&text), [fold("previous", None), fold("next", None)]);

@@ -2174,7 +2174,7 @@ fn red_on_a_season_pill_shuffles_that_season() {
     }
     assert!(screen.color_hint.visible(), "Red must leave the hold-hint-style capsule up");
     assert!(
-        screen.color_hint.message().contains("Shuffles this season"),
+        screen.color_hint.message().contains("Shuffle this season"),
         "the season hint names the season action"
     );
     clear();
@@ -2225,7 +2225,7 @@ fn red_on_the_play_disc_shuffles_the_series() {
     }
     assert!(screen.color_hint.visible(), "Red must leave the hold-hint-style capsule up");
     assert!(
-        screen.color_hint.message().contains("Shuffles the series"),
+        screen.color_hint.message().contains("Shuffle the series"),
         "the Play hint names the series action"
     );
     clear();
@@ -2253,7 +2253,7 @@ fn the_red_hint_returns_on_every_highlight() {
     }
     assert!(screen.color_hint.visible(), "the hint should appear on the first highlight");
     assert!(
-        screen.color_hint.message().contains("Shuffles this season"),
+        screen.color_hint.message().contains("Shuffle this season"),
         "the season hint"
     );
 
@@ -2277,7 +2277,7 @@ fn the_red_hint_returns_on_every_highlight() {
     }
     assert!(screen.color_hint.visible(), "the hint must return on the next highlight");
     assert!(
-        screen.color_hint.message().contains("Shuffles this season"),
+        screen.color_hint.message().contains("Shuffle this season"),
         "the returned hint is still the season hint"
     );
     clear();
