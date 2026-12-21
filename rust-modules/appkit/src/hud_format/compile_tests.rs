@@ -816,6 +816,44 @@ fn classic_names_no_paused_geometry_so_paused_is_no_axis_of_it() {
 }
 
 #[test]
+fn temp_dump_title_right_tsv() {
+    let measures: [(&str, &dyn Measure); 2] = [("FixtureMeasure", &FM), ("ShippedMeasure", &ShippedMeasure)];
+    let mut lines = Vec::new();
+    // First the 4 compact cases (English, FixtureMeasure)
+    let compiled = build(CLASSIC, &FM);
+    let title_right = |s: &CompiledState| {
+        s.ops.iter().find_map(|op| match op {
+            DrawOp::Text { bind, rect, .. } if bind == "title.main" => Some(rect.x + rect.w),
+            _ => None,
+        })
+    };
+    for episode in [false, true] {
+        for kind in [Slot::Discs, Slot::UpNext] {
+            let state = compiled.lookup(0, kind, true, episode, false).unwrap();
+            let r = title_right(state).unwrap();
+            lines.push(format!("{kind:?}/episode={episode}\t{}", r));
+        }
+    }
+    // Then all languages x measures x episodes x skips
+    for language in frozen_golden_languages().iter().copied() {
+        let _language = language_on_this_thread_for_test(language);
+        for (measure_name, measure) in measures {
+            let compiled = build(CLASSIC, measure);
+            for episode in [false, true] {
+                let state = compiled.lookup(0, Slot::Skip, true, episode, false).unwrap();
+                for skip in [SkipKind::Intro, SkipKind::Credits] {
+                    let got = title_right(state.skip_variant(skip)).unwrap();
+                    lines.push(format!("{language:?}/{measure_name}/episode={episode}/{skip:?}\t{}", got));
+                }
+            }
+        }
+    }
+    for line in &lines {
+        println!("{}", line);
+    }
+}
+
+#[test]
 fn a_number_or_gap_keyed_on_an_item_term_is_a_finding_not_a_silent_default() {
     // A card is laid out once for every card, so a gap cannot depend on which one is focused. The base
     // value is used, and the compile says so.

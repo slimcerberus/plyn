@@ -420,8 +420,8 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
             (r#""min_w": 352,"#, r#""min_w": 960,"#),
             (r#""bleed": 16, "h": 236,"#, r#""bleed": 16, "h": 536,"#),
             (
-                r#"{ "id": "go_to_detail", "command": "go_to_detail", "widget": "button", "size": 70 }"#,
-                r#"{ "id": "go_to_detail", "command": "open_more", "page": "quality", "widget": "button", "size": 70 }"#,
+                r#"{ "id": "go_to_detail", "command": "go_to_detail", "widget": "button", "size": 70}"#,
+                r#"{ "id": "go_to_detail", "command": "open_more", "page": "quality", "widget": "button", "size": 70}"#,
             ),
         ],
         langs: &[],

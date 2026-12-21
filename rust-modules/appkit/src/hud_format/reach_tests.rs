@@ -260,13 +260,13 @@ fn rows() -> Vec<Row> {
         // R1: More is placed in the root state under every valuation.
         row(
             "r1_more_when_episode",
-            c(MORE, &MORE.replace(" }", r#", "when": "title.is_episode" }"#)),
+            c(MORE, &MORE.replace("\"}", &format!(", \"when\": \"title.is_episode\" }}"))),
             &codes::E0801,
             &format!("{ROW}/5/when"),
         ),
         row(
             "r1_more_absent",
-            c(&format!(",\n          {MORE}"), ""),
+            c(&format!(", {MORE} "), ""),
             &codes::E0801,
             "/layout/block",
         ),
@@ -507,14 +507,14 @@ const PREV: &str = r#"{ "id": "prev", "command": "previous", "widget": "disc", "
 const NEXT: &str = r#"{ "id": "next", "command": "next", "gap_after": 40, "widget": "disc", "size": 64, "rest": "film", "focus": "accent" }"#;
 
 fn with_when(item: &str, when: &str) -> String {
-    item.replace(" }", &format!(r#", "when": "{when}" }}"#))
+    item.replace("\"}", &format!(", \"when\": \"{when}\" }}"))
 }
 
 #[test]
 fn previous_and_next_not_placed_fold() {
     let text = edit(
-        &edit(CLASSIC, &format!("{PREV},\n          "), ""),
-        &format!("{NEXT},\n          "),
+        &edit(CLASSIC, &format!("{PREV} , "), ""),
+        &format!("{NEXT} , "),
         "",
     );
     assert_eq!(folds_of(&text), [fold("previous", None), fold("next", None)]);
@@ -545,10 +545,8 @@ fn previous_and_next_gated_on_content_fold_for_a_pair_without_episode_metadata()
 
 #[test]
 fn open_tracks_is_one_command_whose_tab_is_an_opening_address() {
-    let subs = r#"{ "id": "subs", "command": "open_tracks", "tab": "subtitles", "widget": "disc", "size": 64, "rest": "film", "focus": "accent" },
-          "#;
-    let audio = r#"{ "id": "audio", "command": "open_tracks", "tab": "audio", "widget": "disc", "size": 64, "rest": "film", "focus": "accent" },
-          "#;
+    let subs = r#"{ "id": "subs", "command": "open_tracks", "tab": "subtitles", "widget": "disc", "size": 64, "rest": "film", "focus": "accent" },"#;
+    let audio = r#"{ "id": "audio", "command": "open_tracks", "tab": "audio", "widget": "disc", "size": 64, "rest": "film", "focus": "accent" },"#;
     assert_eq!(folds_of(&edit(CLASSIC, audio, "")), []);
     assert_eq!(folds_of(&edit(CLASSIC, subs, "")), []);
     assert_eq!(
@@ -559,8 +557,7 @@ fn open_tracks_is_one_command_whose_tab_is_an_opening_address() {
 
 #[test]
 fn a_section_without_an_opener_folds_its_row_and_what_only_its_band_places() {
-    let tab_info = r#"{ "id": "tab_info", "command": "toggle_section", "section": "info", "widget": "pill", "size": 64 },
-          "#;
+    let tab_info = r#"{ "id": "tab_info", "command": "toggle_section", "section": "info", "widget": "pill", "size": 64 }"#;
     // The Info band stays (R3 only asks that an opener has a band, not the other way round). Without the
     // tab the section is not reachable by an edge of the graph, so its row folds, and so do the actions
     // only that band places: a folded row is redundant here, never missing.

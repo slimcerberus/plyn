@@ -796,7 +796,7 @@ fn a_reachability_error_does_not_hide_the_geometric_findings() {
 }
 
 /// The classic control row's More item, and the pointer of the row it sits in (`reach_tests` has the same two).
-const CLASSIC_MORE: &str = r#", { "id": "more", "command": "open_more", "widget": "disc", "size": 64, "rest": "film", "focus": "accent"}]"#;
+const CLASSIC_MORE: &str = r#", { "id": "more", "command": "open_more", "widget": "disc", "size": 64, "rest": "film", "focus": "accent" }"#;
 const CLASSIC_ROW: &str = "/layout/block/0/cells/1/segment/items";
 
 #[test]
@@ -806,8 +806,8 @@ fn every_kind_of_reach_error_is_linted_on_to_stage_three_in_every_language() {
     // (R1, R3, R4, I3, I9) through all of stage 3 in the fourteen languages: a panic in the compile or in a check
     // fails it, the way an index into a part the broken package lacks would. Each must still report its own
     // reach code at its pointer.
-    let more_absent = format!(",\n          {CLASSIC_MORE}");
-    let more_gated = CLASSIC_MORE.replace(" }", r#", "when": "title.is_episode" }"#);
+    let more_absent = CLASSIC_MORE.to_owned();
+    let more_gated = CLASSIC_MORE.replace("\" }", r#", "when": "title.is_episode" }"#);
     let cases: [(&str, Vec<(&str, &str)>, &str, String); 9] = [
         ("more gated on the episode", vec![(CLASSIC_MORE, &more_gated)], "HUD-E0801", format!("{CLASSIC_ROW}/5/when")),
         ("more absent", vec![(&more_absent, "")], "HUD-E0801", "/layout/block".to_owned()),
