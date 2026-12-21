@@ -32,6 +32,10 @@ const HTTP_POLL_MS: libc::c_int = 250;
 const HTTP_TEARDOWN_POLL_MS: libc::c_int = 25;
 const HTTP_IDLE_TIMEOUT_MS: u64 = 2_500;
 const HTTP_TEARDOWN_FLUSH_POLLS: u32 = 10;
+/// Fallback probe interval for [`ConnState::WaitingReply`]: on platforms where `poll()` does not
+/// report `POLLERR` for reset connections (e.g. WSL), periodically probe the socket to detect
+/// closed waiters instead of waiting for the full idle timeout.
+const WAITER_PROBE_MS: u64 = 100;
 const GDM_POLL_MS: libc::c_int = 250;
 const GDM_MULTICAST_RETRY_POLLS: u32 = 20;
 const SUBSCRIBER_CONNECT_TIMEOUT_MS: u64 = 1_500;
@@ -3461,6 +3465,9 @@ fn step_polled_http_conns(
                     let mut probe = [0u8; 1];
                     match conn.stream.read(&mut probe) {
                         Ok(0) => {
+                            // EOF: the peer closed the write direction (e.g. FIN).
+                            // Keep the waiter parked; the idle timeout will remove it
+                            // if the connection never recovers.
                             *peer_eof = true;
                         }
                         Ok(_) => {
@@ -3473,16 +3480,36 @@ fn step_polled_http_conns(
                             remove = true;
                         }
                     }
+                } else if now_ms.saturating_sub(conn.last_progress_ms) >= WAITER_PROBE_MS
+                {
+                    // Fallback probe: platforms where poll() does not report POLLERR for
+                    // reset connections (e.g. WSL) still need to detect closed waiters.
+                    let mut probe = [0u8; 1];
+                    match conn.stream.read(&mut probe) {
+                        Ok(0) => {
+                            remove = true;
+                        }
+                        Ok(_) => {
+                            remove = true;
+                        }
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => {
+                            remove = true;
+                        }
+                    }
                 }
-                if remove
-                    && arrival_tx
+                if remove {
+                    if arrival_tx
                         .send(Arrival {
                             generation,
                             kind: ArrivalKind::HttpWaiterClosed { conn_id: conn.id },
                         })
                         .is_ok()
-                {
-                    woke_main = true;
+                    {
+                        woke_main = true;
+                    }
                 }
             }
             ConnState::WritingReply { buf, written } => {

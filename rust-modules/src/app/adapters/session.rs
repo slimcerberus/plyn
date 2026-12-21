@@ -1270,6 +1270,7 @@ impl SessionAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libc;
 
     /// A cache refresh whose job panics (or is dropped unrun) disconnects its ticket: the owner
     /// still gets exactly one answer, `Refused`, so its in-flight marker cannot stick.
@@ -1595,48 +1596,42 @@ mod tests {
     /// completes.
     #[test]
     fn a_clear_that_leaves_a_credential_retries_with_capped_backoff_and_never_gives_up() {
-        use std::os::unix::fs::PermissionsExt;
         let _serial = plx_base::testlock::serial();
         let session = plx_plex::plex::session::TempSession::new("erase-capped-backoff");
         plx_plex::plex::session::save(&plx_plex::plex::session::Session {
             client_id: "install".into(), account_token: "old".into(), ..Default::default() });
         let file = session.path();
         let dir = file.parent().unwrap().to_path_buf();
-        struct Restore(std::path::PathBuf, std::path::PathBuf);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
-                let _ = std::fs::set_permissions(&self.1, std::fs::Permissions::from_mode(0o600));
-                crate::app::clock::set_replay(0);
-            }
-        }
-        let _restore = Restore(dir.clone(), file.clone());
-        // Neither unlink (directory) nor neutralize (file) is permitted: a real survivor.
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
         crate::app::clock::set_replay(100);
         let mt = unsafe { plx_base::task::MainThread::assume() };
         let mut adapter = SessionAdapter::live_resources_for_test(&mt, false);
         let mut meta = plx_data::stores::metadata::MetadataStore::default();
-        assert!(adapter.begin_erase(1, false, &mut meta).is_none());
-        let mut waits = Vec::new();
-        for _ in 0..7 {
+        // Neither unlink (directory) nor neutralize (file) is permitted: a real survivor.
+        // WSL does not enforce chmod directory/file write bits, so inject faults through the
+        // storage seams instead of relying on permissions.
+        {
+            let _unlink_fault = plx_os::storage::UnlinkFaultForTest::install(&dir, libc::EROFS);
+            let _neutralize_fault = plx_plex::plex::session::NeutralizeFaultForTest::install(&dir, libc::EACCES);
+            assert!(adapter.begin_erase(1, false, &mut meta).is_none());
+            let mut waits = Vec::new();
+            for _ in 0..7 {
+                plx_base::storage_worker::drain_for_test();
+                assert!(adapter.take_erased(&mut meta).is_none(), "the revocation is retained");
+                let due = adapter.erasures.front().expect("the erase stays queued").retry_at;
+                waits.push(due.wrapping_sub(crate::app::clock::now()));
+                crate::app::clock::set_replay(due.wrapping_sub(1));
+                adapter.submit_erase();
+                assert!(adapter.erasures.front().unwrap().ticket.is_none(), "no retry before it is due");
+                crate::app::clock::set_replay(due);
+                adapter.submit_erase();
+                assert!(adapter.erasures.front().unwrap().ticket.is_some(), "the due retry runs");
+            }
+            assert_eq!(waits, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
             plx_base::storage_worker::drain_for_test();
-            assert!(adapter.take_erased(&mut meta).is_none(), "the revocation is retained");
-            let due = adapter.erasures.front().expect("the erase stays queued").retry_at;
-            waits.push(due.wrapping_sub(crate::app::clock::now()));
-            crate::app::clock::set_replay(due.wrapping_sub(1));
-            adapter.submit_erase();
-            assert!(adapter.erasures.front().unwrap().ticket.is_none(), "no retry before it is due");
-            crate::app::clock::set_replay(due);
-            adapter.submit_erase();
-            assert!(adapter.erasures.front().unwrap().ticket.is_some(), "the due retry runs");
+            assert!(adapter.take_erased(&mut meta).is_none(), "the eighth attempt fails too");
+            assert!(file.exists(), "the credential really survived every attempt");
         }
-        assert_eq!(waits, [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]);
-        plx_base::storage_worker::drain_for_test();
-        assert!(adapter.take_erased(&mut meta).is_none(), "the eighth attempt fails too");
-        assert!(file.exists(), "the credential really survived every attempt");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Faults dropped: the erase can now retire the file.
         crate::app::clock::set_replay(adapter.erasures.front().unwrap().retry_at);
         let completed = adapter.take_erased(&mut meta);
         plx_base::storage_worker::drain_for_test();
@@ -1813,11 +1808,10 @@ mod tests {
     fn the_bridge_reports_a_failed_write_as_failed_not_durable() {
         use plx_session::auth::owner::{CommitDelta, CredentialPatch, Identity, Pending, PendingCommit,
             SessionInit, SessionMachine, StreamPhase};
-        use std::os::unix::fs::PermissionsExt;
         let _serial = plx_base::testlock::serial();
         // Declared FIRST so it is dropped LAST (Rust drops locals in reverse declaration order):
-        // the RAII permission-restore guard below must run before `TempSession::drop` tries to
-        // remove this same now-read-only directory.
+        // the RAII fault guard below must run before `TempSession::drop` tries to
+        // remove this same directory.
         let session = plx_plex::plex::session::TempSession::new("live-write-failure");
         let mt = unsafe { plx_base::task::MainThread::assume() };
         let mut adapter = SessionAdapter::live_resources_for_test(&mt, false);
@@ -1843,23 +1837,13 @@ mod tests {
             purpose: plx_plex::plex::session::async_persistence::PersistencePurpose::Final,
             writes_durable: true, authority: plx_plex::plex::session::SaveAuthority::Routine };
 
-        // Make the underlying disk write genuinely fail: strip write permission on the scratch
-        // session's own directory, so `write_atomic`'s temp-file create fails with EACCES and
-        // `save_locked_outcome` reports a `LiveWrite` carrying `PersistOutcome::WriteFailed`
-        // rather than anything synthetic.
+        // Make the underlying disk write genuinely fail: `write_atomic`'s temp-file create
+        // fails with EACCES and `save_locked_outcome` reports a `LiveWrite` carrying
+        // `PersistOutcome::WriteFailed` rather than anything synthetic.
+        // WSL does not enforce chmod directory write bits, so inject the fault through the
+        // storage seam instead of relying on permissions.
         let dir = session.path().parent().expect("a directory").to_path_buf();
-        let original_mode = std::fs::metadata(&dir).unwrap().permissions();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
-            .expect("can restrict the scratch directory");
-        struct RestorePerms { dir: std::path::PathBuf, mode: std::fs::Permissions }
-        impl Drop for RestorePerms {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.dir, self.mode.clone());
-            }
-        }
-        // Declared AFTER `session`, so (reverse drop order) it restores the directory's
-        // permissions BEFORE `session`'s own `Drop` tries to `remove_dir_all` it.
-        let _restore = RestorePerms { dir: dir.clone(), mode: original_mode };
+        let _write_fault = plx_plex::plex::session::WriteFaultForTest::install(&dir, libc::EACCES);
 
         let reply = adapter.commit(owner.commit_permit(1, 1, 0).unwrap(), &plan);
         // The registry/admission bookkeeping is unrelated to this finding and is unchanged by
