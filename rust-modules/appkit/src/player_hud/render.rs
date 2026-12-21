@@ -829,7 +829,6 @@ fn classic_glyph(act: Option<HudCommand>, m: &HudModel) -> Icon {
         },
         Some(HudCommand::FromBeginning) => Icon::Restart,
         Some(HudCommand::GoToDetail | HudCommand::ToggleStats | HudCommand::ToggleSection(_)) => Icon::Info,
-        Some(HudCommand::Playlist) => Icon::Playlist,
         Some(HudCommand::OpenTracks(TrackTab::Subtitles)) | None => Icon::Cc,
     }
 }
@@ -1026,7 +1025,7 @@ mod tests {
     }
 
     const FM: FixtureMeasure = FixtureMeasure;
-    const PAIR: Controls = Controls { previous: true, next: true, playlist: false };
+    const PAIR: Controls = Controls { previous: true, next: true };
 
     /// Every primitive a frame hands the painter: the command census, the text runs, the glyphs and the
     /// fills with their effective alpha, in draw order.

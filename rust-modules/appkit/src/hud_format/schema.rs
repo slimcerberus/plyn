@@ -417,7 +417,7 @@ pub fn is_card_scoped(name: &str) -> bool {
 // Commands (complete for 1.0)
 // ---------------------------------------------------------------------------------------------------
 
-/// The eleven commands of 1.0. Up Next's `watch_credits` and `play_next` are fixed buttons of
+/// The ten commands of 1.0. Up Next's `watch_credits` and `play_next` are fixed buttons of
 /// `layout.up_next`, not part of this vocabulary.
 pub static COMMANDS: &[Cmd] = &[
     Cmd {
@@ -539,14 +539,6 @@ pub static COMMANDS: &[Cmd] = &[
             FaceState { key: "off", required: true, ladder: false },
         ],
         doc: "Stats for nerds, on or off for this session.",
-    },
-    Cmd {
-        name: "playlist",
-        since: V1_0,
-        params: &[],
-        rules: &[],
-        face_states: &[],
-        doc: "Open the playlist overlay over the playing item.",
     },
 ];
 
@@ -676,7 +668,6 @@ pub static BUILTIN_ICONS: &[(&str, Icon)] = &[
     ("audio", Icon::Audio),
     ("close", Icon::Close),
     ("check", Icon::Check),
-    ("playlist", Icon::Playlist),
 ];
 
 /// What precedes a built-in glyph's name in a face: `builtin:play`. The parser reads it from here.
@@ -1715,8 +1706,7 @@ mod freeze_tests {
                 "toggle_section",
                 "from_beginning",
                 "go_to_detail",
-                "toggle_stats",
-                "playlist"
+                "toggle_stats"
             ]
         );
         assert_eq!(CONDITIONS.len(), 11);
@@ -1738,7 +1728,7 @@ mod freeze_tests {
         let unique_conditions: HashSet<_> = CONDITIONS.iter().map(|c| c.name).collect();
         assert_eq!(
             (unique_commands.len(), unique_conditions.len()),
-            (11, 11),
+            (10, 11),
             "names are unique"
         );
     }

@@ -128,10 +128,6 @@ pub enum Icon {
     /// collection that has no artwork of its own (`ui::collection_tile`). Two stroked elements
     /// that never touch (a unit of air between them), so rule 1's crease cannot form.
     Collection,
-    /// The player transport's playlist disc — opens the playlist overlay over the playing item.
-    /// Worn by the `playlist` command's control, placed in the row after `More` when the playing
-    /// item belongs to a queue with more than one row.
-    Playlist,
     /// A play triangle behind a leading bar — **"Play from Start"** (restart, not resume), worn by
     /// the card menu's row of that name and by nothing else.
     ///
@@ -351,7 +347,6 @@ fn src(id: Icon) -> &'static str {
         Icon::Episode => include_str!("../../../assets/icons/episode.svg"),
         Icon::Show => include_str!("../../../assets/icons/show.svg"),
         Icon::Collection => include_str!("../../../assets/icons/collection.svg"),
-        Icon::Playlist => include_str!("../../../assets/icons/playlist.svg"),
         Icon::Previous => include_str!("../../../assets/icons/previous.svg"),
         Icon::Next => include_str!("../../../assets/icons/next.svg"),
         Icon::PlayStart => include_str!("../../../assets/icons/play-start.svg"),

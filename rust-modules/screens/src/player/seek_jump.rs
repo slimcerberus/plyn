@@ -293,8 +293,8 @@ mod tests {
             modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             focus: Default::default(), press: Default::default(), owner: InputOwner::Entry(EntryId(9)) };
         for (controls, primary, right, left) in [
-            (player_hud::Controls::for_item(true, false, true, true), 1, 2, 1),
-            (player_hud::Controls::for_item(true, true, false, true), 0, 2, 0),
+            (player_hud::Controls::for_item(true, false, true), 1, 2, 1),
+            (player_hud::Controls::for_item(true, true, false), 0, 2, 0),
             (player_hud::Controls::NONE, 2, 3, 2),
         ] {
             page.slot = ControlSlot::Discs(controls);

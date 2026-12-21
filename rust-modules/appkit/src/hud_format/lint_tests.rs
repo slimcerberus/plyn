@@ -417,7 +417,7 @@ fn classic_names_its_nodes() {
         .lookup(0, Slot::Discs, true, true, false)
         .expect("the compact state");
     let more = root.controls.iter().position(|c| c.id == "more").expect("classic places More");
-    assert_eq!(root.control_pointer(more), "/layout/block/0/cells/1/segment/items/5");
+    assert_eq!(root.control_pointer(more), "/layout/block/0/cells/1/segment/items/4");
 }
 
 #[test]
@@ -453,7 +453,7 @@ fn a_vstack_names_the_rect_it_was_laid_out_in() {
 const SUPPORT_CASE: InvalidCase = InvalidCase {
     name: "support: an unknown command",
     code: "HUD-E0301",
-    pointer: "/layout/block/0/cells/1/segment/items/5/command",
+    pointer: "/layout/block/0/cells/1/segment/items/4/command",
     base: Base::Classic,
     edits: &[(r#""command": "open_more""#, r#""command": "open_mor""#)],
     langs: &["en", "de"],
@@ -722,9 +722,9 @@ fn a_report_with_findings_at_several_pointers_reads_in_document_order() {
 /// compare, `/block/2` before `/block/10`, is `report`'s own test; this pins a real lint's order.)
 const EXPECTED_POINTERS: [&str; 5] = [
     "/layout/block/0/cells/0/vstack/cells/0/text",
-    "/layout/block/0/cells/1/segment/items/0",
     "/layout/block/0/cells/1/segment/items/2",
     "/layout/block/0/cells/1/segment/items/3",
+    "/layout/block/0/cells/1/segment/items/4",
     "/layout/up_next",
 ];
 
@@ -796,7 +796,7 @@ fn a_reachability_error_does_not_hide_the_geometric_findings() {
 }
 
 /// The classic control row's More item, and the pointer of the row it sits in (`reach_tests` has the same two).
-const CLASSIC_MORE: &str = r#", { "id": "more", "command": "open_more", "widget": "disc", "size": 64, "rest": "film", "focus": "accent" }"#;
+const CLASSIC_MORE: &str = r#"{ "id": "more", "command": "open_more", "widget": "disc", "size": 64, "rest": "film", "focus": "accent" }"#;
 const CLASSIC_ROW: &str = "/layout/block/0/cells/1/segment/items";
 
 #[test]
@@ -806,16 +806,16 @@ fn every_kind_of_reach_error_is_linted_on_to_stage_three_in_every_language() {
     // (R1, R3, R4, I3, I9) through all of stage 3 in the fourteen languages: a panic in the compile or in a check
     // fails it, the way an index into a part the broken package lacks would. Each must still report its own
     // reach code at its pointer.
-    let more_absent = CLASSIC_MORE.to_owned();
-    let more_gated = CLASSIC_MORE.replace("\" }", r#", "when": "title.is_episode" }"#);
+    let more_absent = format!(",\n          {CLASSIC_MORE}");
+    let more_gated = CLASSIC_MORE.replace(" }", r#", "when": "title.is_episode" }"#);
     let cases: [(&str, Vec<(&str, &str)>, &str, String); 9] = [
-        ("more gated on the episode", vec![(CLASSIC_MORE, &more_gated)], "HUD-E0801", format!("{CLASSIC_ROW}/5/when")),
+        ("more gated on the episode", vec![(CLASSIC_MORE, &more_gated)], "HUD-E0801", format!("{CLASSIC_ROW}/4/when")),
         ("more absent", vec![(&more_absent, "")], "HUD-E0801", "/layout/block".to_owned()),
         (
             "more opens a page",
             vec![(r#""command": "open_more", "widget""#, r#""command": "open_more", "page": "quality", "widget""#)],
             "HUD-E0801",
-            format!("{CLASSIC_ROW}/5"),
+            format!("{CLASSIC_ROW}/4"),
         ),
         (
             "more in a band shown only in a section",

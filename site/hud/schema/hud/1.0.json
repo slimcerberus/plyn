@@ -312,8 +312,7 @@
             "builtin:cc",
             "builtin:audio",
             "builtin:close",
-            "builtin:check",
-            "builtin:playlist"
+            "builtin:check"
           ],
           "type": "string"
         },
@@ -1374,78 +1373,6 @@
                   "type": "object"
                 }
               ]
-            },
-            "focus": {
-              "default": "accent",
-              "description": "The focus face: `accent` today's, `ring` the rest face plus the white focus ring. `solid` rest with `accent` focus draws one face twice and is rejected.",
-              "enum": [
-                "accent",
-                "ring"
-              ],
-              "type": "string"
-            },
-            "gap_after": {
-              "$ref": "#/$defs/keyed_gap",
-              "description": "The gap to the next PRESENT neighbour, in place of the stack's own: a spacing token or px."
-            },
-            "gap_before": {
-              "$ref": "#/$defs/keyed_gap",
-              "description": "The gap to the previous PRESENT neighbour, in place of the stack's own: a spacing token or px."
-            },
-            "id": {
-              "description": "The control's identity, unique in the package: focus and the pointer stops key on it.",
-              "pattern": "^[a-z][a-z0-9_-]*$",
-              "type": "string"
-            },
-            "rest": {
-              "default": "film",
-              "description": "The resting face: `film` today's, `bare` the glyph only, `solid` the focused colours at rest. `custom` is unsupported because 1.0 has no keys defining its inks.",
-              "enum": [
-                "film",
-                "bare",
-                "solid"
-              ],
-              "type": "string"
-            },
-            "size": {
-              "description": "The control's size in px: a plain number, never state-keyed. Its floor, `MIN_CONTROL_SIZE`, is the compiler's lint, not a parse bound.",
-              "maximum": 480,
-              "minimum": 1,
-              "type": "integer"
-            },
-            "when": {
-              "$ref": "#/$defs/when",
-              "description": "Present only while the condition(s) hold: a condition name, or an array that must all hold, each optionally prefixed `!`. An absent element collapses as an absent control does."
-            },
-            "widget": {
-              "description": "`disc` a round transport button, `pill` a tab pill labelled by the command's app string, `button` a labelled button. No default: each reads differently.",
-              "enum": [
-                "disc",
-                "pill",
-                "button"
-              ],
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "command",
-            "widget",
-            "size"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Open the playlist overlay over the playing item.",
-          "properties": {
-            "command": {
-              "const": "playlist",
-              "description": "The app-owned command the control fires (D4)."
-            },
-            "face": {
-              "$ref": "#/$defs/face_name",
-              "description": "The glyph: an asset id, `builtin:<icon>`, or a per-state map for a command that has states. Absent: the command's classic glyph."
             },
             "focus": {
               "default": "accent",

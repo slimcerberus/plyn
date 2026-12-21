@@ -302,64 +302,6 @@ fn auth_paths() -> Vec<std::path::PathBuf> {
 #[cfg(any(test, feature = "test-support"))]
 static TEST_FILE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// Make every [`write_atomic`] temp-file create of a path under `dir` fail with `errno`, until
-/// the guard drops. WSL does not enforce chmod directory write bits, so this seam is the only
-/// way to grade write-failure handling deterministically on a dev host.
-#[cfg(any(test, feature = "test-support"))]
-static WRITE_FAULT_FOR_TEST: std::sync::Mutex<Option<(std::path::PathBuf, i32)>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(any(test, feature = "test-support"))]
-pub struct WriteFaultForTest;
-
-#[cfg(any(test, feature = "test-support"))]
-impl WriteFaultForTest {
-    pub fn install(dir: &std::path::Path, errno: i32) -> Self {
-        *WRITE_FAULT_FOR_TEST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((dir.to_path_buf(), errno));
-        Self
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for WriteFaultForTest {
-    fn drop(&mut self) {
-        *WRITE_FAULT_FOR_TEST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-}
-
-/// Make every [`neutralize_session_candidate`] of a path under `dir` fail with `errno`, until
-/// the guard drops. Pairs with [`UnlinkFaultForTest`]: a credential that survives both an unlink
-/// refusal and a neutralize refusal is a real survivor, and the erase must stay retryable.
-#[cfg(any(test, feature = "test-support"))]
-static NEUTRALIZE_FAULT_FOR_TEST: std::sync::Mutex<Option<(std::path::PathBuf, i32)>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(any(test, feature = "test-support"))]
-pub struct NeutralizeFaultForTest;
-
-#[cfg(any(test, feature = "test-support"))]
-impl NeutralizeFaultForTest {
-    pub fn install(dir: &std::path::Path, errno: i32) -> Self {
-        *NEUTRALIZE_FAULT_FOR_TEST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((dir.to_path_buf(), errno));
-        Self
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for NeutralizeFaultForTest {
-    fn drop(&mut self) {
-        *NEUTRALIZE_FAULT_FOR_TEST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-}
-
 /// **The fallback is a scratch file, NEVER [`plx_base::paths::session_candidates`].**
 ///
 /// That fall-through was the whole bug. Off a television the real search order ends at
@@ -5393,15 +5335,6 @@ fn create_private_temp(
     path: &std::path::Path,
 ) -> Result<(std::path::PathBuf, std::fs::File), WriteFailure> {
     use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some((_, errno)) = WRITE_FAULT_FOR_TEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|(dir, _)| path.starts_with(dir))
-    {
-        return Err(WriteFailure::CreateFailed(*errno));
-    }
     for attempt in 0..16u64 {
         let Some(tmp) = random_tmp_path(path, attempt) else {
             return Err(WriteFailure::InvalidPath);
@@ -5898,15 +5831,6 @@ fn canonical_write_completed_locked(s: &Session, authority: SaveAuthority, gener
 fn neutralize_session_candidate(path: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some((_, errno)) = NEUTRALIZE_FAULT_FOR_TEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .filter(|(dir, _)| path.starts_with(dir))
-    {
-        return Err(std::io::Error::from_raw_os_error(*errno));
-    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)

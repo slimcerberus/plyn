@@ -4,7 +4,6 @@
 //! here (it was one of `plex::session`'s persistence tests).
 
 use plx_plex::plex::session::{cache_revoked, redirect_for_test, save, Session};
-use libc;
 
 /// The session file redirected into a directory of this test's own, handed back on drop. The same
 /// scratch `plex::session`'s persistence tests use; theirs is private to that module.
@@ -41,27 +40,44 @@ fn signed_in() -> Session {
     }
 }
 
+/// Preserve permissions even when the regression assertion panics.
+struct RestorePermissions(Vec<(std::path::PathBuf, std::fs::Permissions)>);
+impl RestorePermissions {
+    fn set(paths: &[(&std::path::Path, u32)]) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let saved = Self(paths.iter().map(|(path, _)| {
+            (path.to_path_buf(), std::fs::metadata(path).unwrap().permissions())
+        }).collect());
+        for (path, mode) in paths {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(*mode)).unwrap();
+        }
+        saved
+    }
+}
+impl Drop for RestorePermissions {
+    fn drop(&mut self) {
+        for (path, permissions) in &self.0 {
+            let _ = std::fs::set_permissions(path, permissions.clone());
+        }
+    }
+}
+
 #[test]
 fn p1_adapter_does_not_complete_an_erase_with_an_incomplete_sweep() {
     let _serial = plx_base::testlock::serial();
     let file = ScratchSession::new("p1-adapter-erase");
     save(&signed_in());
-    let dir = file.file().parent().unwrap().to_path_buf();
-    // Neither unlink (directory) nor neutralize (file) is permitted: a real survivor.
-    // WSL does not enforce chmod directory/file write bits, so inject faults through the
-    // storage seams instead of relying on permissions.
+    let _permissions = RestorePermissions::set(&[
+        (file.file().parent().unwrap(), 0o500), (file.file().as_path(), 0o400),
+    ]);
     let mt = unsafe { plx_base::task::MainThread::assume() };
     let mut adapter = crate::app::adapters::session::SessionAdapter::live_resources_for_test(&mt, false);
     let mut meta = plx_data::stores::metadata::MetadataStore::default();
-    {
-        let _unlink_fault = plx_os::storage::UnlinkFaultForTest::install(&dir, libc::EROFS);
-        let _neutralize_fault = plx_plex::plex::session::NeutralizeFaultForTest::install(&dir, libc::EACCES);
-        assert!(adapter.begin_erase(1, false, &mut meta).is_none());
-        plx_base::storage_worker::drain_for_test();
-        assert!(adapter.take_erased(&mut meta).is_none(), "incomplete erase must remain retryable");
-        assert!(cache_revoked());
-    }
-    // Faults dropped: the erase can now complete on retry.
+    assert!(adapter.begin_erase(1, false, &mut meta).is_none());
+    plx_base::storage_worker::drain_for_test();
+    assert!(adapter.take_erased(&mut meta).is_none(), "incomplete erase must remain retryable");
+    assert!(cache_revoked());
+    drop(_permissions);
     struct ResetClock;
     impl Drop for ResetClock { fn drop(&mut self) { crate::app::clock::set_replay(0); } }
     let _clock = ResetClock;

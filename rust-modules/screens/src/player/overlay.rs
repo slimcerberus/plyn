@@ -63,8 +63,6 @@ use plx_appkit::track_menu::TrackOk;
 use super::HudPolicy;
 use plx_ui::Rect;
 
-pub mod playlist_overlay;
-
 use super::input::{HUD_LINGER_MS, HUD_MENU_MS};
 use crate::registry::{RepeatGate, PANEL_REPEAT_MS};
 
@@ -91,10 +89,6 @@ pub enum OverlayKind {
     /// path (which is also why this is the one overlay whose style `survives_failure`); Speed is
     /// the `open_more` command's third address. `None` is the root.
     More { page: Option<plx_appkit::more_menu::MorePage> },
-    /// The playlist queue over the playing item (`playlist_overlay.rs`). Opened from the transport's
-    /// playlist disc; lists every row of the current PlayQueue, highlights the one playing, and
-    /// lets the viewer jump to any row.
-    Playlist,
     /// The on-video Subtitle Timing capsule (`appkit/timing_capsule.rs`, plan `subtitle-menu-capsule`
     /// §4) — the Subtitles panel's Timing row hands off here
     /// (`appkit::track_menu::TrackOk::OpenTiming`) rather than stepping the offset itself. The only
@@ -110,10 +104,9 @@ impl OverlayKind {
     /// navigation tests), so a new kind is added here once rather than to each of them.
     /// `every_kind_is_listed_once` fails to compile when a variant is added and not listed.
     #[cfg(any(test, feature = "test-support"))]
-    pub const ALL: [OverlayKind; 5] = [
+    pub const ALL: [OverlayKind; 4] = [
         OverlayKind::Tracks { tab: 0 },
         OverlayKind::More { page: None },
-        OverlayKind::Playlist,
         OverlayKind::Timing,
         OverlayKind::WatchParty,
     ];
@@ -136,9 +129,8 @@ impl OverlayKind {
         match self {
             OverlayKind::Tracks { .. } => 0,
             OverlayKind::More { .. } => 1,
-            OverlayKind::Playlist => 2,
-            OverlayKind::Timing => 3,
-            OverlayKind::WatchParty => 4,
+            OverlayKind::Timing => 2,
+            OverlayKind::WatchParty => 3,
         }
     }
 
@@ -146,7 +138,6 @@ impl OverlayKind {
         match self {
             OverlayKind::Tracks { .. } => "menu",
             OverlayKind::More { .. } => "more",
-            OverlayKind::Playlist => "playlist",
             OverlayKind::Timing => "timing",
             OverlayKind::WatchParty => "watch_party",
         }
@@ -161,7 +152,7 @@ impl OverlayKind {
     pub fn hud_policy(self) -> HudPolicy {
         match self {
             OverlayKind::Timing => HudPolicy::Hidden,
-            OverlayKind::Tracks { .. } | OverlayKind::More { .. } | OverlayKind::Playlist | OverlayKind::WatchParty => HudPolicy::Lifted,
+            OverlayKind::Tracks { .. } | OverlayKind::More { .. } | OverlayKind::WatchParty => HudPolicy::Lifted,
         }
     }
 
@@ -217,7 +208,7 @@ impl LogicalState for PlayerOverlayArg {
                     Some(plx_appkit::more_menu::MorePage::Speed) => 2,
                 });
             }
-            OverlayKind::Timing | OverlayKind::WatchParty | OverlayKind::Playlist => {}
+            OverlayKind::Timing | OverlayKind::WatchParty => {}
         }
     }
     fn probe(&self, out: &mut String) {
@@ -229,7 +220,6 @@ impl LogicalState for PlayerOverlayArg {
 pub enum Panel {
     Tracks(plx_appkit::track_menu::TrackMenuState),
     More(plx_appkit::more_menu::MoreMenuState),
-    Playlist(playlist_overlay::PlaylistOverlayState),
     Timing(TimingCapsule),
     Room(super::room_panel::RoomMenuState),
 }
@@ -361,9 +351,6 @@ impl PlayerOverlayScreen {
                 let (lo, hi) = plx_media::player::subtitle_offset_range_ms();
                 Panel::Timing(TimingCapsule::new(plx_media::player::subtitle_offset_ms(), lo, hi))
             }
-            OverlayKind::Playlist => {
-                Panel::Playlist(playlist_overlay::PlaylistOverlayState::new(ps))
-            }
         };
         Self {
             entry,
@@ -404,7 +391,6 @@ impl PlayerOverlayScreen {
         match &self.panel {
             Panel::Tracks(p) => p.sel(),
             Panel::More(p) => p.sel(),
-            Panel::Playlist(p) => p.selected as i32,
             Panel::Room(p) => p.sel(),
             // Timing exposes no rows and no cursor — the capsule is driven entirely by its own
             // `key()`, never by the engine's focus movement.
@@ -645,15 +631,10 @@ impl PlayerOverlayScreen {
                 }
                 Out::Stay | Out::Edge => {}
             },
-            Panel::Playlist(_p) => {
-                // OK on a playlist row: dismiss the panel and ask the app to play that queue row.
-                if let Some(idx) = playlist_overlay::row_index(elem) {
-                    self.dismiss(fx);
-                    Self::ask(fx, PlayerReq::PlayQueueRow(idx));
-                }
-            }
-            // Timing publishes no focus group and no `ElemKind::Bare` row, so nothing ever calls
-            // `activate()` while this variant is up. Exhaustiveness only.
+            // Unreachable in practice: Timing publishes no focus group and no `ElemKind::Bare`
+            // row (`Focusable::groups` answers empty, `key()` returns `Handled::Yes` for every
+            // key before `Machine::step` ever reaches its `Activate`/`PressCommit` arms), so
+            // nothing ever calls `activate()` while this variant is up. Exhaustiveness only.
             Panel::Timing(_) => {}
         }
     }
@@ -701,14 +682,6 @@ impl PlayerOverlayScreen {
                 Keyed::Event(ev) => matches!(p.step(ev), Out::Dismiss),
                 Keyed::Swallow | Keyed::Pass => return Handled::Yes,
             },
-            Panel::Playlist(_) => {
-                let result = if back {
-                    plx_ui::menu::Keyed::Event(plx_ui::menu::Event::<u32>::Back)
-                } else {
-                    keyed(kind, focus)
-                };
-                matches!(result, plx_ui::menu::Keyed::Event(plx_ui::menu::Event::<u32>::Back))
-            }
             // the capsule owns every key itself (`key`, above): nothing reaches here
             Panel::Timing(_) => return Handled::Yes,
         };
@@ -894,11 +867,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                     Panel::Room(p) => {
                         p.step(Event::Focused(to.elem));
                     }
-                    Panel::Playlist(p) => {
-                        if let Some(idx) = playlist_overlay::row_index(to.elem) {
-                            p.selected = idx;
-                        }
-                    }
                     // Timing has no cursor the engine could have moved — its own `key()` owns
                     // every press and always returns `Handled::Yes`, so this arm is unreached for
                     // it in practice.
@@ -965,7 +933,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                         p.update_with_quality(dt, cx.measure, ps, H::screen_inputs(cx).preference::<plx_plex::plex::session::QualityPref>())
                     }
                     Panel::Room(p) => p.update(dt, cx.measure, &H::screen_inputs(cx).watch_party),
-                    Panel::Playlist(_) => {}
                     Panel::Timing(p) => p.update(dt),
                 }
                 // The transport must not auto-hide out from under a panel a viewer is reading —
@@ -999,9 +966,6 @@ impl PlayerOverlayScreen {
             Panel::Tracks(p) => p.menu().stops(f, self.entry),
             Panel::More(p) => p.menu().stops(f, self.entry),
             Panel::Room(p) => p.menu().stops(f, self.entry),
-            // The playlist's stops come from its own `Focusable::place` (each row's rect), which
-            // the screen registers when it draws. Nothing extra here.
-            Panel::Playlist(_) => {}
             // Timing owns its own key ladder and never asks the engine for focus, so it has no
             // per-row geometry to register — `draw`, below, paints the capsule itself.
             Panel::Timing(_) => {}
@@ -1020,7 +984,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
         match &self.panel {
             Panel::Tracks(p) => p.menu().groups(Self::GROUP, cx.measure, out),
             Panel::More(p) => p.menu().groups(Self::GROUP, cx.measure, out),
-            Panel::Playlist(p) => p.groups(cx, out),
             Panel::Room(p) => p.menu().groups(Self::GROUP, cx.measure, out),
             // Timing declares no group at all — the capsule's own `key()` swallows every press
             // (`Handled::Yes`) before the engine's focus machinery ever sees one.
@@ -1031,7 +994,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
         match &self.panel {
             Panel::Tracks(p) => p.menu().group_of(key, Self::GROUP),
             Panel::More(p) => p.menu().group_of(key, Self::GROUP),
-            Panel::Playlist(p) => p.group_of(key, _cx),
             Panel::Room(p) => p.menu().group_of(key, Self::GROUP),
             Panel::Timing(_) => None,
         }
@@ -1040,7 +1002,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
         match &self.panel {
             Panel::Tracks(p) => p.menu().neighbour(self.entry, key, dir),
             Panel::More(p) => p.menu().neighbour(self.entry, key, dir),
-            Panel::Playlist(p) => p.neighbour(key, dir, _cx),
             Panel::Room(p) => p.menu().neighbour(self.entry, key, dir),
             Panel::Timing(_) => Step::Edge,
         }
@@ -1049,7 +1010,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
         match &self.panel {
             Panel::Tracks(p) => p.menu().place(key, cx.measure),
             Panel::More(p) => p.menu().place(key, cx.measure),
-            Panel::Playlist(p) => p.place(key, cx, _at),
             Panel::Room(p) => p.menu().place(key, cx.measure),
             Panel::Timing(_) => None,
         }
@@ -1058,7 +1018,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
         match &self.panel {
             Panel::Tracks(p) => p.menu().reconcile(self.entry, want, Self::GROUP),
             Panel::More(p) => p.menu().reconcile(self.entry, want, Self::GROUP),
-            Panel::Playlist(p) => p.reconcile(want, _cx),
             Panel::Room(p) => p.menu().reconcile(self.entry, want, Self::GROUP),
             Panel::Timing(_) => want,
         }
@@ -1067,7 +1026,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
         match &self.panel {
             Panel::Tracks(p) => p.menu().seat(self.entry),
             Panel::More(p) => p.menu().seat(self.entry),
-            Panel::Playlist(p) => p.seat(_g, _from, _cx),
             Panel::Room(p) => p.menu().seat(self.entry),
             Panel::Timing(_) => FocusKey { entry: self.entry, elem: 0 },
         }
@@ -1110,7 +1068,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
                 })
             }
             Panel::Room(p) => p.a11y(key),
-            Panel::Playlist(p) => p.a11y(key, cx),
             Panel::Timing(_) => None,
         }
     }
@@ -1118,7 +1075,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
         match &self.panel {
             Panel::Tracks(p) => p.a11y_elems(g, Self::GROUP, out),
             Panel::More(p) => p.a11y_elems(g, Self::GROUP, out),
-            Panel::Playlist(p) => p.a11y_elems(g, _cx, out),
             Panel::Room(p) => p.a11y_elems(g, Self::GROUP, out),
             Panel::Timing(_) => {}
         }
@@ -1164,7 +1120,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
                 Panel::Tracks(p) => p.menu().prepare(cx.measure),
                 Panel::More(p) => p.menu().prepare(cx.measure),
                 Panel::Room(p) => p.menu().prepare(cx.measure),
-                Panel::Playlist(_) => {}
                 Panel::Timing(_) => {}
             }
         }
@@ -1182,7 +1137,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
             Panel::Tracks(p) => p.menu().scrim(),
             Panel::More(p) => p.menu().scrim(),
             Panel::Room(p) => p.menu().scrim(),
-            Panel::Playlist(_) => plx_ui::screen::Scrim::over_video(plx_ui::theme::underlay::DIM_PLAYER),
             // The capsule sits over the video in the transport's own band — no dim.
             Panel::Timing(_) => plx_ui::screen::Scrim::NONE,
         }
@@ -1201,7 +1155,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
             Panel::Tracks(p) => p.menu().paint(f),
             Panel::More(p) => p.menu().paint(f),
             Panel::Room(p) => p.menu().paint(f),
-            Panel::Playlist(p) => playlist_overlay::draw(p, f.painter),
             // Fixed y, never the live caption's own baseline — see `player_hud::CAPSULE_BOTTOM_Y`.
             Panel::Timing(p) => p.draw(plx_appkit::player_hud::CAPSULE_BOTTOM_Y, f.page_alpha),
         }
@@ -1224,7 +1177,6 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Screen<H> f
             Panel::Tracks(p) => p.menu().pointer_held(),
             Panel::More(p) => p.menu().pointer_held(),
             Panel::Room(p) => p.menu().pointer_held(),
-            Panel::Playlist(_) => false,
             Panel::Timing(_) => false,
         }
     }

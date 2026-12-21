@@ -5,7 +5,7 @@
     {
       "code": "HUD-E0301",
       "file": "hud.json",
-      "hint": "write one of: toggle_play, seek, previous, next, open_tracks, open_more, toggle_section, from_beginning, go_to_detail, toggle_stats, playlist",
+      "hint": "write one of: toggle_play, seek, previous, next, open_tracks, open_more, toggle_section, from_beginning, go_to_detail, toggle_stats",
       "message": "`skip_back` is not a known command",
       "nearest": [
         "open_tracks",

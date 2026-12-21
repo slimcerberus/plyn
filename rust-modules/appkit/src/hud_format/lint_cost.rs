@@ -104,8 +104,8 @@ pub const MAX_COMPACT_GLYPH_RUNS: usize = 9;
 /// as wide as the Next pill, which follows its label, so Dutch's 337 x 190 is the largest of the eleven
 /// (English's 243 x 137 is 133164).
 pub const MAX_COMPACT_TEXTURE_BYTES: u64 = 256_120;
-/// **Compact, blended px: 985536**, from classic's Up Next, an episode, Polish (pair 3; only Polish attains it).
-pub const MAX_COMPACT_BLENDED_PX: u64 = 985_536;
+/// **Compact, blended px: 985088**, from classic's Up Next, an episode, Polish (pair 3; only Polish attains it).
+pub const MAX_COMPACT_BLENDED_PX: u64 = 985_088;
 
 /// **One section, draw ops: 55**, from the reference's Chapters, an episode, Discs slot, English (pair 4; all
 /// eleven languages tie): the strip priced at ten cards, four ops each, and the rest of the state.
@@ -455,7 +455,7 @@ mod tests {
     const PAIRS: [Pair; 7] = [
         Pair { n: 1, package: "reference", state: "compact", slot: "discs", lang: "en", gpu: 3.72, cards: None, cost: [13, 4, 102_912, 838_253] },
         Pair { n: 2, package: "classic", state: "compact", slot: "up_next", lang: "nl", gpu: 5.44, cards: None, cost: [10, 9, 256_120, 978_752] },
-        Pair { n: 3, package: "classic", state: "compact", slot: "up_next", lang: "pl", gpu: 5.50, cards: None, cost: [10, 9, 224_992, 985_536] },
+        Pair { n: 3, package: "classic", state: "compact", slot: "up_next", lang: "pl", gpu: 5.50, cards: None, cost: [10, 9, 215_064, 985_088] },
         Pair { n: 4, package: "reference", state: "chapters", slot: "discs", lang: "en", gpu: 5.15, cards: Some(10), cost: [55, 25, 963_712, 1_274_323] },
         Pair { n: 5, package: "classic", state: "chapters", slot: "discs", lang: "en", gpu: 5.18, cards: Some(7), cost: [25, 16, 1_306_368, 919_296] },
         Pair { n: 6, package: "classic", state: "info", slot: "discs", lang: "be", gpu: 7.02, cards: None, cost: [10, 14, 230_400, 1_395_492] },
@@ -517,8 +517,8 @@ mod tests {
 
     /// PR8's runs that stand (English, GPU_ACTIVE in M cycles a frame): the cost they were measured at.
     const EARLIER: [(&str, &str, &str, f32, [u64; 4]); 4] = [
-        ("classic", "compact,movie", "discs", 4.33, [10, 6, 65_536, 949_504]),
-        ("classic", "compact,no-chapters", "discs", 4.17, [11, 5, 98304, 947008]),
+        ("classic", "compact,movie", "discs", 4.33, [9, 6, 49_152, 945_408]),
+        ("classic", "compact,no-chapters", "discs", 4.17, [10, 5, 81_920, 942_912]),
         ("reference", "compact,movie", "discs", 3.73, [11, 4, 81_280, 838_253]),
         ("classic", "info,movie", "discs", 6.84, [10, 14, 230_400, 1_383_936]),
     ];
@@ -666,7 +666,7 @@ mod tests {
         let compiled = english(CLASSIC);
         assert_eq!(lint.costs.len(), compiled.states().len(), "one line per state");
         let film = lint.costs.iter().find(|l| (l.state.as_str(), l.slot) == ("compact,movie", "discs")).expect("the film's line");
-        assert_eq!((film.class, film.cost.blended_px, film.ceiling.blended_px), (Class::Compact, 949_504, MAX_COMPACT_BLENDED_PX));
+        assert_eq!((film.class, film.cost.blended_px, film.ceiling.blended_px), (Class::Compact, 945_408, MAX_COMPACT_BLENDED_PX));
         assert!(film.over.is_empty(), "the film is a measured state: {film:?}");
         assert!(lint.costs.iter().any(|l| l.class == Class::OneSection) && lint.costs.iter().all(|l| l.lang.as_deref() == Some("en")));
     }

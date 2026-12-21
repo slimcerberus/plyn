@@ -4124,7 +4124,7 @@ pub(crate) mod step_ladder_tests {
         let g = player_hud::audit_geometry();
         let disc = |i: i32| g.items[i as usize].expect("a present disc");
         let cy = disc(player_hud::BTN_SUBTITLES).cy();
-        let mut map = map_of(ControlSlot::Discs(player_hud::Controls { previous: false, next: false, playlist: true }));
+        let mut map = map_of(ControlSlot::Discs(player_hud::Controls::NONE));
         for i in player_hud::BTN_SUBTITLES..player_hud::BTN_N {
             let r = disc(i);
             assert_eq!(click(&mut map, r.cx(), r.cy()), Some(ELEM_CONTROL_BASE + i as u32), "disc {i} centre");
@@ -4180,9 +4180,9 @@ pub(crate) mod step_ladder_tests {
         let failure_n = failure.actions().len() as u32;
         assert!(failure_n >= 1, "Back is always offered");
         let cases: [(&str, ControlSlot, Busy, Vec<u32>); 5] = [
-            ("discs", ControlSlot::Discs(player_hud::Controls::NONE), Busy::None, [vec![2, 3, 5].into_iter().map(|i| ELEM_CONTROL_BASE + i).collect::<Vec<_>>(), vec![ELEM_TAB_BASE]].concat()),
-            ("episode", ControlSlot::Discs(player_hud::Controls { previous: true, next: true, playlist: true }),
-                Busy::None, [row(6), vec![ELEM_TAB_BASE]].concat()),
+            ("discs", ControlSlot::Discs(player_hud::Controls::NONE), Busy::None, [(2..5).map(|i| ELEM_CONTROL_BASE + i).collect::<Vec<_>>(), vec![ELEM_TAB_BASE]].concat()),
+            ("episode", ControlSlot::Discs(player_hud::Controls { previous: true, next: true }),
+                Busy::None, [row(5), vec![ELEM_TAB_BASE]].concat()),
             ("skip", skip, Busy::None, [row(1), vec![ELEM_TAB_BASE]].concat()),
             ("up next", up_next, Busy::None, [row(2), vec![ELEM_TAB_BASE]].concat()),
             ("failed", ControlSlot::Discs(player_hud::Controls::NONE), failed, (0..failure_n).map(|i| ELEM_FAILURE_BASE + i).collect()),
@@ -4826,8 +4826,8 @@ pub(crate) mod step_ladder_tests {
             assert_eq!(by_id(id), Some(player_hud::control_elem(ordinal)), "{id} is classic's control {ordinal}");
         }
         assert_eq!(by_id("tab.info"), Some(player_hud::ELEM_TAB_BASE));
-        assert_eq!(by_id("control.6"), None, "classic has six controls");
-        for id in ["control.previous", "control.next", "control.0", "control.1", "control.4"] {
+        assert_eq!(by_id("control.5"), None, "classic has five controls");
+        for id in ["control.previous", "control.next", "control.0", "control.1"] {
             assert_eq!(by_id(id), None, "{id}: a film's row has no Previous or Next to name");
         }
         let previous = player_hud::control_elem(player_hud::BTN_PREVIOUS);
@@ -4847,7 +4847,7 @@ pub(crate) mod step_ladder_tests {
     fn the_live_button_of_a_pair_has_an_id_and_the_disabled_one_none() {
         let _g = plx_base::testlock::serial();
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let controls = player_hud::Controls::for_item(true, false, true, true);
+        let controls = player_hud::Controls::for_item(true, false, true);
         page.slot = ControlSlot::Discs(controls);
         page.model.controls = controls;
         page.model.is_episode = true;
@@ -4865,7 +4865,7 @@ pub(crate) mod step_ladder_tests {
         let row = groups.iter().find(|g| g.id == GROUP_ROW).expect("the row is declared");
         let mut elems = Vec::new();
         Focusable::<TestHost>::a11y_elems(&page, GROUP_ROW, &cx, &mut elems);
-        assert_eq!(elems.len(), 5, "Next, Subtitles, Audio, Playlist and More");
+        assert_eq!(elems.len(), 4, "Next, Subtitles, Audio and More");
         assert!(row.len > elems.len(), "the group counts the disabled Previous too: {} cells", row.len);
     }
 
@@ -4877,7 +4877,7 @@ pub(crate) mod step_ladder_tests {
     fn a_middle_episode_names_both_previous_and_next() {
         let _g = plx_base::testlock::serial();
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let controls = player_hud::Controls::for_item(true, true, true, true);
+        let controls = player_hud::Controls::for_item(true, true, true);
         assert!(controls.previous && controls.next, "rig: both neighbours are live");
         page.slot = ControlSlot::Discs(controls);
         page.model.controls = controls;
@@ -4901,7 +4901,7 @@ pub(crate) mod step_ladder_tests {
                 "{id}: a11y_find(a11y(k).path) == Some(k)"
             );
         }
-        assert_eq!(elems.len(), 6, "Previous, Next, Subtitles, Audio, Playlist and More");
+        assert_eq!(elems.len(), 5, "Previous, Next, Subtitles, Audio and More");
         let mut groups = Vec::new();
         Focusable::<TestHost>::groups(&page, &cx, &mut groups);
         let row = groups.iter().find(|g| g.id == GROUP_ROW).expect("the row is declared");
@@ -4926,7 +4926,7 @@ pub(crate) mod step_ladder_tests {
         let _g = plx_base::testlock::serial();
         let ps = super::overlay_tests::middle_episode_session();
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let controls = player_hud::Controls::for_item(true, true, true, true);
+        let controls = player_hud::Controls::for_item(true, true, true);
         page.slot = ControlSlot::Discs(controls);
         page.model.controls = controls;
         page.model.is_episode = true;
@@ -4960,7 +4960,7 @@ pub(crate) mod step_ladder_tests {
     fn a_position_spelled_control_carries_a_subject_whatever_its_command() {
         let _g = plx_base::testlock::serial();
         let ps = super::overlay_tests::middle_episode_session();
-        let controls = player_hud::Controls::for_item(true, true, true, true);
+        let controls = player_hud::Controls::for_item(true, true, true);
         let positional = |command: &str| {
             let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::reference_with_forward_as_for_test(command));
             page.slot = ControlSlot::Discs(controls);
@@ -7209,7 +7209,7 @@ mod automatic_marker_tests {
             intro: Automatic,
             ..Default::default()
         };
-        page.model.controls = player_hud::Controls { previous: true, next: false, playlist: true };
+        page.model.controls = player_hud::Controls { previous: true, next: false };
         page.model.is_episode = true;
         page.model.playback_id = 3;
         page.model.playpos_ns = 36_000_000_000;

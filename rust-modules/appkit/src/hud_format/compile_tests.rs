@@ -67,7 +67,7 @@ fn marker(kind: MarkerKind, final_seg: bool) -> Marker {
     Marker { kind, start_ms: 1_000, end_ms: 2_000, final_seg }
 }
 
-const PAIR: Controls = Controls { previous: true, next: true, playlist: false };
+const PAIR: Controls = Controls { previous: true, next: true };
 
 /// Every field of two geometries that differ, as text; empty when they are equal.
 fn diff(got: &HudGeometry, want: &HudGeometry) -> Vec<String> {
@@ -119,7 +119,7 @@ fn frozen_base() -> HudGeometry {
     HudGeometry {
         grab: Rect::new(96.0, 810.0, 1728.0, 160.0),
         playbar: Rect::new(96.0, 882.0, 1728.0, 8.0),
-        row: Rect::new(1508.0, 792.0, 316.0, 64.0),
+        row: Rect::new(1592.0, 792.0, 232.0, 64.0),
         row_anchor: RowAnchor { right: 1824.0, top: 792.0, h: 64.0 },
         items: [None; crate::player_hud::geometry::MAX_ROW_ITEMS],
         tab_row: Rect::new(96.0, 949.0, 0.0, 64.0),
@@ -436,8 +436,8 @@ fn classic_compact_cost_is_pinned() {
     let c = &state.cost;
     assert_eq!(
         (c.draw_ops, c.glyph_runs, c.texture_bytes, c.blended_px),
-        (12, 6, 98_304, 957_184),
-        "classic's compact cost: the scrim, the two title lines, six discs, the bar and two tabs"
+        (11, 6, 81_920, 953_088),
+        "classic's compact cost: the scrim, the two title lines, five discs, the bar and two tabs"
     );
     let top: Vec<(&str, u64)> = state.top_contributors().iter().map(|t| (kind_of(&state.ops[t.op]), t.blended_px)).collect();
     assert_eq!(top, [("scrim", 902_400), ("playbar", 13_824), ("control", 9_984)], "the three largest contributors");
@@ -632,7 +632,7 @@ fn the_replaced_segments_leave_the_frame_but_not_the_layout() {
     let discs = compiled.lookup(0, Slot::Discs, true, true, false).unwrap();
     let up_next = compiled.lookup(0, Slot::UpNext, true, true, false).unwrap();
     let ids = |s: &CompiledState| s.controls.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
-    assert_eq!(ids(discs), ["prev", "next", "subs", "audio", "playlist", "more", "tab_info", "tab_chapters"]);
+    assert_eq!(ids(discs), ["prev", "next", "subs", "audio", "more", "tab_info", "tab_chapters"]);
     assert_eq!(ids(up_next), ["tab_info", "tab_chapters"], "the discs are replaced, the tabs stay");
     assert_eq!(discs.standin, up_next.standin, "the offer lands in the same place in every slot's state");
     assert_eq!(discs.bands, up_next.bands, "the transport does not jump when the offer appears");
@@ -813,44 +813,6 @@ fn classic_names_no_paused_geometry_so_paused_is_no_axis_of_it() {
         assert!(compiled.states().iter().all(|s| !s.key.paused), "{name}");
     }
     assert_eq!(build(CLASSIC, &FM).states().len(), 18);
-}
-
-#[test]
-fn temp_dump_title_right_tsv() {
-    let measures: [(&str, &dyn Measure); 2] = [("FixtureMeasure", &FM), ("ShippedMeasure", &ShippedMeasure)];
-    let mut lines = Vec::new();
-    // First the 4 compact cases (English, FixtureMeasure)
-    let compiled = build(CLASSIC, &FM);
-    let title_right = |s: &CompiledState| {
-        s.ops.iter().find_map(|op| match op {
-            DrawOp::Text { bind, rect, .. } if bind == "title.main" => Some(rect.x + rect.w),
-            _ => None,
-        })
-    };
-    for episode in [false, true] {
-        for kind in [Slot::Discs, Slot::UpNext] {
-            let state = compiled.lookup(0, kind, true, episode, false).unwrap();
-            let r = title_right(state).unwrap();
-            lines.push(format!("{kind:?}/episode={episode}\t{}", r));
-        }
-    }
-    // Then all languages x measures x episodes x skips
-    for language in frozen_golden_languages().iter().copied() {
-        let _language = language_on_this_thread_for_test(language);
-        for (measure_name, measure) in measures {
-            let compiled = build(CLASSIC, measure);
-            for episode in [false, true] {
-                let state = compiled.lookup(0, Slot::Skip, true, episode, false).unwrap();
-                for skip in [SkipKind::Intro, SkipKind::Credits] {
-                    let got = title_right(state.skip_variant(skip)).unwrap();
-                    lines.push(format!("{language:?}/{measure_name}/episode={episode}/{skip:?}\t{}", got));
-                }
-            }
-        }
-    }
-    for line in &lines {
-        println!("{}", line);
-    }
 }
 
 #[test]

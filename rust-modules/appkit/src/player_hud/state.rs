@@ -24,20 +24,19 @@ pub(super) fn display_pos_ns(loading: bool, seekdisp: i64, scrub: i64, livepos: 
     }
 }
 
-/// Stable slots: Previous, Next, Subtitles, Audio, Playlist, More. The first pair can be absent.
-pub const BTN_N: i32 = 6;
+/// Stable slots: Previous, Next, Subtitles, Audio, More. The first pair can be absent.
+pub const BTN_N: i32 = 5;
 pub const BTN_PREVIOUS: i32 = 0;
 pub const BTN_NEXT: i32 = 1;
 pub const BTN_SUBTITLES: i32 = 2;
 pub const BTN_AUDIO: i32 = 3;
-pub const BTN_PLAYLIST: i32 = 4;
 
 /// Index of the `…` overflow disc within the row — the LAST one. Exported because `app.rs` routes
 /// its OK and its click, and a second literal `2` over there is exactly the drift `ControlSlot`
 /// was introduced to stop.
 pub const BTN_MORE: i32 = BTN_N - 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action { Previous, Next, Subtitles, Audio, Playlist, More }
+pub enum Action { Previous, Next, Subtitles, Audio, More }
 
 /// A frame's episode-button eligibility and availability, sampled once. **Previous is the previous
 /// episode of the queue and nothing else**: it is enabled exactly when the playing row has a
@@ -48,46 +47,36 @@ pub enum Action { Previous, Next, Subtitles, Audio, Playlist, More }
 pub struct Controls {
     pub previous: bool,
     pub next: bool,
-    /// The playing row belongs to a queue with more than one row, so a playlist control stands
-    /// in the row. `now` sets this from the queue's length; `for_item` takes it as an argument.
-    pub playlist: bool,
 }
 impl Controls {
-    pub const NONE: Self = Self { previous: false, next: false, playlist: false };
+    pub const NONE: Self = Self { previous: false, next: false };
     pub fn now(ps: &plx_media::route::PlaybackSession) -> Self {
         if plx_media::route::cur_kind(ps) != "episode" { return Self::NONE; }
         let (previous, next) = plx_media::route::queue_neighbors(ps);
-        let queue = plx_media::route::with_queue(ps, |rows| rows.len());
-        Self::for_item(true, previous, next, queue > 1)
+        Self::for_item(true, previous, next)
     }
-    pub fn for_item(episode: bool, previous: bool, next: bool, playlist: bool) -> Self {
-        if !episode || !(previous || next || playlist) { return Self::NONE; }
-        Self { previous, next, playlist }
+    pub fn for_item(episode: bool, previous: bool, next: bool) -> Self {
+        if !episode || !(previous || next) { return Self::NONE; }
+        Self { previous, next }
     }
     /// Whether the Previous/Next pair is on the row at all: [`Self::for_item`] only ever builds a
     /// pair with at least one of its two buttons live.
     pub fn pair(self) -> bool {
         self.previous || self.next
     }
-    /// Whether any control stands in the row (a disc, or the playlist disc alone).
-    pub fn any(self) -> bool {
-        self.previous || self.next || self.playlist
-    }
     pub fn enabled(self, i: i32) -> bool {
-        match i { BTN_PREVIOUS => self.previous, BTN_NEXT => self.next, BTN_PLAYLIST => self.playlist,
+        match i { BTN_PREVIOUS => self.previous, BTN_NEXT => self.next,
             BTN_SUBTITLES..=BTN_MORE => true, _ => false }
     }
     pub fn primary(self) -> i32 {
         if self.enabled(BTN_NEXT) { BTN_NEXT }
         else if self.enabled(BTN_PREVIOUS) { BTN_PREVIOUS }
-        else if self.enabled(BTN_PLAYLIST) { BTN_PLAYLIST }
         else { BTN_SUBTITLES }
     }
     pub fn action(self, i: i32) -> Option<Action> {
         if !self.enabled(i) { return None; }
         match i { BTN_PREVIOUS => Some(Action::Previous), BTN_NEXT => Some(Action::Next),
-            BTN_SUBTITLES => Some(Action::Subtitles), BTN_AUDIO => Some(Action::Audio),
-            BTN_PLAYLIST => Some(Action::Playlist), BTN_MORE => Some(Action::More), _ => None }
+            BTN_SUBTITLES => Some(Action::Subtitles), BTN_AUDIO => Some(Action::Audio), BTN_MORE => Some(Action::More), _ => None }
     }
     /// What a press of control `i` asks the app to do: its entry of [`super::command::CLASSIC_COMMANDS`],
     /// `None` for a control that is absent or disabled (it has no stop to press).
@@ -98,7 +87,7 @@ impl Controls {
     pub fn icon(self, i: i32) -> plx_ui::icons::Icon {
         use plx_ui::icons::Icon;
         match i { BTN_PREVIOUS => Icon::Previous,
-            BTN_NEXT => Icon::Next, BTN_AUDIO => Icon::Audio, BTN_PLAYLIST => Icon::Playlist, BTN_MORE => Icon::More, _ => Icon::Cc }
+            BTN_NEXT => Icon::Next, BTN_AUDIO => Icon::Audio, BTN_MORE => Icon::More, _ => Icon::Cc }
     }
 }
 

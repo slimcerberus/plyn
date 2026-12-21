@@ -516,7 +516,7 @@ fn a_folded_row_that_starts_a_title_names_it() {
     .expect("the minimal fixture loads")
     .compiled;
     let model = plx_appkit::player_hud::model::HudModel {
-        controls: plx_appkit::player_hud::Controls::for_item(true, true, true, true),
+        controls: plx_appkit::player_hud::Controls::for_item(true, true, true),
         chapters: true,
         detail: true,
         ..Default::default()
@@ -656,7 +656,7 @@ fn a_folded_row_closes_more_first_and_asks_the_one_performer() {
     .expect("the minimal fixture loads")
     .compiled;
     let model = plx_appkit::player_hud::model::HudModel {
-        controls: plx_appkit::player_hud::Controls::for_item(true, true, true, true),
+        controls: plx_appkit::player_hud::Controls::for_item(true, true, true),
         chapters: true,
         detail: true,
         ..Default::default()
@@ -1183,7 +1183,7 @@ fn open_timing_dismisses_tracks_and_opens_the_capsule_with_no_extend_hud() {
 #[test]
 fn timings_word_and_slot() {
     assert_eq!(OverlayKind::Timing.word(), "timing");
-    assert_eq!(OverlayKind::Timing.slot(), 3);
+    assert_eq!(OverlayKind::Timing.slot(), 2);
 }
 
 /// LEFT/RIGHT on the capsule commit a new `SubtitleOffset` through the ordinary `CommitTrack`
@@ -1508,7 +1508,6 @@ fn every_kind_is_listed_once() {
     let listed = |k: OverlayKind| match k {
         OverlayKind::Tracks { .. }
         | OverlayKind::More { .. }
-        | OverlayKind::Playlist
         | OverlayKind::Timing
         | OverlayKind::WatchParty => OverlayKind::ALL.iter().any(|a| a.slot() == k.slot()),
     };
