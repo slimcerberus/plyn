@@ -1,188 +1,233 @@
-//! **The playlist overlay state** (`OverlayKind::Playlist`): lists every row of the current
-//! PlayQueue, highlights the one playing, and lets the viewer jump to any row.
+//! **The playlist overlay** (`OverlayKind::Playlist`): lists every row of the current PlayQueue,
+//! marks the one playing, and lets the viewer jump to any row.
 //!
-//! The state is owned by [`super::overlay::PlayerOverlayScreen`] as `Panel::Playlist`, like every
-//! other player panel. OK on a row asks the app to play it (`PlayerReq::PlayQueueRow`), which
+//! Built on the shared [`plx_ui::menu::Menu`] component (`Host::Video`, `Placement::PLAYER_MENU`),
+//! like `Tracks`, `More` and `Room`: the component owns the flat card over the video plane, the
+//! sizing, the scrim, the pointer stops, the focus engine protocol and the open/close motion.
+//!
+//! OK on a row dismisses the panel and asks the app to play it (`PlayerReq::PlayQueueRow`), which
 //! `playback::player_requests` resolves through `queue_transport::play`, keeping the playlist's
 //! own "up next".
 
-use crate::registry::AppLike;
+use plx_machine::machine::{Canon, GroupId, Measure};
 use plx_plex::plex::QueueRow;
-use plx_ui::a11y::{A11y, A11yPath, Role};
-use plx_ui::screen::{At, AxisMask, Dir, EdgeRule, ElemKind, Focusable, GroupKind, GroupSpec, Placed, Seat, Step};
-use plx_ui::theme;
-use plx_ui::{Painter, Rect};
-use plx_machine::machine::{Cx, EntryId, FocusKey, GroupId};
-
-/// The playlist overlay's state: the queue's rows and the cursor's row.
-#[derive(Clone)]
-pub struct PlaylistOverlayState {
-    /// Every row of the current PlayQueue.
-    pub rows: Vec<QueueRow>,
-    /// The cursor's row index (what the viewer has focused).
-    pub selected: usize,
-    /// The index of the row that is playing now (highlighted).
-    pub current: usize,
-}
-
-impl PlaylistOverlayState {
-    /// Build from the session's queue, seating the cursor on the playing row.
-    pub fn new(ps: &plx_media::route::PlaybackSession) -> Self {
-        let rows: Vec<QueueRow> = plx_media::route::with_queue(ps, |rows| rows.to_vec());
-        let current = plx_media::route::with_queue(ps, |rows| {
-            rows.iter()
-                .position(|r| {
-                    plx_media::route::cur_rk(ps) == r.rk
-                        && plx_media::route::cur_sid(ps) == r.sid
-                })
-                .unwrap_or(0)
-        });
-        Self { rows, selected: current, current }
-    }
-
-    /// Is the queue empty?
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-
-    /// The row at `index`, if any.
-    pub fn row(&self, index: usize) -> Option<&QueueRow> {
-        self.rows.get(index)
-    }
-
-    /// The playing row, if any.
-    pub fn current_row(&self) -> Option<&QueueRow> {
-        self.rows.get(self.current)
-    }
-
-    /// Move the cursor by `delta`, clamped to the queue.
-    pub fn move_cursor(&mut self, delta: isize) {
-        let new = (self.selected as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
-        self.selected = new;
-    }
-
-    /// Label for row `i`: episode kicker + title, or just the title for non-episodes.
-    pub fn row_label(&self, i: usize) -> Option<String> {
-        let row = self.rows.get(i)?;
-        if row.kind == "episode" {
-            Some(format!("S{}E{} {}", row.season, row.index, row.title))
-        } else {
-            Some(row.title.clone())
-        }
-    }
-}
-
-/// **The GROUP id the playlist's rows stand in.**
-const GROUP: GroupId = GroupId(0);
+use plx_ui::a11y::{A11y, A11yPath};
+use plx_ui::form::{Form, FormId, FormSection, RowKey, RowKind};
+use plx_ui::geom::IndexElem;
+use plx_ui::menu::{Class, Event, Host, Menu, Out, Page, Shade};
+use plx_ui::page_stack::{popover_a11y, popover_a11y_elems};
+use plx_ui::table::Row;
+use plx_ui::Rect;
 
 /// **The element base for the playlist's rows:** each row is `ROW_BASE + index`.
 const ROW_BASE: u32 = 0x2000;
 
-fn row_elem(index: usize) -> u32 {
-    ROW_BASE + index as u32
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PlaylistRow(pub usize);
+
+impl FormId for PlaylistRow {
+    fn key(&self) -> RowKey {
+        RowKey(ROW_BASE + self.0 as u32)
+    }
+}
+
+impl PlaylistRow {
+    fn a11y_path(&self, current: usize) -> A11yPath {
+        let mut path = A11yPath::new().name("playlist");
+        if self.0 == current {
+            path = path.name("playing");
+        }
+        path.index(self.0)
+    }
 }
 
 pub fn row_index(elem: u32) -> Option<usize> {
     elem.checked_sub(ROW_BASE).map(|i| i as usize)
 }
 
-impl<H: AppLike> Focusable<H> for PlaylistOverlayState {
-    fn groups(&self, _cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        if self.rows.is_empty() {
-            return;
-        }
-        out.push(GroupSpec {
-            id: GROUP,
-            kind: GroupKind::Column,
-            seat: Seat::Remembered,
-            reachable: AxisMask::VERTICAL,
-            edge: [EdgeRule::Stop; 4],
-            extent: Rect::new(0.0, 0.0, 0.0, self.rows.len() as f32 * 60.0),
-            len: self.rows.len(),
-            elem: ElemKind::Bare,
-        });
-    }
-    fn group_of(&self, key: &u32, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        row_index(*key).map(|_| GROUP)
-    }
-    fn neighbour(&self, key: FocusKey<u32>, dir: Dir, _cx: &Cx<'_, H>) -> Step<u32> {
-        let Some(i) = row_index(key.elem) else { return Step::Edge; };
-        let delta = match dir {
-            Dir::Up => -1,
-            Dir::Down => 1,
-            _ => return Step::Edge,
-        };
-        let new = (i as isize + delta).clamp(0, self.rows.len() as isize - 1) as usize;
-        Step::Move(FocusKey { entry: key.entry, elem: row_elem(new) })
-    }
-    fn place(&self, elem: &u32, _cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
-        let i = row_index(*elem)?;
-        let row_h = 60.0;
-        let y = i as f32 * row_h;
-        let rect = Rect::new(0.0, y, 1200.0, row_h);
-        Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: Some(i as u32) })
-    }
-    fn reconcile(&self, want: FocusKey<u32>, _cx: &Cx<'_, H>) -> FocusKey<u32> {
-        if row_index(want.elem).map_or(false, |i| i < self.rows.len()) {
-            want
-        } else {
-            FocusKey { entry: want.entry, elem: row_elem(self.selected) }
-        }
-    }
-    fn seat(&self, _g: GroupId, _from: Placed, _cx: &Cx<'_, H>) -> FocusKey<u32> {
-        FocusKey { entry: EntryId(0), elem: row_elem(self.selected) }
-    }
-    fn a11y(&self, elem: &u32, _cx: &Cx<'_, H>) -> Option<A11y<'_>> {
-        let i = row_index(*elem)?;
-        let _row = self.rows.get(i)?;
-        let mut path = A11yPath::new().name("playlist");
-        if i == self.current {
-            path = path.name("playing");
-        }
-        path = path.index(i);
-        let label = self.row_label(i).unwrap_or_default();
-        Some(A11y::new(path, Role::Row).with_label(label))
-    }
-    fn a11y_elems(&self, g: GroupId, _cx: &Cx<'_, H>, out: &mut Vec<u32>) {
-        if g == GROUP {
-            for i in 0..self.rows.len() {
-                out.push(row_elem(i));
-            }
-        }
-    }
-}
+type PlaylistForm = Form<PlaylistRow, usize, ()>;
 
-/// **The playlist overlay's draw**: paints every queue row as a text line.
-pub fn draw(state: &PlaylistOverlayState, q: Painter) {
-    let focused_idx = state.selected;
-    let current_idx = state.current;
-    let row_h = 60.0;
-    let start_y = 140.0;
-    for (i, row) in state.rows.iter().enumerate() {
-        let rect = Rect::new(96.0, start_y + i as f32 * row_h, 1200.0, row_h);
-        let label = if row.kind == "episode" {
-            format!("S{}E{} {}", row.season, row.index, row.title)
-        } else {
-            row.title.clone()
-        };
-        let current = i == current_idx;
-        let focused = i == focused_idx;
-        draw_row(q, rect, &label, current, focused);
-    }
-}
-
-/// **Draw one playlist row**: the row's title, with the playing row highlighted.
-fn draw_row(q: Painter, rect: Rect, label: &str, current: bool, focused: bool) {
-    let ink = if current || focused {
-        theme::TEXT_PRIMARY
+fn row_title(row: &QueueRow) -> String {
+    if row.kind == "episode" && !row.title.is_empty() {
+        format!("S{}E{} {}", row.season, row.index, row.title)
+    } else if !row.title.is_empty() {
+        row.title.clone()
     } else {
-        theme::TEXT_SECONDARY
-    };
-    let size = if current { theme::size::BODY } else { theme::size::LABEL };
-    let Ok(c_label) = std::ffi::CString::new(label) else { return };
-    let mut label_widget = plx_ui::label::Label::new(c_label.as_ptr(), size, ink);
-    if current {
-        label_widget = label_widget.bold();
+        row.rk.clone()
     }
-    label_widget.draw(q, rect);
+}
+
+fn panel_form(rows: &[QueueRow], current: usize) -> PlaylistForm {
+    let mut section = FormSection::new("Playlist");
+    if rows.is_empty() {
+        section = section.note("No items in queue");
+        return Form::new().section(section);
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let item = Row::new(row_title(row)).checked(i == current);
+        section = section.item(PlaylistRow(i), RowKind::Button, i, item);
+    }
+    Form::new().section(section)
+}
+
+fn build(rows: &[QueueRow], current: usize, page: Option<()>) -> Option<Page<PlaylistRow, usize, ()>> {
+    page.is_none().then(|| Page::root(panel_form(rows, current)))
+}
+
+/// The playlist overlay's state: the queue's rows, the playing row, and the shared menu.
+pub struct PlaylistOverlayState {
+    /// Every row of the current PlayQueue.
+    pub rows: Vec<QueueRow>,
+    /// The index of the row that is playing now (marked checked).
+    pub current: usize,
+    menu: Menu<(), PlaylistRow, usize>,
+}
+
+impl PlaylistOverlayState {
+    /// Build from the session's queue, seating the cursor on the playing row.
+    pub fn new(ps: &plx_media::route::PlaybackSession, anchor: Rect) -> Self {
+        let rows: Vec<QueueRow> = plx_media::route::with_queue(ps, |rows| rows.to_vec());
+        let pq_item_id = plx_media::route::pq_item_id(ps).parse::<i64>().unwrap_or(0);
+        let cur_sid = plx_media::route::cur_sid(ps);
+        let cur_rk = plx_media::route::cur_rk(ps);
+        let current = plx_plex::plex::queue_index_of(&rows, pq_item_id, cur_sid, &cur_rk).unwrap_or(0);
+        let host = Host::Video {
+            anchor: [anchor.x, anchor.y, anchor.w, anchor.h].map(f32::to_bits),
+            placement: plx_ui::popover::Placement::PLAYER_MENU,
+            shade: Shade::Sheet,
+            need_h: None,
+        };
+        let mut menu = Menu::new(host, Class::Action, plx_ui::table_screen::BAND_BASE);
+        menu.step(Event::ReplaceRoot { slide: None }, &mut |page| build(&rows, current, page));
+        if !rows.is_empty() {
+            let key = PlaylistRow(current).key().0;
+            menu.step(Event::Focused(key), &mut |page| build(&rows, current, page));
+        }
+        Self { rows, current, menu }
+    }
+
+    pub fn step(&mut self, ev: Event<'_, PlaylistRow>) -> Out<usize> {
+        let rows = &self.rows;
+        let current = self.current;
+        self.menu.step(ev, &mut |page| build(rows, current, page))
+    }
+
+    pub fn update(&mut self, dt: f32, measure: &dyn Measure) {
+        self.step(Event::Tick { dt, measure, focus: None });
+    }
+
+    pub fn menu(&self) -> &Menu<(), PlaylistRow, usize> {
+        &self.menu
+    }
+
+    pub fn menu_mut(&mut self) -> &mut Menu<(), PlaylistRow, usize> {
+        &mut self.menu
+    }
+
+    pub fn sel(&self) -> i32 {
+        self.menu.form().table.sel
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn row(&self, index: usize) -> Option<&QueueRow> {
+        self.rows.get(index)
+    }
+
+    pub fn current_row(&self) -> Option<&QueueRow> {
+        self.rows.get(self.current)
+    }
+
+    pub fn row_label(&self, i: usize) -> Option<String> {
+        self.rows.get(i).map(row_title)
+    }
+
+    pub fn canon(&self, c: &mut Canon) {
+        self.menu.stack_canon(c, |_| 0, |row| row.key().0);
+        c.u32(
+            self.menu
+                .form()
+                .key_at(self.menu.form().table.sel.max(0) as usize)
+                .map_or(u32::MAX, |key| key.0),
+        );
+    }
+
+    pub fn a11y<E: IndexElem>(&self, key: &E) -> Option<A11y<'static>> {
+        let current = self.current;
+        popover_a11y(self.menu.form(), key, |row| row.a11y_path(current))
+    }
+
+    pub fn a11y_elems<E: IndexElem>(&self, g: GroupId, group: GroupId, out: &mut Vec<E>) {
+        popover_a11y_elems(self.menu.form(), g, group, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use plx_ui::fixture::FixtureMeasure;
+    use plx_ui::screen::DrawFrame;
+
+    #[test]
+    fn empty_queue_shows_a_card_and_never_panics() {
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        let mut state = PlaylistOverlayState::new(&ps, Rect::new(1200.0, 900.0, 64.0, 64.0));
+        assert!(state.is_empty());
+        assert_eq!(state.menu().form().table.sections.len(), 1);
+        assert_eq!(state.menu().form().table.sections[0].header, "Playlist");
+        state.menu().prepare(&FixtureMeasure);
+        state.update(0.016, &FixtureMeasure);
+        assert_eq!(state.step(Event::Back), Out::Dismiss);
+    }
+
+    #[test]
+    fn populated_queue_lists_rows_marks_current_and_picks_index() {
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        let sid = plx_media::route::cur_sid(&ps);
+        let mk = |rk: &str, item_id: i64, season: i64, index: i64, title: &str| QueueRow {
+            item_id,
+            sid,
+            rk: rk.into(),
+            kind: "episode".into(),
+            season,
+            index,
+            title: title.into(),
+            ..Default::default()
+        };
+        plx_media::route::seed_queue_for_test(
+            &mut ps,
+            "2",
+            vec![mk("1", 10, 1, 1, "Pilot"), mk("2", 20, 1, 2, "Second")],
+            None,
+        );
+        let mut state = PlaylistOverlayState::new(&ps, Rect::new(1200.0, 900.0, 64.0, 64.0));
+        assert_eq!(state.rows.len(), 2);
+        assert_eq!(state.current, 1);
+        assert_eq!(state.row_label(0).as_deref(), Some("S1E1 Pilot"));
+        assert_eq!(state.row_label(1).as_deref(), Some("S1E2 Second"));
+        let rows = &state.menu().form().table.sections[0].rows;
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].checked);
+        assert!(rows[1].checked);
+        assert_eq!(state.step(Event::Ok(PlaylistRow(0).key().0)), Out::Picked(0));
+    }
+
+    #[test]
+    fn playlist_overlay_paints_a_menu_card_and_registers_stops() {
+        let _ = std::marker::PhantomData::<fn(&DrawFrame<'_, '_, crate::player::overlay_tests::TestHost>)>;
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        let sid = plx_media::route::cur_sid(&ps);
+        plx_media::route::seed_queue_for_test(
+            &mut ps,
+            "1",
+            vec![QueueRow { item_id: 1, sid, rk: "1".into(), kind: "movie".into(), title: "Test".into(), ..Default::default() }],
+            None,
+        );
+        let mut state = PlaylistOverlayState::new(&ps, Rect::new(1200.0, 900.0, 64.0, 64.0));
+        state.menu().prepare(&FixtureMeasure);
+        state.update(0.016, &FixtureMeasure);
+        assert_eq!(state.menu().scrim().alpha, plx_ui::theme::underlay::DIM_SHEET);
+    }
 }

@@ -88,7 +88,42 @@ fn index(token: &str) -> Option<u64> {
 /// What orders findings at ONE pointer: nothing for a finding without a context (they keep the order they
 /// were reported in), else `(code, lang, state, slot, message)`; a finding without a context comes first.
 fn tie_break(a: &Finding, b: &Finding) -> Ordering {
-    type Key<'a> = Option<(&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>, &'a str)>;
+    type Key<'a> = Option<(
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        &'a str,
+        Option<&'a super::TextFact>,
+        &'a [super::NamedRect],
+    )>;
+    fn cmp_text(a: Option<&super::TextFact>, b: Option<&super::TextFact>) -> Ordering {
+        match (a, b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(ta), Some(tb)) => ta
+                .string
+                .cmp(&tb.string)
+                .then_with(|| ta.measured.total_cmp(&tb.measured))
+                .then_with(|| ta.room.total_cmp(&tb.room)),
+        }
+    }
+    fn cmp_rects(a: &[super::NamedRect], b: &[super::NamedRect]) -> Ordering {
+        for (ra, rb) in a.iter().zip(b.iter()) {
+            let ord = ra
+                .name
+                .cmp(&rb.name)
+                .then_with(|| ra.x.total_cmp(&rb.x))
+                .then_with(|| ra.y.total_cmp(&rb.y))
+                .then_with(|| ra.w.total_cmp(&rb.w))
+                .then_with(|| ra.h.total_cmp(&rb.h));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        a.len().cmp(&b.len())
+    }
     fn key(f: &Finding) -> Key<'_> {
         (f.ctx != Context::default()).then(|| {
             (
@@ -97,10 +132,20 @@ fn tie_break(a: &Finding, b: &Finding) -> Ordering {
                 f.ctx.state.as_deref(),
                 f.ctx.slot.as_deref(),
                 f.message.as_str(),
+                f.ctx.text.as_ref(),
+                f.ctx.rects.as_slice(),
             )
         })
     }
-    key(a).cmp(&key(b))
+    match (key(a), key(b)) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(ka), Some(kb)) => (ka.0, ka.1, ka.2, ka.3, ka.4)
+            .cmp(&(kb.0, kb.1, kb.2, kb.3, kb.4))
+            .then_with(|| cmp_text(ka.5, kb.5))
+            .then_with(|| cmp_rects(ka.6, kb.6)),
+    }
 }
 
 /// The findings in report order (see the module doc). The sort is stable.

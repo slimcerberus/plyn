@@ -2604,6 +2604,7 @@ impl PlayerScreen {
         let command = match kind {
             overlay::OverlayKind::Tracks { .. } => "open_tracks",
             overlay::OverlayKind::More { .. } => "open_more",
+            overlay::OverlayKind::Playlist => "playlist",
             _ => return None,
         };
         let (state, skip) = player_hud::geometry::frame_state_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(), chapters, self.model.is_episode, self.model.paused)?;
