@@ -1690,6 +1690,11 @@ impl Bridge<'_> {
         self.mounter.player_more_folds = folded;
     }
 
+    /// The PlayQueue rows the next Playlist overlay lists — see [`AppMounter::player_playlist_rows`].
+    pub(crate) fn seed_player_playlist_rows(&mut self, rows: Option<(Vec<plx_plex::plex::QueueRow>, usize)>) {
+        self.mounter.player_playlist_rows = rows;
+    }
+
     fn home_focus(d: &Dispatcher<AppHost>) -> Option<FocusKey<u32>> {
         let entry = d.nav.top_page()?.id;
         d.input.engine.current(InputOwner::Entry(entry))

@@ -2181,6 +2181,42 @@ fn red_on_a_season_pill_shuffles_that_season() {
 }
 
 #[test]
+fn red_on_a_movie_play_disc_does_not_shuffle_or_show_hint() {
+    let sid = ServerId::UNSET;
+    let mut d = detail(sid, "movie-rk");
+    d.kind = "movie".into();
+    d.rk = "movie-rk".into();
+    let _guard = install(d.clone());
+    let mut screen = bare(&_guard, sid, "movie-rk");
+    screen.sync_keys(test_store().view());
+    let event = ScreenEvent::Input(InputEvent {
+        at: Default::default(),
+        source: plx_machine::machine::Source::Script,
+        kind: InputKind::Key {
+            key: Key::Other,
+            sym: 0,
+            wcode: plx_ui::consts::WCODE_RED,
+            edge: Edge::Down,
+            at_edge: false,
+        },
+    });
+    let (_handled, effects) = step(&mut screen, &event, Some(hero::HeroCtl::Play.elem()));
+    assert!(
+        !effects.iter().any(|effect| matches!(&effect.fx, Fx::App(AppFx::ItemMenu(_)))),
+        "Red on a movie must emit no ItemMenu shuffle request"
+    );
+    for ms in (0..1000).step_by(16) {
+        step(
+            &mut screen,
+            &ScreenEvent::Tick(plx_machine::machine::Tick { ms, dt_us: 16_667 }),
+            Some(hero::HeroCtl::Play.elem()),
+        );
+    }
+    assert!(!screen.color_hint.visible(), "movies must never show the red shuffle hint");
+    clear();
+}
+
+#[test]
 fn red_on_the_play_disc_shuffles_the_series() {
     let sid = ServerId::UNSET;
     let mut d = detail(sid, "show");

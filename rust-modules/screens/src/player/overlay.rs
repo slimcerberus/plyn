@@ -397,6 +397,14 @@ impl PlayerOverlayScreen {
         &self.panel
     }
 
+    /// Seed the playlist panel with queue rows captured from the live `PlaybackSession`
+    /// (`PlaybackSession::publication` intentionally omits `queue` from per-frame copies).
+    pub fn replace_playlist_rows(&mut self, rows: Vec<plx_plex::plex::QueueRow>, current: usize) {
+        if let Panel::Playlist(p) = &mut self.panel {
+            p.replace_rows(rows, current);
+        }
+    }
+
     /// The highlighted row, for the focus probe — a READ of the cursor a key press moves, and the
     /// reason it exists: these panels' UP/DOWN changes nothing else, so without it the fingerprint
     /// records a panel opening and closing and nothing between.

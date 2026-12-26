@@ -91,6 +91,13 @@ impl PlaylistOverlayState {
         let cur_sid = plx_media::route::cur_sid(ps);
         let cur_rk = plx_media::route::cur_rk(ps);
         let current = plx_plex::plex::queue_index_of(&rows, pq_item_id, cur_sid, &cur_rk).unwrap_or(0);
+        Self::from_rows(rows, current, anchor)
+    }
+
+    /// Build from pre-captured queue rows (used by the app mount, because `PlaybackSession::publication`
+    /// intentionally omits the unbounded `queue` Vec on per-frame snapshots).
+    pub fn from_rows(rows: Vec<QueueRow>, current: usize, anchor: Rect) -> Self {
+        let current = if rows.is_empty() { 0 } else { current.min(rows.len() - 1) };
         let host = Host::Video {
             anchor: [anchor.x, anchor.y, anchor.w, anchor.h].map(f32::to_bits),
             placement: plx_ui::popover::Placement::PLAYER_MENU,
@@ -104,6 +111,19 @@ impl PlaylistOverlayState {
             menu.step(Event::Focused(key), &mut |page| build(&rows, current, page));
         }
         Self { rows, current, menu }
+    }
+
+    /// Replace the queue rows and playing index in place, rebuilding the menu root.
+    pub fn replace_rows(&mut self, rows: Vec<QueueRow>, current: usize) {
+        self.rows = rows;
+        self.current = if self.rows.is_empty() { 0 } else { current.min(self.rows.len() - 1) };
+        let rows_ref = &self.rows;
+        let cur = self.current;
+        self.menu.step(Event::ReplaceRoot { slide: None }, &mut |page| build(rows_ref, cur, page));
+        if !self.rows.is_empty() {
+            let key = PlaylistRow(cur).key().0;
+            self.menu.step(Event::Focused(key), &mut |page| build(rows_ref, cur, page));
+        }
     }
 
     pub fn step(&mut self, ev: Event<'_, PlaylistRow>) -> Out<usize> {

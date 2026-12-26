@@ -2903,6 +2903,10 @@ pub struct AppMounter {
     /// the same mount and for the same reason. Empty for classic, for a menu opened without a player HUD under it
     /// (the failure read-out's recovery) and for every other overlay.
     pub player_more_folds: Vec<plx_appkit::more_menu::FoldedRow>,
+    /// **The PlayQueue rows the NEXT Playlist overlay lists**, seeded from the real `PlaybackSession`
+    /// at the press and consumed by the mount (`PlaybackSession::publication` intentionally omits
+    /// `queue` on per-frame snapshots).
+    pub player_playlist_rows: Option<(Vec<plx_plex::plex::QueueRow>, usize)>,
     /// **The compiled HUD the NEXT player instance is constructed with** (`PlayerScreen::new`'s argument): the last
     /// compile `adopt_hud` took into use (the classic at boot, a dev package, or a chosen package the driver handed
     /// over), and handed to the mount the way the seeds above are.
@@ -2944,9 +2948,13 @@ where
             AppArg::WatchlistMenu(arg) => Box::new(crate::watchlist::menu::WatchlistMenuScreen::new(entry, *arg)),
             AppArg::PlayerOverlay(arg) => {
                 let offer_search = H::subtitle_search(cx).is_some();
-                Box::new(crate::player::overlay::PlayerOverlayScreen::new_captured(
+                let mut screen = crate::player::overlay::PlayerOverlayScreen::new_captured(
                     H::session(cx), H::metadata(cx), entry, arg.kind, offer_search,
-                    self.player_menu_anchor.take(), std::mem::take(&mut self.player_more_folds), H::screen_inputs(cx)))
+                    self.player_menu_anchor.take(), std::mem::take(&mut self.player_more_folds), H::screen_inputs(cx));
+                if let Some((rows, current)) = self.player_playlist_rows.take() {
+                    screen.replace_playlist_rows(rows, current);
+                }
+                Box::new(screen)
             }
             AppArg::AltSources(arg) => Box::new(
                 crate::alt_sources::AltSourcesScreen::new(entry, arg.clone(), H::metadata(cx)),

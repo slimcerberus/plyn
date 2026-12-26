@@ -2629,29 +2629,31 @@ self.color_hint.show(
                                 }
                                 Located::Hero(hero::HeroCtl::Play) => {
                                     if let Some(d) = self.detail(meta) {
-                                        let show_rk = if d.kind == "season" {
-                                            d.parent_rk.clone()
-                                        } else {
-                                            d.rk.clone()
-                                        };
-                                        let req = crate::registry::ItemMenuReq {
-                                            act: crate::registry::ItemMenuAction::ShuffleSeries(show_rk),
-                                            sid: self.sid,
-                                            item: None,
-                                            season: None,
-                                            loaded_episode: false,
-                                            from_home: false,
-                                        };
-                                        self.color_hint.show(
-                                            format!(
-                                                "{} \u{fffc}",
-                                                plx_os::i18n::msg::browse_menu_red_shuffle_series_hint()
-                                            ),
-                                        );
-                                        self.color_dwell =
-                                            Some((focus_key.map(|k| k.elem).unwrap_or(0), input.at.ms));
-                                        fx.push(Fx::App(AppFx::ItemMenu(req)));
-                                        return Handled::Yes;
+                                        if d.kind == "show" || d.kind == "season" {
+                                            let show_rk = if d.kind == "season" {
+                                                d.parent_rk.clone()
+                                            } else {
+                                                d.rk.clone()
+                                            };
+                                            let req = crate::registry::ItemMenuReq {
+                                                act: crate::registry::ItemMenuAction::ShuffleSeries(show_rk),
+                                                sid: self.sid,
+                                                item: None,
+                                                season: None,
+                                                loaded_episode: false,
+                                                from_home: false,
+                                            };
+                                            self.color_hint.show(
+                                                format!(
+                                                    "{} \u{fffc}",
+                                                    plx_os::i18n::msg::browse_menu_red_shuffle_series_hint()
+                                                ),
+                                            );
+                                            self.color_dwell =
+                                                Some((focus_key.map(|k| k.elem).unwrap_or(0), input.at.ms));
+                                            fx.push(Fx::App(AppFx::ItemMenu(req)));
+                                            return Handled::Yes;
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -4491,9 +4493,10 @@ impl DetailScreen {
                 Some(Located::Season(_)) => {
                     Some(plx_os::i18n::msg::browse_menu_red_shuffle_season_hint().to_owned())
                 }
-                Some(Located::Hero(hero::HeroCtl::Play)) => {
-                    Some(plx_os::i18n::msg::browse_menu_red_shuffle_series_hint().to_owned())
-                }
+                Some(Located::Hero(hero::HeroCtl::Play)) => self
+                    .detail(meta)
+                    .filter(|d| d.kind == "show" || d.kind == "season")
+                    .map(|_| plx_os::i18n::msg::browse_menu_red_shuffle_series_hint().to_owned()),
                 _ => None,
             };
             let color_elem = cx.focus.current.filter(|k| k.entry == self.entry).map(|k| k.elem);

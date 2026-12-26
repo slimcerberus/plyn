@@ -1848,6 +1848,7 @@ fn seed_menu_anchor(
         .flatten()
         .unwrap_or_default();
     bridge.seed_player_more_folds(folded);
+    bridge.seed_player_playlist_rows(None);
 }
 
 /// **THE performer of a [`HudCommand`](plx_appkit::player_hud::command::HudCommand)**: one `match` over the closed vocabulary, which every route to
@@ -1906,6 +1907,13 @@ pub(crate) fn perform_hud_command(
         HudCommand::Playlist => {
             let kind = OverlayKind::Playlist;
             seed_menu_anchor(pages, bridge, kind);
+            let rows: Vec<plx_plex::plex::QueueRow> =
+                plx_media::route::with_queue(&player.session, |r| r.to_vec());
+            let pq_item_id = plx_media::route::pq_item_id(&player.session).parse::<i64>().unwrap_or(0);
+            let cur_sid = plx_media::route::cur_sid(&player.session);
+            let cur_rk = plx_media::route::cur_rk(&player.session);
+            let current = plx_plex::plex::queue_index_of(&rows, pq_item_id, cur_sid, &cur_rk).unwrap_or(0);
+            bridge.seed_player_playlist_rows(Some((rows, current)));
             super::bridge::open_player_overlay(&mut player.session, bridge.metadata_view(), pages, kind);
         }
         // A section is the player page's own state: the performer addresses the page with the toggle, and the
