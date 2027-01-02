@@ -40,6 +40,8 @@
 //!
 //! The explicit `ServerId::UNSET` namespace is credential-free public content, not a Plex slot. Its HTTPS PNG filename
 //! names its SHA-256, checked on every disk hit and network response; it uses the same workers and cache without PMS IO.
+//! Its other keys, `/plx/bundled/<file>.jpg|png` (`tex::BUNDLED_PREFIX`), are pictures shipped in the package and read
+//! from the install directory (`bundled_file`, `load_bundled`): never downloaded, so no digest; the package is their integrity.
 //!
 //! The server is a FIELD on the slot, not a prefix on the key, deliberately: a `u16` compare is
 //! the cheaper half of the per-frame identity scan, so it goes first, and the key stays exactly
@@ -404,7 +406,7 @@ fn park_retry(s: &mut Pslot) -> ResourceOutcome {
 /// Bytes that arrived but did not decode are the decoder's verdict and final too.
 fn is_transient(outcome: &plx_plex::plex::ArtFetch) -> bool {
     match outcome {
-        plx_plex::plex::ArtFetch::Bytes(_) => false,
+        plx_plex::plex::ArtFetch::Bytes(_) | plx_plex::plex::ArtFetch::TooLarge => false,
         plx_plex::plex::ArtFetch::Status(s) => matches!(s, 401 | 403 | 408 | 429 | 500..=599),
         plx_plex::plex::ArtFetch::NoResponse => true,
     }
@@ -635,7 +637,7 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
     }
     if srv == ServerId::UNSET {
         let key = KEY_MEMO.with(|memo| memo.borrow_mut().get_or_build(srv.raw(), path, w, h, png, 0,
-            || content_png(path).map_or_else(String::new, |_| path.to_owned())));
+            || if content_png(path).is_some() || bundled_file(path).is_some() { path.to_owned() } else { String::new() }));
         return is_fetchable(&key).then_some(key);
     }
     let c = plx_plex::plex::client_for(srv)?;
@@ -683,6 +685,34 @@ fn content_png(url: &str) -> Option<plx_data::hudpacks::Sha> {
     let address = plx_data::hudpacks::address::parse(url).ok()?;
     if address.dev_source() || !url.starts_with("https://") || url.contains(['?', '#']) { return None }
     plx_data::hudpacks::Sha::parse(url.rsplit('/').next()?.strip_suffix(".png")?)
+}
+
+/// The install-directory file a bundled key names (`tex::BUNDLED_PREFIX` + a plain `[a-z0-9-]+.jpg|png`
+/// filename), or `None` for any other key. The filename rule keeps a key from naming a path outside
+/// the install directory.
+fn bundled_file(key: &str) -> Option<&str> {
+    let name = key.strip_prefix(tex::BUNDLED_PREFIX)?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    let plain = !stem.is_empty()
+        && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && matches!(ext, "jpg" | "png");
+    plain.then_some(name)
+}
+
+/// Read and decode a bundled picture from the install directory on a poster worker. A missing or
+/// undecodable file is logged once per process and leaves the tile its skeleton.
+fn load_bundled(name: &str) -> Option<(c_int, c_int, Box<[u8]>)> {
+    let bytes = match std::fs::read(plx_base::paths::in_app_dir(name)) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                plx_base::eventlog::log(&format!("posters: bundled picture {name} unreadable ({e})"));
+            }
+            return None;
+        }
+    };
+    decode_owned_rgba(&bytes)
 }
 
 /// The transcoder request for `path` drawn in a `w`×`h` logical box — the one builder behind
@@ -2126,7 +2156,9 @@ fn poster_worker() {
         let mut baked_final = false;
         // Revoked servers cannot use disk as a route around sign-out. Keep this client snapshot
         // for both identity and transport; a later registry repoint must not mix the two.
-        if let Some(sha) = (srv == ServerId::UNSET).then(|| content_png(&key_s)).flatten() {
+        if let Some(name) = (srv == ServerId::UNSET).then(|| bundled_file(&key_s)).flatten() {
+            raw = load_bundled(name);
+        } else if let Some(sha) = (srv == ServerId::UNSET).then(|| content_png(&key_s)).flatten() {
             let loaded = load_content_png(&key_s, sha, cache_gen, decode_owned_rgba);
             raw = loaded.art;
             transient = loaded.transient;
@@ -2307,17 +2339,9 @@ pub(crate) fn shutdown() {
         // so an app exit against a stalled PMS waits out SO_RCVTIMEO here. Measured, not fixed.
         plx_base::task::join("poster", h);
     }
-    // free pending decodes, then every resident texture (main thread for GL); workers are joined
-    let mut to_free = Vec::with_capacity(PT_CAP);
-    {
-        let mut g = store();
-        for i in 0..PT_CAP {
-            to_free.push(g.slots[i].decoded.take());
-            g.slots[i] = Pslot::ZERO;
-        }
-    }
-    drop(to_free);
-    tex::shutdown(&mut GfxUploader);
+    // Resident GL textures and pending decodes are intentionally left for context teardown /
+    // process exit: `App` is leaked (`app/exit.rs`) and calling GL after waits on LG webOS would
+    // overlap LG's `callback_forceQuit` `SDL_Quit` timer.
 }
 
 #[cfg(test)]
@@ -4107,6 +4131,7 @@ mod tests {
             assert!(is_transient(&ArtFetch::Status(s)), "{s} can change");
         }
         assert!(is_transient(&ArtFetch::NoResponse), "no response is the boot window's shape");
+        assert!(!is_transient(&ArtFetch::TooLarge), "oversized artwork will not shrink on retry");
         assert!(!is_transient(&ArtFetch::Bytes(vec![1])), "bytes are the decoder's to judge");
     }
 

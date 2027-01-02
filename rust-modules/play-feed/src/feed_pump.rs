@@ -626,6 +626,12 @@ pub fn dv_stand_down(feed: &mut FeedResources) {
     }
 }
 
+pub fn viewer_holds_startup(feed: &mut FeedResources) {
+    if let Some(eng) = feed.engine() {
+        eng.startup_user_held = true;
+    }
+}
+
 /// The native audio watchdog ([`crate::native_stall`]): the pipeline took the Load and a few
 /// access units of a watched native track (surround Opus or native DTS), then stopped
 /// accepting with both our queues full, feeding open, and no picture. True when it fired, with the
@@ -908,10 +914,12 @@ pub fn tick_load(feed: &mut FeedResources, mt: &MainThread, now: u32,
     // callback, `crate::sf_event`); a report that is not the declared 48 kHz
     // stereo, or none within speed_deadline_ms of loadCompleted, means this television
     // does not take app-fed PCM the way the 3.9.3 set does — fall back to 1x rather than play
-    // silence or a drifting sound. Video-only Loads (the `noaudio` trigger) have no audio to judge.
+    // silence or a drifting sound. Video-only Loads (either a video-only source or the `noaudio`
+    // trigger) have no audio to judge.
     if FEED_SHARED.applied_rate_permille.load(Relaxed) != crate::shared::RATE_NORMAL
         && eng.stage >= Stage::Playing
         && !no_audio
+        && !FEED_SHARED.load_no_audio.load(Acquire)
         && FEED_TX.seek_to_ns.load(Relaxed) < 0
     {
         match FEED_SHARED.speed_audio_verdict.load(Relaxed) {

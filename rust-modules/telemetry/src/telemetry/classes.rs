@@ -806,10 +806,16 @@ pub enum DemuxExitClass {
     LoadRefused = 16,
     /// Any other exit.
     Other = 17,
+    /// Receiver passthrough lane refused to pack audio (missing/unsupported core, missing EXSS, or MAT error).
+    ReceiverPackRefused = 18,
+    /// High-bitrate eARC kernel lease (`/dev/earc_route`) could not be armed before `Load`.
+    ReceiverLeaseRefused = 19,
+    /// `KADP_AUDIO_FeedRenderer` interposer seam could not resolve `libkadaptor.so.2`.
+    ReceiverSeamUnavailable = 20,
 }
 
 impl DemuxExitClass {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
         Self::None,
         Self::HttpsReserveFailed,
         Self::HttpsOpenFailed,
@@ -828,6 +834,9 @@ impl DemuxExitClass {
         Self::NoAccessUnits,
         Self::LoadRefused,
         Self::Other,
+        Self::ReceiverPackRefused,
+        Self::ReceiverLeaseRefused,
+        Self::ReceiverSeamUnavailable,
     ];
 
     pub const fn code(self) -> &'static str {
@@ -850,6 +859,9 @@ impl DemuxExitClass {
             Self::NoAccessUnits => "no_access_units",
             Self::LoadRefused => "load_refused",
             Self::Other => "other",
+            Self::ReceiverPackRefused => "receiver_pack_refused",
+            Self::ReceiverLeaseRefused => "receiver_lease_refused",
+            Self::ReceiverSeamUnavailable => "receiver_seam_unavailable",
         }
     }
 
@@ -878,6 +890,10 @@ impl DemuxExitClass {
             14 => Self::DemuxPanicked,
             15 => Self::NoAccessUnits,
             16 => Self::LoadRefused,
+            17 => Self::Other,
+            18 => Self::ReceiverPackRefused,
+            19 => Self::ReceiverLeaseRefused,
+            20 => Self::ReceiverSeamUnavailable,
             _ => Self::Other,
         }
     }

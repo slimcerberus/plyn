@@ -347,6 +347,15 @@ gh api repos/plyn-tv/plyn/releases/tags/vX.Y.Z --jq '.assets[]|"\(.name) \(.uplo
 An audit whose generated block is still the template's placeholder means the release did not go
 through `release.yml`, which is the same defect as v0.2.1 wearing different clothes.
 
+**Confirm the static update feed refreshed.** `release.yml`'s `pages` job dispatches `pages.yml`
+on `main` (`docs/update-check.md`); once `pages.yml` finishes, verify that `latest.json` shows
+the new version when this release is the highest numeric `vX.Y.Z` (or keeps the newer release
+line when cutting a maintenance-line patch):
+
+```sh
+curl -fsS https://plyn.tv/releases/latest.json
+```
+
 ### 6. Install it the way a user would
 
 Deploying over ssh does not exercise the package. Install the real `.ipk` — this is how two
@@ -416,7 +425,7 @@ a nightly's claim always was.
 
 ### The website's demo film and stills refresh by themselves after a stable release
 
-Nothing to run. When a stable `vX.Y.Z` release is published from main, `release.yml`'s last job
+Nothing to run. When the newest stable `vX.Y.Z` release is published, `release.yml`'s last job
 dispatches `site-video.yml` ON that tag: it renders the tagged tree on Linux and, if the film's or the
 stills' inputs changed since what is committed, commits `Site: demo video and stills re-rendered for
 vX.Y.Z` (or `demo video` / `stills`) to main as the bot, then dispatches the page deploy. A release

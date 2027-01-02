@@ -291,6 +291,49 @@ impl DetailAutoplay {
     }
 }
 
+/// Opt-in receiver audio passthrough mode — one per profile, off by default.
+///
+/// `Hbr` enables high-bitrate eARC (DTS-HD MA / DTS:X, TrueHD / Atmos) while leaving `dts_core`
+/// off over active HBR eARC so plain DTS 5.1 stays on `Standard`; optical output, ARC without
+/// HBR readiness at resolve time, and ARC -> optical switches still use DTS 5.1 core.
+/// Unknown/future values (such as `"both"`) soft-parse to `Off`.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiverAudio {
+    #[default]
+    Off,
+    DtsCore,
+    Hbr,
+}
+
+impl ReceiverAudio {
+    pub const LADDER: [Self; 3] = [Self::Off, Self::DtsCore, Self::Hbr];
+
+    pub fn from_index(i: u8) -> Self {
+        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    }
+
+    pub fn index(self) -> u8 {
+        Self::LADDER.iter().position(|&m| m == self).unwrap_or(0) as u8
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub const fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn allows_dts_core(self) -> bool {
+        matches!(self, Self::DtsCore | Self::Hbr)
+    }
+
+    pub const fn allows_hbr(self) -> bool {
+        matches!(self, Self::Hbr)
+    }
+}
+
 /// How a detected intro or credits segment is offered. Each kind has its own profile setting.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

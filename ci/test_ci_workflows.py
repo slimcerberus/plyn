@@ -431,21 +431,120 @@ class HudAuthoringPublication(unittest.TestCase):
 class HostToolTests(unittest.TestCase):
     def test_ffmpeg_and_ass_tests_run_in_their_own_job_not_behind_the_replay(self):
         sim = code("simulators.yml")
-        macos, tests = job_body("simulators.yml", "macos"), job_body("simulators.yml", "macos-host-tests")
+        linux = job_body("simulators.yml", "linux")
+        macos = job_body("simulators.yml", "macos")
+        tests = job_body("simulators.yml", "linux-host-tests")
+        self.assertIn("runs-on: ubuntu-latest", linux)
+        self.assertIn("runs-on: ubuntu-latest", tests)
         for gate in ("make check-ffmpeg", "make check-ass"):
             self.assertEqual(sim.count(gate), 1, gate)
             self.assertIn(gate, tests)
             self.assertNotIn(gate, macos)
+        self.assertNotIn("needs:", linux)
         self.assertNotIn("needs:", tests)
-        # The simulator job keeps everything else it had.
-        for step in ("make sim-macos", "tests/replay_fixtures.py", "tools/sim-smoke.py"):
+        # Replay fixtures and the desktop `--no-default-features` link run on Linux for every PR.
+        for step in ("make sim-linux", "tests/replay_fixtures.py", "tools/sim-smoke.py",
+                     "--no-default-features --features sim,play-feed"):
+            self.assertIn(step, linux)
+        self.assertNotIn("tests/replay_fixtures.py", macos)
+        # The macOS job keeps its build, macapp feature link, and native smoke capture.
+        for step in ("make sim-macos", "tools/sim-smoke.py",
+                     "--no-default-features --features sim,play-feed"):
             self.assertIn(step, macos)
 
 
-def cache_steps(job):
-    """Every `actions/cache` step of a simulators.yml job: {"path": [...], "key": str}."""
+class MacosSimulatorGate(unittest.TestCase):
+    """`simulators.yml` runs `macos` on every push to main/release and workflow_dispatch, and on
+    pull requests only when a path in `ci/macos-paths.txt` changed."""
+
+    @staticmethod
+    def macos_patterns():
+        return ci_paths.pattern_list((ROOT / "ci/macos-paths.txt").read_text())
+
+    def test_macos_changes_job_is_cheap_least_privileged_and_fails_closed(self):
+        body = job_body("simulators.yml", "macos-changes")
+        self.assertIn("runs-on: ubuntu-latest", body)
+        self.assertIn("pull-requests: read", body)
+        self.assertEqual(code("simulators.yml").count("pull-requests: read"), 1,
+                         "only macos-changes may read pull requests")
+        self.assertRegex(body, r"gated: \$\{\{ steps\.gate\.outputs\.gated \}\}")
+        self.assertIn("ci/ci_paths.py --patterns ci/macos-paths.txt", body)
+        self.assertRegex(body, r"(?m)^          gated=true$")
+        self.assertIn("--paginate", body)
+
+    def test_only_macos_job_is_gated_by_macos_changes(self):
+        macos = job_body("simulators.yml", "macos")
+        self.assertRegex(macos, r"(?m)^    needs: macos-changes$")
+        self.assertRegex(macos, r"(?m)^    if: needs\.macos-changes\.outputs\.gated == 'true'$")
+        for job in ("linux", "linux-host-tests", "windows-launcher"):
+            self.assertNotIn("macos-changes", job_body("simulators.yml", job), job)
+
+    def test_every_macos_cfg_rust_file_triggers_macos_job(self):
+        pats = self.macos_patterns()
+        macos_cfg = re.compile(r'target_os\s*=\s*"macos"')
+        seen = 0
+        for folder, dirs, files in os.walk(ROOT / "rust-modules"):
+            dirs[:] = [d for d in dirs if not d.startswith("target")]
+            for name in files:
+                if not name.endswith(".rs"):
+                    continue
+                source = Path(folder, name)
+                if macos_cfg.search(source.read_text(errors="replace")):
+                    rel = source.relative_to(ROOT).as_posix()
+                    seen += 1
+                    with self.subTest(rel):
+                        self.assertTrue(ci_paths.triggers(rel, pats),
+                                        f"{rel} has target_os = \"macos\" but is not in ci/macos-paths.txt")
+        self.assertGreaterEqual(seen, 5)
+
+    def test_macos_path_filter_includes_macos_inputs_and_skips_ordinary_rust_edits(self):
+        pats = self.macos_patterns()
+        must_trigger = (
+            ".github/workflows/simulators.yml",
+            "ci/ci_paths.py",
+            "ci/macos-paths.txt",
+            "ci/mkmacapp.py",
+            "Makefile",
+            "src/svg.c",
+            "src/ass.c",
+            "rust-modules/platform-desktop/src/lib.rs",
+            "rust-modules/build_support/host_link.rs",
+            "rust-modules/rust-toolchain.toml",
+            "rust-modules/Cargo.lock",
+            "rust-modules/screens/Cargo.toml",
+            "rust-modules/base/src/dynlib.rs",
+        )
+        must_not_trigger = (
+            "rust-modules/screens/src/settings.rs",
+            "rust-modules/ui/src/theme.rs",
+            "rust-modules/data/src/home.rs",
+            "rust-modules/platform-desktop/AGENTS.md",
+            "docs/building.md",
+        )
+        for path in must_trigger:
+            with self.subTest(trigger=path):
+                self.assertTrue(ci_paths.triggers(path, pats), path)
+        for path in must_not_trigger:
+            with self.subTest(skip=path):
+                self.assertFalse(ci_paths.triggers(path, pats), path)
+
+    def test_cli_patterns_mode_evaluates_and_fails_closed(self):
+        def run_cli(files):
+            return subprocess.run(
+                [sys.executable, str(ROOT / "ci/ci_paths.py"),
+                 "--patterns", str(ROOT / "ci/macos-paths.txt")],
+                input="\n".join(files), text=True, capture_output=True, check=True,
+            ).stdout.strip()
+
+        self.assertEqual(run_cli([]), "true", "empty file list must fail closed")
+        self.assertEqual(run_cli(["rust-modules/screens/src/settings.rs"]), "false")
+        self.assertEqual(run_cli(["rust-modules/screens/src/settings.rs", "ci/mkmacapp.py"]), "true")
+
+
+def cache_steps(job, workflow="simulators.yml"):
+    """Every `actions/cache` step of a workflow job: {"path": [...], "key": str}."""
     found = []
-    for step in re.split(r"(?m)^      - ", job_body("simulators.yml", job))[1:]:
+    for step in re.split(r"(?m)^      - ", job_body(workflow, job))[1:]:
         if "uses: actions/cache@" not in step:
             continue
         lines = step.splitlines()
@@ -461,10 +560,10 @@ def cache_steps(job):
     return found
 
 
-def cache_of(job, path):
+def cache_of(job, path, workflow="simulators.yml"):
     """The one cache step of `job` that stores `path`."""
-    hits = [c for c in cache_steps(job) if path in c["path"]]
-    assert len(hits) == 1, f"{job}: {len(hits)} cache steps store {path}"
+    hits = [c for c in cache_steps(job, workflow) if path in c["path"]]
+    assert len(hits) == 1, f"{workflow}:{job}: {len(hits)} cache steps store {path}"
     return hits[0]
 
 
@@ -489,8 +588,8 @@ class HostLibraryCaches(unittest.TestCase):
     script, and the script keeps its objects under `~/.cache/plxnative/ffmpeg`, which nothing saved.
     """
 
-    MACOS_JOBS = ("macos", "macos-host-tests")
-    LIBASS_JOBS = ("linux", "macos", "macos-host-tests")
+    FFMPEG_JOBS = ("macos", "linux-host-tests")
+    LIBASS_JOBS = ("linux", "macos", "linux-host-tests")
     FFMPEG_WORK = "~/.cache/plxnative/ffmpeg"
     LIBASS_PREFIX = "vendor/libass-prefix-host"
     DOWNLOADS = "vendor/downloads"
@@ -517,7 +616,7 @@ class HostLibraryCaches(unittest.TestCase):
         self.assertIn("sources = deps.cache_dir()", py)
         self.assertEqual(deps.cache_dir(), ROOT / self.DOWNLOADS)
         self.assertIn("stamp = prefix / '.dependencies-key'", py)
-        for job in self.MACOS_JOBS:
+        for job in self.FFMPEG_JOBS:
             cache_of(job, self.FFMPEG_WORK)
         for job in self.LIBASS_JOBS:
             cache_of(job, self.LIBASS_PREFIX)
@@ -528,7 +627,7 @@ class HostLibraryCaches(unittest.TestCase):
         # The script hashes these into its own tree key; the workflow key must move with them.
         inherited = set(re.findall(r'"\$ROOT/(ci/[\w.-]+)"', re.search(r"INHERITED=.*", sh).group(0)))
         self.assertEqual(inherited, {"ci/arm-cc.py", "ci/check-link-evidence.py"})
-        for job in self.MACOS_JOBS:
+        for job in self.FFMPEG_JOBS:
             key = cache_of(job, self.FFMPEG_WORK)["key"]
             self.assertEqual(hashed(key), {"ci/build-ffmpeg.sh", "ci/deps.py", "ci/dependencies.json", *inherited}, job)
             self.assertIn("runner.os", key)
@@ -536,8 +635,8 @@ class HostLibraryCaches(unittest.TestCase):
             # The compiler, SDK and build environment are inputs the script reads from the machine.
             self.assertIn("steps.toolchain.outputs.id", key)
         self.assertEqual(cache_of("macos", self.FFMPEG_WORK)["key"],
-                         cache_of("macos-host-tests", self.FFMPEG_WORK)["key"],
-                         "one entry must serve both macOS jobs")
+                         cache_of("linux-host-tests", self.FFMPEG_WORK)["key"],
+                         "every host FFmpeg job must share one cache key shape")
 
     def test_the_libass_key_names_every_input_the_recipe_lists(self):
         py = (ROOT / "ci/build-libass.py").read_text()
@@ -594,12 +693,65 @@ class HostLibraryCaches(unittest.TestCase):
             self.assertNotEqual(base, ident(**{name: "1"}), name)
 
     def test_a_cache_miss_still_builds_from_the_pinned_sources(self):
-        # The macOS tests job exists to test the bundled libraries built from the pinned sources; a
+        # The host tests job exists to test the bundled libraries built from the pinned sources; a
         # cached build of the same inputs is the same thing, and every build step is still there.
-        self.assertIn("make check-ffmpeg", job_body("simulators.yml", "macos-host-tests"))
-        self.assertIn("make check-ass", job_body("simulators.yml", "macos-host-tests"))
+        self.assertIn("make check-ffmpeg", job_body("simulators.yml", "linux-host-tests"))
+        self.assertIn("make check-ass", job_body("simulators.yml", "linux-host-tests"))
         self.assertIn("make sim-macos", job_body("simulators.yml", "macos"))
         self.assertIn("make sim-linux", job_body("simulators.yml", "linux"))
+
+
+class ArmLibraryCaches(unittest.TestCase):
+    """The ARM cross-build jobs share one FFmpeg work-tree cache and one libass static-stack cache.
+
+    `ci.yml` (`cross-build`), `build-package.yml` (`build`, when `caches: true`), and
+    `tizen-package.yml` (`package`, `armv7`) all invoke `ci/build-libass.py` for ARMv7; `ci.yml`
+    and `build-package.yml` also invoke `ci/build-ffmpeg.sh`. Keeping their cache paths and keys
+    identical lets `tizen-package.yml` and any `build-package.yml` caller opting into `caches: true`
+    reuse the warm entries populated by `ci.yml`, and ensures `build-package.yml` does not revert
+    to caching `vendor/ffmpeg-prefix` (which mtime-invalidates on every fresh checkout).
+    """
+
+    FFMPEG_JOBS = (("ci.yml", "cross-build"), ("build-package.yml", "build"))
+    LIBASS_JOBS = (("ci.yml", "cross-build"), ("build-package.yml", "build"), ("tizen-package.yml", "package"))
+    FFMPEG_WORK = "~/.cache/plxnative/ffmpeg"
+    LIBASS_PREFIX = "vendor/libass-prefix"
+    NDK_ACTION = ".github/actions/webos-ndk/action.yml"
+
+    def test_no_arm_cache_stores_an_ffmpeg_prefix_make_would_judge_by_mtime(self):
+        for wf, job in self.FFMPEG_JOBS:
+            for cache in cache_steps(job, wf):
+                for path in cache["path"]:
+                    self.assertNotIn("ffmpeg-prefix", path, f"{wf}:{job}")
+                    self.assertNotIn("ffmpeg-build", path, f"{wf}:{job}")
+
+    def test_arm_ffmpeg_caches_cover_every_input_with_distinct_release_key(self):
+        sh = (ROOT / "ci/build-ffmpeg.sh").read_text()
+        inherited = set(re.findall(r'"\$ROOT/(ci/[\w.-]+)"', re.search(r"INHERITED=.*", sh).group(0)))
+        expected = {"ci/build-ffmpeg.sh", "ci/deps.py", "ci/dependencies.json",
+                    "ci/stage-link-evidence.py", self.NDK_ACTION, *inherited}
+        keys = {}
+        for wf, job in self.FFMPEG_JOBS:
+            key = cache_of(job, self.FFMPEG_WORK, wf)["key"]
+            self.assertEqual(hashed(key), expected, f"{wf}:{job}")
+            self.assertIn("runner.os", key, f"{wf}:{job}")
+            self.assertIn("runner.arch", key, f"{wf}:{job}")
+            keys[wf] = key
+        # ci.yml builds dev FFmpeg (no RELEASE=1) while build-package.yml sets RELEASE=1, which
+        # changes ci/build-ffmpeg.sh's configure flags and $KEY; sharing one key would collide.
+        self.assertNotEqual(keys["ci.yml"], keys["build-package.yml"],
+                            "dev and RELEASE=1 FFmpeg caches must not share one key")
+
+    def test_arm_libass_caches_share_one_key_covering_every_input(self):
+        expected = set(makefile_list("LIBASS_INPUTS")) | {self.NDK_ACTION}
+        keys = set()
+        for wf, job in self.LIBASS_JOBS:
+            key = cache_of(job, self.LIBASS_PREFIX, wf)["key"]
+            self.assertEqual(hashed(key), expected, f"{wf}:{job}")
+            self.assertIn("runner.os", key, f"{wf}:{job}")
+            self.assertIn("runner.arch", key, f"{wf}:{job}")
+            keys.add(key)
+        self.assertEqual(len(keys), 1, "ARM libass jobs must share one cache entry")
 
 
 class DependabotNotices(unittest.TestCase):
@@ -1051,15 +1203,153 @@ class ReleaseLines(unittest.TestCase):
 
     def test_backport_never_runs_pull_request_code(self):
         body = code("backport.yml")
-        self.assertIn("pull_request_target:", body)
-        # the checkout is the base branch (the event's default), never the pull request's head
+        self.assertNotIn("pull_request_target:", body)
+        self.assertRegex(body, r"(?m)^  push:\n    branches: \[main\]")
+        self.assertIn("workflow_dispatch:", body)
+        # both push and manual dispatch share one lock keyed on the resolved PR number
+        self.assertIn("group: backport-${{ needs.resolve.outputs.number }}", job_body("backport.yml", "backport"))
+        # the checkout is always `main`, never any pull request's head
+        self.assertIn("ref: main", body)
         self.assertNotIn("head.sha", body)
         self.assertNotIn("head.ref", body)
-        self.assertIn("github.event.pull_request.merged == true", body)
+        self.assertIn('.merged_at != null and .base.ref == "main"', body)
         self.assertIn('git cherry-pick -x "$SHA"', body)
-        # untrusted text reaches the script through env only
-        run = body[body.index("run: |"):]
-        self.assertNotIn("${{", run)
+        # untrusted text reaches the script through env/files only, never `${{` inside `run:`
+        for run in re.findall(r"(?m)^        run: \|\n((?:          .*\n|\n)+)", body):
+            self.assertNotIn("${{", run)
+
+    def test_backport_resolver_behavior(self):
+        import base64
+        import json
+        import os
+        import stat
+        import subprocess
+        import tempfile
+
+        resolve = job_body("backport.yml", "resolve")
+        m = re.search(r"(?m)^        run: \|\n((?:          .*\n|\n)+)", resolve)
+        self.assertIsNotNone(m)
+        script = "\n".join(line[10:] if line.startswith("          ") else "" for line in m.group(1).splitlines())
+
+        sha = "a" * 40
+        other_sha = "b" * 40
+
+        def run_case(env_extra, responses):
+            with tempfile.TemporaryDirectory() as td:
+                bin_dir = os.path.join(td, "bin")
+                os.makedirs(bin_dir)
+                stub = os.path.join(bin_dir, "gh")
+                resp_file = os.path.join(td, "responses.json")
+                with open(resp_file, "w", encoding="utf-8") as f:
+                    json.dump(responses, f)
+                with open(stub, "w", encoding="utf-8") as f:
+                    f.write(
+                        "#!/usr/bin/env python3\n"
+                        "import json, sys\n"
+                        f"data = json.load(open({resp_file!r}))\n"
+                        "endpoint = sys.argv[2]\n"
+                        "if endpoint not in data:\n"
+                        "    sys.stderr.write(f'unexpected endpoint: {endpoint}\\n')\n"
+                        "    sys.exit(1)\n"
+                        "print(json.dumps(data[endpoint]))\n"
+                    )
+                os.chmod(stub, stat.S_IRWXU)
+                out_file = os.path.join(td, "github_output")
+                open(out_file, "w", encoding="utf-8").close()
+                env = os.environ.copy()
+                env.update({
+                    "PATH": f"{bin_dir}:{env['PATH']}",
+                    "GITHUB_REPOSITORY": "plyn-tv/plyn",
+                    "GITHUB_OUTPUT": out_file,
+                    "RUNNER_TEMP": td,
+                    "GH_TOKEN": "stub",
+                })
+                env.update(env_extra)
+                res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+                outputs = {}
+                with open(out_file, encoding="utf-8") as f:
+                    for line in f:
+                        if "=" in line:
+                            k, v = line.rstrip("\n").split("=", 1)
+                            outputs[k] = v
+                return res.returncode, outputs, res.stdout + res.stderr
+
+        # 1. push: matching merged PR on main with backport labels
+        rc, out, _ = run_case(
+            {"EVENT_NAME": "push", "PUSH_SHA": sha, "INPUT_PR": "", "INPUT_LINE": ""},
+            {f"repos/plyn-tv/plyn/commits/{sha}/pulls": [
+                {"number": 99, "merged_at": "2026-12-21T00:00:00Z", "base": {"ref": "main"},
+                 "merge_commit_sha": other_sha, "title": "Wrong sha", "labels": [{"name": "backport release/v0.10"}]},
+                {"number": 100, "merged_at": "2026-12-21T00:00:00Z", "base": {"ref": "main"},
+                 "merge_commit_sha": sha, "title": "Fix `foo` & bar",
+                 "labels": [{"name": "bug"}, {"name": "backport release/v0.11"}, {"name": "backport release/v0.10"}]},
+            ]},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["has_backport"], "true")
+        self.assertEqual(out["number"], "100")
+        self.assertEqual(out["sha"], sha)
+        self.assertEqual(base64.b64decode(out["title_b64"]).decode().strip(), "Fix `foo` & bar")
+        self.assertEqual(base64.b64decode(out["lines_b64"]).decode().splitlines(), ["release/v0.10", "release/v0.11"])
+
+        # 2. push: no matching merged PR -> skip cleanly
+        rc, out, _ = run_case(
+            {"EVENT_NAME": "push", "PUSH_SHA": sha, "INPUT_PR": "", "INPUT_LINE": ""},
+            {f"repos/plyn-tv/plyn/commits/{sha}/pulls": [
+                {"number": 101, "merged_at": "2026-12-21T00:00:00Z", "base": {"ref": "main"},
+                 "merge_commit_sha": other_sha, "title": "Other", "labels": [{"name": "backport release/v0.11"}]},
+            ]},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["has_backport"], "false")
+
+        # 3. push: matching PR with no backport labels -> skip cleanly
+        rc, out, _ = run_case(
+            {"EVENT_NAME": "push", "PUSH_SHA": sha, "INPUT_PR": "", "INPUT_LINE": ""},
+            {f"repos/plyn-tv/plyn/commits/{sha}/pulls": [
+                {"number": 102, "merged_at": "2026-12-21T00:00:00Z", "base": {"ref": "main"},
+                 "merge_commit_sha": sha, "title": "No label", "labels": [{"name": "bug"}]},
+            ]},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["has_backport"], "false")
+
+        # 4. workflow_dispatch without line -> uses PR's backport labels
+        rc, out, _ = run_case(
+            {"EVENT_NAME": "workflow_dispatch", "PUSH_SHA": "", "INPUT_PR": "103", "INPUT_LINE": ""},
+            {"repos/plyn-tv/plyn/pulls/103": {
+                "number": 103, "merged_at": "2026-12-21T00:00:00Z", "base": {"ref": "main"},
+                "merge_commit_sha": sha, "title": "Late label", "labels": [{"name": "backport release/v0.11"}],
+            }},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["has_backport"], "true")
+        self.assertEqual(out["number"], "103")
+        self.assertEqual(base64.b64decode(out["lines_b64"]).decode().splitlines(), ["release/v0.11"])
+
+        # 5. workflow_dispatch with explicit line -> overrides labels
+        rc, out, _ = run_case(
+            {"EVENT_NAME": "workflow_dispatch", "PUSH_SHA": "", "INPUT_PR": "104", "INPUT_LINE": "release/v0.11"},
+            {"repos/plyn-tv/plyn/pulls/104": {
+                "number": 104, "merged_at": "2026-12-21T00:00:00Z", "base": {"ref": "main"},
+                "merge_commit_sha": sha, "title": "Explicit line", "labels": [],
+            }},
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["has_backport"], "true")
+        self.assertEqual(base64.b64decode(out["lines_b64"]).decode().splitlines(), ["release/v0.11"])
+
+        # 6. workflow_dispatch rejects invalid pr_number / unmerged PR / bad line
+        rc, _, _ = run_case({"EVENT_NAME": "workflow_dispatch", "PUSH_SHA": "", "INPUT_PR": "abc", "INPUT_LINE": ""}, {})
+        self.assertNotEqual(rc, 0)
+        rc, _, _ = run_case(
+            {"EVENT_NAME": "workflow_dispatch", "PUSH_SHA": "", "INPUT_PR": "105", "INPUT_LINE": "main"},
+            {"repos/plyn-tv/plyn/pulls/105": {
+                "number": 105, "merged_at": "2026-12-21T00:00:00Z", "base": {"ref": "main"},
+                "merge_commit_sha": sha, "title": "Bad line", "labels": [],
+            }},
+        )
+        self.assertNotEqual(rc, 0)
 
     def test_bot_pull_requests_start_ci_themselves(self):
         script = (ROOT / "ci/bot-pr.sh").read_text(encoding="utf-8")
@@ -1165,16 +1455,32 @@ class SiteVideoRelease(unittest.TestCase):
         # the artifact is named by the commit the render ran on
         self.assertIn("site-video-${{ github.sha }}", render)
 
-    def test_publishing_is_refused_off_main_and_for_anything_but_a_stable_tag_on_main(self):
+    def test_publishing_is_refused_off_main_and_for_anything_but_the_newest_stable_tag(self):
         decide = job_body("site-video.yml", "decide")
+        publish = job_body("site-video.yml", "publish")
         self.assertIn("refs/heads/main", decide)
         self.assertIn("release-ref", decide)
         self.assertIn("github.ref_type", decide)
-        self.assertIn("merge-base --is-ancestor", decide)
-        self.assertIn("merge-base --is-ancestor", job_body("site-video.yml", "publish"))
+        # Releases are cut from release/vX.Y lines, never directly on main, so a stable tag
+        # must be the newest vX.Y.Z tag rather than an ancestor of origin/main.
+        self.assertNotIn("merge-base --is-ancestor", decide)
+        self.assertIn("sort -V", decide)
+        self.assertIn('[ "$newest" = "$tag" ]', decide)
+        # publish re-verifies the newest stable tag (fetching it so --expect-rev can hash its tree)
+        # and keeps the origin/main ancestor check for untagged manual dispatches on main.
+        self.assertIn("release-ref", publish)
+        self.assertIn("sort -V", publish)
+        self.assertIn('[ "$newest" = "$TAG" ]', publish)
+        self.assertIn('refs/tags/$TAG:refs/tags/$TAG', publish)
+        self.assertIn('refs/tags/$TAG^{commit}', publish)
+        self.assertIn("merge-base --is-ancestor", publish)
+        # decide compares a release tag's inputs against main's committed manifests, because
+        # release/vX.Y lines do not carry the bot's media refresh commits from main.
+        self.assertIn("origin/main:site/media/feel.manifest.json", decide)
+        self.assertIn("origin/main:site/media/stills.manifest.json", decide)
         # any other ref renders as a dry run
         self.assertIn("neither main nor a stable release tag", decide)
-        self.assertIn("--expect-rev", job_body("site-video.yml", "publish"))
+        self.assertIn("--expect-rev", publish)
 
     def test_publish_adopts_through_the_tool_and_rebases_before_it_pushes_never_forcing(self):
         publish = job_body("site-video.yml", "publish")
@@ -1286,11 +1592,13 @@ class SiteVideoRelease(unittest.TestCase):
         self.assertNotIn("--ref main", hook)
         self.assertIn("actions: write", hook)
         self.assertNotIn("contents: write", hook)
-        # Only the two post-publication dispatch jobs, and `publish` (which starts CI on the pull
-        # request forwarding the completed audit to main), may hold Actions write permission.
-        self.assertEqual(code("release.yml").count("actions: write"), 3)
+        # Only the three post-publication dispatch jobs (`site-video`, `hud-simulator`, `pages`),
+        # and `publish` (which starts CI on the pull request forwarding the completed audit to main),
+        # may hold Actions write permission.
+        self.assertEqual(code("release.yml").count("actions: write"), 4)
         self.assertEqual(job_body("release.yml", "publish").count("actions: write"), 1)
         self.assertEqual(job_body("release.yml", "hud-simulator").count("actions: write"), 1)
+        self.assertEqual(job_body("release.yml", "pages").count("actions: write"), 1)
         self.assertEqual(code("site-video.yml").count("actions: write"), 1)
         # candidates and nightlies never refresh the film
         for name in ("rc.yml", "nightly.yml"):
@@ -1298,6 +1606,31 @@ class SiteVideoRelease(unittest.TestCase):
         # `publish` is the job that creates the release; the hook must come after it, never gate it
         self.assertNotIn("site-video", job_body("release.yml", "publish"))
         self.assertNotIn("site-video", job_body("release.yml", "build"))
+
+
+class StableLatestFeed(unittest.TestCase):
+    def test_pages_stages_stable_releases_latest_json(self):
+        pages = code("pages.yml")
+        self.assertIn("mkdir -p _site/releases", pages)
+        self.assertIn(
+            'python3 ci/release_latest.py latest-json --repo "${{ github.repository }}" > _site/releases/latest.json',
+            pages,
+        )
+        self.assertIn("python3 -m json.tool _site/releases/latest.json", pages)
+        self.assertIn('"ci/release_latest.py"', pages)
+
+    def test_release_dispatches_pages_on_main_without_deploying_pages_directly(self):
+        hook = job_body("release.yml", "pages")
+        self.assertIn("needs: [guard, publish]", hook)
+        self.assertIn("needs.publish.result == 'success' || needs.publish.result == 'failure'", hook)
+        self.assertIn("gh release view", hook)
+        self.assertIn("continue-on-error: true", hook)
+        self.assertIn("actions: write", hook)
+        self.assertIn('gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main', hook)
+        self.assertNotIn("uses: ./.github/workflows/pages.yml", hook)
+        self.assertNotIn("pages: write", hook)
+        self.assertNotIn("contents: write", hook)
+        self.assertNotIn("release_latest", code("rc.yml"))
 
 
 class HudSimulatorRelease(unittest.TestCase):
@@ -1481,6 +1814,45 @@ class FuzzWorkflow(unittest.TestCase):
             self.assertTrue((ROOT / "fuzz" / path).is_file(), path)
             self.assertIn(name, text(self.NAME), f"{name} is not in the dispatch input's list")
         self.assertEqual(sorted(p.stem for p in (ROOT / "fuzz/fuzz_targets").glob("*.rs")), sorted(listed))
+
+
+class StorePackageWorkflow(unittest.TestCase):
+    """Store package builds (`tv.plyn.webos`) must keep full release gate parity with build-package.yml."""
+
+    NAME = "store-package.yml"
+
+    def test_every_action_is_pinned_to_a_commit(self):
+        for line in code(self.NAME).splitlines():
+            m = re.match(r"\s*(?:- )?uses: (\S+)", line)
+            if m and not m.group(1).startswith("./"):
+                self.assertRegex(m.group(1), r"@[0-9a-f]{40}$", line)
+
+    def test_builds_with_store_release_feed_symbols_and_production_telemetry(self):
+        body = job_body(self.NAME, "store-package")
+        self.assertIn('STORE: "1"', body)
+        self.assertIn('RELEASE: "1"', body)
+        self.assertIn("PLAYBACK_BACKENDS: feed", body)
+        self.assertIn('SYMBOLS: "1"', body)
+        self.assertIn("PLX_SENTRY_DSN: ${{ vars.PLX_SENTRY_DSN || '' }}", body)
+        self.assertIn("PLX_POSTHOG_KEY: ${{ vars.PLX_POSTHOG_KEY || '' }}", body)
+        self.assertIn("make -j\"$(nproc)\" STORE=1 RELEASE=1 PLAYBACK_BACKENDS=feed SYMBOLS=1 ipk symbols symbols-libs", body)
+        self.assertIn("grep -qF \"$PLX_SENTRY_DSN\"", body)
+        self.assertIn("grep -qF \"$PLX_POSTHOG_KEY\"", body)
+
+    def test_runs_elf_package_acg_debug_files_and_fwcompat_gates(self):
+        body = job_body(self.NAME, "store-package")
+        self.assertIn("./ci/check-elf.sh pkg/plxnative feed", body)
+        self.assertIn("STORE=1 RELEASE=1 REQUIRE_PACKAGE=1 python3 ci/check-package.py", body)
+        self.assertIn("python3 ci/check-ls2-acg.py", body)
+        self.assertIn("python3 ci/check-debug-files.py pkg/plxnative.debug pkg/symbols/*.debug", body)
+        self.assertIn("webosbrew-ipk-verify --details --format markdown", body)
+        self.assertIn("./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data --min-release 4.4.2 pkg/plxnative", body)
+        self.assertIn("./tools/fwcompat.py --db /usr/share/webosbrew/compat-checker/data --min-release 4.4.2 pkg/plxnative-storage", body)
+
+    def test_sentry_upload_defaults_on_for_tags_and_honours_false_dispatch_input(self):
+        body = job_body(self.NAME, "store-package")
+        self.assertIn("UPLOAD: ${{ github.event_name != 'workflow_dispatch' || inputs.upload-debug-files }}", body)
+        self.assertNotIn("inputs.upload-debug-files || 'true'", body)
 
 
 if __name__ == "__main__":

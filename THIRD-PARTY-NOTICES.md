@@ -173,7 +173,8 @@ The upstream headers credit, and we reproduce, the following derivations:
 The following SVG icons are compiled into the binary. All are visually modified from upstream
 (stroke width and/or colour); modifications are stated where the licence requires it.
 
-**Google Material Design Icons** — the `person` icon (`assets/icons/user.svg`)
+**Google Material Design Icons** — the `person` and `group` icons (`assets/icons/user.svg`,
+`assets/icons/group.svg`)
 Copyright Google LLC. Licence: **Apache License 2.0** (`licenses/Apache-2.0.txt`).
 *Modified*: the transparent bounding-box path was removed and an explicit white fill added.
 The upstream repository contains no `NOTICE` file, so no NOTICE content is propagated.
@@ -295,6 +296,21 @@ Their runs are shaped by the bundled ASS renderer's UI text surface (HarfBuzz, F
 FreeType, section 1.2), so Arabic, Persian, Urdu and Hebrew titles draw joined and in reading
 order instead of as empty boxes.
 
+**Subtitle font** — `subfont-arimo-bold.ttf`
+The face the subtitle Font choice offers besides Inter and the television's own LG Display (which is
+read from the set and not shipped): the upstream static Bold TrueType, shipped byte for byte
+(**unmodified**):
+
+- **Arimo Bold** — Copyright 2026 The Arimo Project Authors (https://github.com/googlefonts/arimo).
+  sha256 `d7a8b187cf8444d4cfee102e8eae9e3043682fd5106d5d33ed677fe268a0e2ba`.
+
+Licence: **SIL Open Font License 1.1**; the font's copyright statement and the licence text ship in
+this package as `OFL-subtitle-fonts.txt`. The copyright statement declares no **Reserved Font
+Name**, so the family name is retained.
+
+*Why it ships:* text subtitles are drawn in the face the viewer picks (`player::text_style`'s
+`FontFace`); letters a face lacks fall back to Inter and the Noto subtitle faces above.
+
 ### 2.4 Rust code statically linked into `plxnative`
 
 The application core is Rust. The Rust standard library (the pinned stable toolchain's
@@ -352,8 +368,8 @@ stated; election does not alter your rights under the other arms.
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | 2019 Daniel "Lokathor" Gee |
 | typed-path | 0.13.0 | MIT OR Apache-2.0 | The typed-path authors |
 | zip | 9.2.2 | MIT | 2014 Mathijs van de Nes |
-| zune-core | 0.5.1 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
-| zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
+| zune-core | 0.5.5 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
+| zune-jpeg | 0.5.17 | MIT OR Apache-2.0 OR Zlib | The zune-image developers |
 
 <!-- END GENERATED notices:elected-mit -->
 
@@ -509,7 +525,7 @@ enable it) — verified absent from the binary. `rustc-literal-escaper`, `proc_m
 
 ### 2.6 Native crash capture
 
-**Sentry Native 0.17.7** — Copyright (c) 2019 Sentry and individual contributors. Licence:
+**Sentry Native 0.17.8** — Copyright (c) 2019 Sentry and individual contributors. Licence:
 **MIT** (`licenses/MIT.txt`). Its client library is statically linked into `plxnative`; the
 out-of-process `sentry-crash` handler is shipped beside it. The handler is built with its HTTP
 transport disabled: it writes a crash envelope for PlxNative's consent-aware sender to deliver on
@@ -610,7 +626,8 @@ outside `lib/`, so a new assembly or native library needs an entry in this secti
 - **2.1 Pinned C source (nanosvg): applies as written.** `svg.o` is linked into `libplx.so`.
 - **2.2 Icon artwork: applies as written.** The icons are compiled into the library (`include_str!`).
 - **2.3 Fonts: applies as written.** Inter (`res/appfont.ttf`, `res/appfont-bold.ttf`), the Noto CJK, Emoji, Arabic and Hebrew faces
-  (`res/appfont-*.ttf`), the Noto Sans script faces and their manifest (`res/fonts/subs/`) and `res/OFL.txt` are staged.
+  (`res/appfont-*.ttf`), Arimo (`res/subfont-arimo-bold.ttf`), the Noto Sans script faces and their manifest (`res/fonts/subs/`),
+  `res/OFL.txt`, and `res/OFL-subtitle-fonts.txt` are staged.
 - **2.4 Rust code: applies as written.** The same crates, built for `x86_64-unknown-linux-gnu`.
 - **2.5 Compiler runtime fragments: does not apply.** The startup objects named there are the webOS NDK's and `src/compat/getauxval.c` is built for
   32-bit ARM Linux only. This library is linked by the build host's own compiler; GCC's startup objects, if that compiler is GCC, are under the
@@ -636,7 +653,7 @@ outside `lib/`, so a new assembly or native library needs an entry in this secti
   The `.tpk` ships the same `licenses/*.txt` set under `res/licenses/` (and `LICENSE`, `LICENSING.md`, `TRADEMARKS.md` beside them rather than at a
   package root); the texts this package's contents need are `Zlib.txt` and `FreeType.txt` (this section and 1.2), `libass-ISC.txt`,
   `HarfBuzz-Old-MIT.txt` and `libunibreak-Zlib.txt` (1.2), `MIT.txt`, `Apache-2.0.txt`, `LLVM-exception.txt`, `Unicode-3.0.txt`, `ICU4X.txt`,
-  `libm.txt` and `qrcodegen.txt` (2.2, 2.4, 2.9), `LGPL-2.1.txt` (1.2's FriBidi, 1.3), and `res/OFL.txt` (2.3). `verify_tpk` refuses a package without
+  `libm.txt` and `qrcodegen.txt` (2.2, 2.4, 2.9), `LGPL-2.1.txt` (1.2's FriBidi, 1.3), `res/OFL.txt`, and `res/OFL-subtitle-fonts.txt` (2.3). `verify_tpk` refuses a package without
   the 1.2 texts.
 - **6 Deliberately not listed: applies as written.** libjpeg-turbo (looked up in the application directory by the dev capture, and not staged),
   jsmpeg and the Open Watch Party test data are not in the `.tpk` either (nothing of them is staged or linked).

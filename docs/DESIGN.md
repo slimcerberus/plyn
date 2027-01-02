@@ -139,7 +139,7 @@ Library > Recommended page's landscape Continue Watching row are both a row of `
 with **no label block under them** (`captions::NOTHING_UNDER_STILLS`, band 0, one policy both screens
 hand their shelf; Recommended's `Row::still_deck` picks it, `hub_style` the style and `shelf_pitch` the
 pitch from it, `tile_facts::deck_overlay` draws the footer for both): everything a still says it says on
-itself. The Recommended page's other landscape rows (Recently Released Episodes) are not decks and keep
+itself. Home's and Recommended's other landscape rows (Recently Watched Episodes, Recently Released Episodes) are not decks and keep
 the episode strip's `EPISODE` look, its caption band and `StillFooter::Shelf`.
 
 - **Clean art, one footer line off it.** The deck's tile has no scrim (`card_named_led` skips
@@ -207,7 +207,7 @@ file would then have to keep in step.
 Menus over a page are glass on frozen ground (DS6: `popover_glass`, gradient face, 1 px rim, soft shadow, 30% scrim; the body is a once-per-snapshot frost of the captured host page, the dim baked in, with the dim's latched field as the fallback body, and the rim refracts the once-captured host snapshot, so a menu runs no live blur chain). Every other surface stands on the page's own latched light: `widgets::panel_ground` draws the
 underlay field the modal dim latched, windowed to the panel's rect and graded toward the panel
 material under its frost. Backdrop-blur glass (`Glass::DYNAMIC_BACKDROP`) is chrome-only — the top
-bar's track and the profile chip — plus two non-interactive standing notes in the page layer: the "Hold OK for options"
+bar's track, the profile chip and, in a Watch Party room, the room button beside it — plus two non-interactive standing notes in the page layer: the "Hold OK for options"
 capsule (`ui::hold_hint`: standing once per install on the card screens, and once on the Detail season pill) and the Library's
 scroll capsule (`ui::scroll_capsule`: the library's name, size and sort ("Films 1,284 · Date viewed") once the chrome has tucked away on a page whose header names two
 or more libraries; the nav pill's own glass, asked for by the owner in place of its frozen-ground form). The guard is the file

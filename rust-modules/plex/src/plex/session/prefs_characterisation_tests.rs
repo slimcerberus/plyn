@@ -225,6 +225,11 @@ fn scalar_garbage_null_and_future_spellings_read_todays_fallback() {
     for scalar in scalars() {
         let garbage = [json!("garbage"), json!(42), Value::Null, json!([]), json!({"x":1}), scalar.future.clone()];
         for value in garbage {
+            // The position's gap and the size are numbers of px: 42 is a valid pick for either (the
+            // position's nearest rung, a size between Medium and Large).
+            if (scalar.key == "subtitle_position" || scalar.key == "subtitle_size") && value == json!(42) {
+                continue;
+            }
             let legacy_session = legacy_from(json!({ scalar.key: value.clone() }));
             assert_eq!(legacy_key(&legacy_session, scalar.key), scalar.fallback,
                 "legacy: {} = {value}", scalar.key);
@@ -526,7 +531,7 @@ fn skip_rows() -> Vec<SkipRow> {
     vec![
         SkipRow { key: "subtitle_size", set: |s| s.prefs.subtitle_size = SubtitleSize::Large,
             reset: |s| s.prefs.subtitle_size = SubtitleSize::default() },
-        SkipRow { key: "subtitle_position", set: |s| s.prefs.subtitle_position = SubtitlePosition::High,
+        SkipRow { key: "subtitle_position", set: |s| s.prefs.subtitle_position = SubtitlePosition::HIGH,
             reset: |s| s.prefs.subtitle_position = SubtitlePosition::default() },
         SkipRow { key: "next_episode_mode", set: |s| s.prefs.next_episode_mode = NextEpisodeMode::Off,
             reset: |s| s.prefs.next_episode_mode = NextEpisodeMode::default() },
@@ -762,5 +767,34 @@ fn remote_control_is_omitted_at_default_and_round_trips_off() {
         let parsed: Session = legacy_from(json!({ "remote_control": bad }));
         assert_eq!(parsed.prefs.remote_control, RemoteControl::On);
         assert!(legacy_key(&parsed, "remote_control").is_none());
+    }
+}
+
+#[test]
+fn receiver_audio_is_omitted_at_default_and_soft_parses_unknown_values() {
+    use super::ReceiverAudio;
+    assert_eq!(Preferences::default().receiver_audio, ReceiverAudio::Off);
+    assert!(legacy(&Session::default()).get("receiver_audio").is_none());
+    assert!(public(&Session::default())["preferences"].get("receiver_audio").is_none());
+
+    let mut core_session = Session::default();
+    core_session.prefs.receiver_audio = ReceiverAudio::DtsCore;
+    assert_eq!(legacy_key(&core_session, "receiver_audio"), Some(json!("dts_core")));
+    assert_eq!(canonical_key(&core_session, "receiver_audio"), Some(json!("dts_core")));
+
+    let parsed_core: Session = legacy_from(json!({ "receiver_audio": "dts_core" }));
+    assert_eq!(parsed_core.prefs.receiver_audio, ReceiverAudio::DtsCore);
+
+    let mut hbr_session = Session::default();
+    hbr_session.prefs.receiver_audio = ReceiverAudio::Hbr;
+    assert_eq!(legacy_key(&hbr_session, "receiver_audio"), Some(json!("hbr")));
+    assert_eq!(canonical_key(&hbr_session, "receiver_audio"), Some(json!("hbr")));
+    let parsed_hbr: Session = legacy_from(json!({ "receiver_audio": "hbr" }));
+    assert_eq!(parsed_hbr.prefs.receiver_audio, ReceiverAudio::Hbr);
+
+    for bad in [json!("both"), json!("future"), json!(null), json!(42), json!(false)] {
+        let parsed: Session = legacy_from(json!({ "receiver_audio": bad }));
+        assert_eq!(parsed.prefs.receiver_audio, ReceiverAudio::Off);
+        assert!(legacy_key(&parsed, "receiver_audio").is_none());
     }
 }

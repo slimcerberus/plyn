@@ -169,7 +169,7 @@ impl<'a> MetadataView<'a> {
         if !head.playing {
             return None;
         }
-        let m = marker_at(self.playing_markers(), head.pos_ns / 1_000_000)?;
+        let m = marker_at(self.playing_markers(), head.pos_ns? / 1_000_000)?;
         (!self.skipped(&m)).then_some(m)
     }
     pub fn synthesized_tail_marker(&self, head: Playhead, has_next: bool) -> Option<Marker> {
@@ -180,7 +180,7 @@ impl<'a> MetadataView<'a> {
             return None;
         }
         let dur_ms = head.dur_ns / 1_000_000;
-        let pos_ms = head.pos_ns / 1_000_000;
+        let pos_ms = head.pos_ns? / 1_000_000;
         tail_marker(pos_ms, dur_ms).filter(|m| !self.skipped(m))
     }
     pub fn alt_copies(&self, sid: plx_plex::plex::ServerId, rk: &str) -> &'a [AltCopy] {
@@ -193,15 +193,17 @@ impl<'a> MetadataView<'a> {
 
 /// The playhead facts [`MetadataView::active_marker`] and [`MetadataView::synthesized_tail_marker`]
 /// window the skip-segment and Up Next offers against. The data layer does not read the player: the
-/// caller samples `player::is_playing(ps)`, `player::playpos_ns()` and `player::duration_ns()` once
+/// caller samples `player::is_playing(ps)`, `player::observed_position_ns()` and `player::duration_ns()` once
 /// per frame (the HUD's `slot`) and passes them in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Playhead {
     /// The pipeline is presenting frames — not resolving, connecting, buffering or seeking
     /// (`player::is_playing`).
     pub playing: bool,
-    /// The playback position, nanoseconds (`player::playpos_ns`).
-    pub pos_ns: i64,
+    /// The playback position, nanoseconds (`player::observed_position_ns`); `None` until the player
+    /// has reported one. A resumed episode reports Playing before that, and reading the gap as 0
+    /// offered the intro it had been resumed past.
+    pub pos_ns: Option<i64>,
     /// The media duration, nanoseconds (`player::duration_ns`).
     pub dur_ns: i64,
 }
@@ -252,10 +254,12 @@ pub struct MetadataState {
     /// Segments the user has already skipped in THIS playback — see the retired `SKIPPED` static's
     /// doc.
     skipped: Vec<(MarkerKind, i64)>,
-    /// The item a playback was installed for since the loaded page was read. The page's stream list
-    /// (and the selection flags on it) describes the server BEFORE that playback, which can move
-    /// both — a subtitle downloaded mid-playback is installed and selected on the part — so
-    /// [`cached_playing`] refuses it for this item until a page read after the playback lands.
+    /// The item a playback has STARTED for since the loaded page was read (set by
+    /// `MetadataCmd::MarkPlayed` on engine confirmation, not by `install_playing`). The page's
+    /// stream list (and the selection flags on it) describes the server BEFORE that playback, which
+    /// can move both — a subtitle downloaded mid-playback is installed and selected on the part —
+    /// so [`cached_playing`] and [`preplay_source`] refuse it for this item until a page read
+    /// after the playback lands.
     played_since_load: Option<(plx_plex::plex::ServerId, String)>,
     /// **The one pre-play pick** ([`PreplayPick`]): what the viewer chose in the Audio & Subtitles
     /// panel for an item before it plays, one per file (`part_id`). The resolve snapshots it
@@ -1053,6 +1057,27 @@ impl Stream {
     /// but TrueHD and AC-4 compose the same way). "atmos" is the part that means Atmos.
     pub fn has_atmos(&self) -> bool {
         self.profile.to_ascii_lowercase().contains("atmos")
+    }
+
+    /// Whether this audio stream advertises a DTS-HD extension substream (DTS-HD MA, DTS-HD HRA,
+    /// or DTS:X) rather than core-only DTS (`dts`, `es`, `96/24`, `express`).
+    ///
+    /// Matches explicit HD codec ids (`dtshd`, `dtsma`) or exact lowercase profile tokens split on
+    /// whitespace, `+`, `-`, and `/` (`ma`, `hra`, `dts:x`, `dtsx`, `x`, `hd`) — never a bare
+    /// substring check (which would misclassify e.g. `"main"`). The demuxer still verifies the
+    /// EXSS syncword `0x64 0x58 0x20 0x25` on the packet bytes. See `docs/pms-api.md`.
+    pub fn has_dts_extension(&self) -> bool {
+        let codec = self.codec.to_ascii_lowercase();
+        if matches!(codec.as_str(), "dtshd" | "dtsma") {
+            return true;
+        }
+        if !matches!(codec.as_str(), "dts" | "dca") {
+            return false;
+        }
+        let profile = self.profile.to_ascii_lowercase();
+        profile
+            .split(|c: char| c.is_whitespace() || matches!(c, '+' | '-' | '/'))
+            .any(|tok| matches!(tok, "ma" | "hra" | "dts:x" | "dtsx" | "x" | "hd"))
     }
 }
 
@@ -2396,6 +2421,15 @@ pub fn set_playing_chapters_for_test(state: &mut MetadataState, chapters: Vec<Ch
     state.playing = Some(PlayingItem { chapters, ..PlayingItem::with_subs(Vec::new()) });
 }
 
+/// TEST-ONLY installer for the playing item's server duration (`PlayingItem::duration_ms`), what the HUD
+/// draws the bar against until the backend reports a duration of its own. Crate-global, so callers hold
+/// [`plx_base::testlock::serial`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_playing_duration_for_test(state: &mut MetadataState, duration_ms: Option<u64>) {
+    plx_base::testlock::assert_held("the playing store (set_playing_duration_for_test)");
+    state.playing = Some(PlayingItem { duration_ms, ..PlayingItem::with_subs(Vec::new()) });
+}
+
 /// A compact descriptor of the item currently *playing*, for the in-player Info card. Unlike
 /// `current()` (which stays on the detail page's show/movie), this always describes the playing
 /// **leaf**: an episode carries the show title + SxEy + episode name + its still; a movie carries the
@@ -3071,6 +3105,11 @@ pub struct PlayingItem {
 }
 
 impl PlayingItem {
+    /// [`duration_ms`](Self::duration_ms) in nanoseconds, `None` while unknown.
+    pub fn duration_ns(&self) -> Option<i64> {
+        i64::try_from(self.duration_ms?).ok()?.checked_mul(1_000_000)
+    }
+
     /// **Plan under the viewer's pre-play pick**: the one that is for this item's file, if any
     /// ([`PreplayPick::apply`], the only writer of `sub_choice`).
     pub fn apply_picks(&mut self, picks: &[PreplayPick], part_id: i64) {
@@ -3499,7 +3538,6 @@ fn append_playing_sub(state: &mut MetadataState, sid: plx_plex::plex::ServerId, 
 fn install_playing(state: &mut MetadataState, pt: Option<PlayingItem>) {
     state.skipped.clear(); // a different leaf's markers, so a fresh slate
     if let Some(pt) = &pt {
-        state.played_since_load = Some((pt.sid, pt.rk.clone()));
         plx_base::eventlog::log(&format!(
             "playing item: rk={} audio={} subs={} markers={} chapters={}",
             pt.rk,
@@ -3510,6 +3548,19 @@ fn install_playing(state: &mut MetadataState, pt: Option<PlayingItem>) {
         ));
     }
     state.playing = pt;
+}
+
+/// MAIN THREAD: record that a confirmed playback of `(sid, rk)` has started since the loaded page
+/// was read. Returns whether the marker changed.
+fn mark_played(state: &mut MetadataState, sid: plx_plex::plex::ServerId, rk: String) -> bool {
+    if rk.is_empty() {
+        return false;
+    }
+    if state.played_since_load.as_ref().is_some_and(|(s, r)| plx_plex::plex::same_item((*s, r), (sid, &rk))) {
+        return false;
+    }
+    state.played_since_load = Some((sid, rk));
+    true
 }
 
 // ---- list-position → demuxer-ordinal conversion --------------------------------------------
@@ -3558,253 +3609,8 @@ pub fn sub_render_ordinal(subs: &[Stream], i: usize) -> i32 {
         .count() as i32
 }
 
-// ---- language matching (moved from `route::plan`, §1) -------------------------------------
-// `route::plan`'s audio/subtitle preference ladder and `metadata::sub_layout`'s "yours"/"Other
-// languages" grouping both need to know whether two language tags name the same language, so
-// this lives in the data layer both sides already name rather than in either one's own module.
-
-/// ISO 639-1 / 639-2 bibliographic and terminology spellings from Debian iso-codes:
-/// https://salsa.debian.org/iso-codes-team/iso-codes/-/raw/main/data/iso_639-2.json
-/// (retrieved 2026-09-27). Plex preferences use 639-1; PMS commonly uses either 639-2 form.
-const LANG_SPELLINGS: &[&[&str]] = &[
-    &["aa", "aar"],
-    &["ab", "abk"],
-    &["af", "afr"],
-    &["ak", "aka"],
-    &["am", "amh"],
-    &["ar", "ara"],
-    &["an", "arg"],
-    &["as", "asm"],
-    &["av", "ava"],
-    &["ae", "ave"],
-    &["ay", "aym"],
-    &["az", "aze"],
-    &["ba", "bak"],
-    &["bm", "bam"],
-    &["be", "bel"],
-    &["bn", "ben"],
-    &["bi", "bis"],
-    &["bo", "bod", "tib"],
-    &["bs", "bos"],
-    &["br", "bre"],
-    &["bg", "bul"],
-    &["ca", "cat"],
-    &["cs", "ces", "cze"],
-    &["ch", "cha"],
-    &["ce", "che"],
-    &["cu", "chu"],
-    &["cv", "chv"],
-    &["kw", "cor"],
-    &["co", "cos"],
-    &["cr", "cre"],
-    &["cy", "cym", "wel"],
-    &["da", "dan"],
-    &["de", "deu", "ger"],
-    &["dv", "div"],
-    &["dz", "dzo"],
-    &["el", "ell", "gre"],
-    &["en", "eng"],
-    &["eo", "epo"],
-    &["et", "est"],
-    &["eu", "eus", "baq"],
-    &["ee", "ewe"],
-    &["fo", "fao"],
-    &["fa", "fas", "per"],
-    &["fj", "fij"],
-    &["fi", "fin"],
-    &["fr", "fra", "fre"],
-    &["fy", "fry"],
-    &["ff", "ful"],
-    &["gd", "gla"],
-    &["ga", "gle"],
-    &["gl", "glg"],
-    &["gv", "glv"],
-    &["gn", "grn"],
-    &["gu", "guj"],
-    &["ht", "hat"],
-    &["ha", "hau"],
-    &["he", "heb"],
-    &["hz", "her"],
-    &["hi", "hin"],
-    &["ho", "hmo"],
-    &["hr", "hrv", "scr"],
-    &["hu", "hun"],
-    &["hy", "hye", "arm"],
-    &["ig", "ibo"],
-    &["io", "ido"],
-    &["ii", "iii"],
-    &["iu", "iku"],
-    &["ie", "ile"],
-    &["ia", "ina"],
-    &["id", "ind"],
-    &["ik", "ipk"],
-    &["is", "isl", "ice"],
-    &["it", "ita"],
-    &["jv", "jav"],
-    &["ja", "jpn"],
-    &["kl", "kal"],
-    &["kn", "kan"],
-    &["ks", "kas"],
-    &["ka", "kat", "geo"],
-    &["kr", "kau"],
-    &["kk", "kaz"],
-    &["km", "khm"],
-    &["ki", "kik"],
-    &["rw", "kin"],
-    &["ky", "kir"],
-    &["kv", "kom"],
-    &["kg", "kon"],
-    &["ko", "kor"],
-    &["kj", "kua"],
-    &["ku", "kur"],
-    &["lo", "lao"],
-    &["la", "lat"],
-    &["lv", "lav"],
-    &["li", "lim"],
-    &["ln", "lin"],
-    &["lt", "lit"],
-    &["lb", "ltz"],
-    &["lu", "lub"],
-    &["lg", "lug"],
-    &["mh", "mah"],
-    &["ml", "mal"],
-    &["mr", "mar"],
-    &["mk", "mkd", "mac"],
-    &["mg", "mlg"],
-    &["mt", "mlt"],
-    &["mn", "mon"],
-    &["mi", "mri", "mao"],
-    &["ms", "msa", "may"],
-    &["my", "mya", "bur"],
-    &["na", "nau"],
-    &["nv", "nav"],
-    &["nr", "nbl"],
-    &["nd", "nde"],
-    &["ng", "ndo"],
-    &["ne", "nep"],
-    &["nl", "nld", "dut"],
-    &["nn", "nno"],
-    &["nb", "nob"],
-    &["no", "nor", "nb", "nob"],
-    &["ny", "nya"],
-    &["oc", "oci"],
-    &["oj", "oji"],
-    &["or", "ori"],
-    &["om", "orm"],
-    &["os", "oss"],
-    &["pa", "pan"],
-    &["pi", "pli"],
-    &["pl", "pol"],
-    &["pt", "por"],
-    &["ps", "pus"],
-    &["qu", "que"],
-    &["rm", "roh"],
-    &["ro", "ron", "rum"],
-    &["rn", "run"],
-    &["ru", "rus"],
-    &["sg", "sag"],
-    &["sa", "san"],
-    &["si", "sin"],
-    &["sk", "slk", "slo"],
-    &["sl", "slv"],
-    &["se", "sme"],
-    &["sm", "smo"],
-    &["sn", "sna"],
-    &["sd", "snd"],
-    &["so", "som"],
-    &["st", "sot"],
-    &["es", "spa"],
-    &["sq", "sqi", "alb"],
-    &["sc", "srd"],
-    &["sr", "srp"],
-    &["ss", "ssw"],
-    &["su", "sun"],
-    &["sw", "swa"],
-    &["sv", "swe"],
-    &["ty", "tah"],
-    &["ta", "tam"],
-    &["tt", "tat"],
-    &["te", "tel"],
-    &["tg", "tgk"],
-    &["tl", "tgl"],
-    &["th", "tha"],
-    &["ti", "tir"],
-    &["to", "ton"],
-    &["tn", "tsn"],
-    &["ts", "tso"],
-    &["tk", "tuk"],
-    &["tr", "tur"],
-    &["tw", "twi"],
-    &["ug", "uig"],
-    &["uk", "ukr"],
-    &["ur", "urd"],
-    &["uz", "uzb"],
-    &["ve", "ven"],
-    &["vi", "vie"],
-    &["vo", "vol"],
-    &["wa", "wln"],
-    &["wo", "wol"],
-    &["xh", "xho"],
-    &["yi", "yid"],
-    &["yo", "yor"],
-    &["za", "zha"],
-    &["zh", "zho", "chi"],
-    &["zu", "zul"],
-];
-
-/// The ISO 639-1 (TWO-letter) spelling of a tag's language, read from the same rows
-/// [`lang_key`] folds by, or `None` when the language has no two-letter code.
-///
-/// **Not [`lang_key`].** That key is the LEXICOGRAPHICALLY smallest spelling of a row — Dutch's
-/// `["nl", "nld", "dut"]` keys to `"dut"` — chosen so grouping is stable, never as a wire format.
-/// The subtitle search needs this one: PMS answers a 3-letter `language` with an HTTP 500
-/// (`docs/pms-api.md` §8), so the code it is sent must be the two-letter spelling.
-pub fn two_letter_code(tag: &str) -> Option<String> {
-    let primary = tag.trim().split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
-    if primary.len() == 2 && primary.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Some(primary);
-    }
-    LANG_SPELLINGS
-        .iter()
-        .filter(|spellings| spellings.contains(&primary.as_str()))
-        .flat_map(|spellings| spellings.iter().copied())
-        .find(|spelling| spelling.len() == 2)
-        .map(str::to_string)
-}
-
-/// **The one canonical spelling of a language tag's LANGUAGE**, the key [`lang_matches`] compares
-/// by: the primary subtag, lower-cased, folded onto the first spelling of its [`LANG_SPELLINGS`]
-/// row(s) when it has one (`"fr-CA"`, `"fre"` and `"fra"` all answer `"fr"`), or itself when it
-/// has none. `None` for an empty tag, which names no language and so matches nothing. A caller that
-/// groups many tracks computes this ONCE per track and buckets by it, rather than asking
-/// `lang_matches` pairwise.
-pub fn lang_key(tag: &str) -> Option<std::borrow::Cow<'static, str>> {
-    let primary = tag.trim().split(['-', '_']).next().unwrap_or("").to_ascii_lowercase();
-    if primary.is_empty() {
-        return None;
-    }
-    // The smallest spelling over EVERY row that lists it, not the first row's head: Norwegian is
-    // listed both as `nb`/`nob` and as `no`/`nor`/`nb`/`nob`, and all four must share one key.
-    let canonical = LANG_SPELLINGS
-        .iter()
-        .filter(|spellings| spellings.contains(&primary.as_str()))
-        .flat_map(|spellings| spellings.iter().copied())
-        .min();
-    Some(match canonical {
-        Some(spelling) => std::borrow::Cow::Borrowed(spelling),
-        None => std::borrow::Cow::Owned(primary),
-    })
-}
-
-/// Do two language tags name the same language? Either side may be a Plex preference
-/// (`"hu-HU"`, `"pt-BR"`) or a stream's ISO-639-2 `languageCode` (`"hun"`, `"ger"`/`"deu"`), so the
-/// same test serves a preference against a stream AND a picked stream against its siblings (a
-/// `fre` pick and a `fra` sibling are one language). Only the primary subtag counts — a stream
-/// says "Portuguese", never "Brazilian". An empty tag matches nothing. Same [`lang_key`] = same
-/// language.
-pub fn lang_matches(a: &str, b: &str) -> bool {
-    matches!((lang_key(a), lang_key(b)), (Some(a), Some(b)) if a == b)
-}
+// ---- language matching (moved to `plx_playback_contract::tracks`) --------------------------
+pub use plx_playback_contract::tracks::{LANG_SPELLINGS, lang_key, lang_matches, two_letter_code};
 
 #[cfg(test)]
 mod same_subtitle_tests {
@@ -4800,6 +4606,7 @@ pub fn run_with_keys(state: &mut MetadataState, adapter: &std::sync::Arc<Metadat
         MetadataCmd::AppendPlayingSub { sid, rk, stream } => append_playing_sub(state, sid, &rk, stream),
         MetadataCmd::PatchTracks { sid, rk, pick } => pick_step(state, PickEvent::Chose { sid, rk: &rk, pick }),
         MetadataCmd::SpendPick { sid, rk, part_id } => pick_step(state, PickEvent::Started { sid, rk: &rk, part_id }),
+        MetadataCmd::MarkPlayed { sid, rk } => mark_played(state, sid, rk),
         MetadataCmd::MarkSkipped(m) => {
             mark_skipped(state, m);
             true
@@ -6729,7 +6536,7 @@ mod marker_tests {
         let dur_ms = 22 * 60 * 1_000;
         let head = Playhead {
             playing: true,
-            pos_ns: (dur_ms - TAIL_WINDOW_MS + 1) * 1_000_000,
+            pos_ns: Some((dur_ms - TAIL_WINDOW_MS + 1) * 1_000_000),
             dur_ns: dur_ms * 1_000_000,
         };
         let marker = view(&state, &adapter)
@@ -6755,7 +6562,7 @@ mod marker_tests {
         });
         let head = |pos_ms: i64| Playhead {
             playing: true,
-            pos_ns: pos_ms * 1_000_000,
+            pos_ns: Some(pos_ms * 1_000_000),
             dur_ns: 3_200_000 * 1_000_000,
         };
         mark_skipped(&mut state, intro);
@@ -6766,6 +6573,21 @@ mod marker_tests {
             Some(MarkerKind::Credits),
             "BACK dismissed the intro segment, not every offer in the episode"
         );
+    }
+
+    /// A resumed episode is Playing before the player has reported a position; that gap must not
+    /// read as position 0 and offer the intro the viewer has been resumed past.
+    #[test]
+    fn an_unreported_position_offers_no_marker() {
+        let adapter = MetadataAdapter::default();
+        let mut state = MetadataState::default();
+        let intro = Marker { kind: MarkerKind::Intro, start_ms: 0, end_ms: 90_000, final_seg: false };
+        state.playing = Some(PlayingItem { markers: vec![intro], ..PlayingItem::with_subs(Vec::new()) });
+        let v = view(&state, &adapter);
+        let head = |pos_ns| Playhead { playing: true, pos_ns, dur_ns: 1_600_000_000_000 };
+        assert!(v.active_marker(head(None)).is_none());
+        assert!(v.synthesized_tail_marker(head(None), true).is_none());
+        assert_eq!(v.active_marker(head(Some(0))), Some(intro), "a reported 0 is still the intro");
     }
 }
 
@@ -7501,6 +7323,51 @@ mod alt_runtime_tests {
         }
         for k in ["show", "season", "artist", "album", "collection"] {
             assert!(!has_runtime(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn dts_extension_matches_exact_hd_profile_tokens_only() {
+        let stream = |codec: &str, profile: &str| Stream {
+            codec: codec.into(),
+            profile: profile.into(),
+            ..Stream::default()
+        };
+        for (codec, profile) in [
+            ("dca", "ma"),
+            ("dca", "MA"),
+            ("dca", "hra"),
+            ("dca", "ma + dts:x"),
+            ("dca", "x"),
+            ("dts", "dts-hd ma"),
+            ("dts", "dts-hd hra"),
+            ("dts", "dts-hd ma + dts:x"),
+            ("dts", "dts-hd ma + dts:x imax"),
+            ("dca", "dtsx"),
+            ("dtshd", ""),
+            ("dtsma", ""),
+        ] {
+            assert!(
+                stream(codec, profile).has_dts_extension(),
+                "({codec:?}, {profile:?}) should have DTS-HD extension"
+            );
+        }
+        for (codec, profile) in [
+            ("dca", ""),
+            ("dca", "dts"),
+            ("dca", "es"),
+            ("dca", "dts-es"),
+            ("dca", "96/24"),
+            ("dca", "dts 96/24"),
+            ("dca", "dts express"),
+            ("dca", "main"),
+            ("ac3", "ma"),
+            ("truehd", "ma"),
+        ] {
+            assert!(
+                !stream(codec, profile).has_dts_extension(),
+                "({codec:?}, {profile:?}) must not claim a DTS-HD extension"
+            );
         }
     }
 }

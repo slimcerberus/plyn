@@ -59,16 +59,19 @@ fn expired_uri_landing_retires_its_unstarted_logical_resource_once() {
         playing: Some(playing),
         sess: "expired-uri-resource".to_owned(), ..Default::default() };
     assert!(begin_playback_request().is_some());
-    PLAY_GEN.store(41, Ordering::SeqCst);
-    PLAY_BUSY.store(true, Ordering::SeqCst);
-    *PLAY_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(PlayLanding {
-        gen: 41, trace_generation: 0, contract_revision: desired_contract_revision(),
-        candidate_purpose: CandidatePurpose::NewCandidate, plan, rk: "rk-v".to_owned() });
+    let _ = seed_play_landing_for_test(
+        0,
+        desired_contract_revision(),
+        CandidatePurpose::NewCandidate,
+        plan,
+        "rk-v".to_owned(),
+    );
     assert!(pump_play(&mut ps, &mut plx_data::stores::metadata::MetadataStore::default()).is_none());
     scrobble_stop(&mut ps, None, None);
     drain_scrobble();
     let requests = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("expired resource stop");
     server.join().unwrap();
+    assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
     assert_eq!(requests.len(), 1);
     assert!(requests[0].contains("/video/:/transcode/universal/stop?")
         && requests[0].contains("session=expired-uri-resource"), "{requests:?}");
@@ -442,15 +445,11 @@ fn quality_changed_during_resolve_cannot_land_the_old_contract() {
     reset_player_control_for_test(&ps);
     begin_playback_request().expect("request admission");
     let old_contract = desired_contract_revision();
-    let gen = 41;
-    PLAY_GEN.store(gen, Ordering::SeqCst);
-    PLAY_BUSY.store(true, Ordering::SeqCst);
-    *PLAY_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(PlayLanding {
-        gen,
-        trace_generation: 7,
-        contract_revision: old_contract,
-        candidate_purpose: CandidatePurpose::NewCandidate,
-        plan: Plan {
+    let _ = seed_play_landing_for_test(
+        7,
+        old_contract,
+        CandidatePurpose::NewCandidate,
+        Plan {
             url: "https://example.invalid/old-contract.mkv".into(),
             contract: plx_plex::plex::EncodeContract {
                 delivery: plx_plex::plex::TranscodeDelivery::FixedHls {
@@ -461,8 +460,8 @@ fn quality_changed_during_resolve_cannot_land_the_old_contract() {
             },
             ..Default::default()
         },
-        rk: "rk-old-contract".into(),
-    });
+        "rk-old-contract".into(),
+    );
 
     // This is the reducer half of a quality edit after ResolveEnv was snapshotted.
     begin_user_contract_boundary();
@@ -473,7 +472,7 @@ fn quality_changed_during_resolve_cannot_land_the_old_contract() {
     );
     assert_ne!(cur_ceiling(&ps), Some(crate::abr::Rung::P480.ceiling()));
 
-    PLAY_BUSY.store(false, Ordering::SeqCst);
+    set_resolving_for_test(false);
     reset_player_control_for_test(&ps);
     reset_session(&mut ps);
 }
@@ -1079,7 +1078,7 @@ fn audio_change_invalidates_a_pending_original_recovery() {
     );
     request_user_route_intent(&ps, UserRouteIntent::RecoverOriginal(RecoveryCause::ManualOriginal));
 
-    commit_audio_selection(&mut ps, CarriedAudio { sid: 99, ordinal: 1, codec: "aac".into(), channels: 2, can_normalize_loudness: false, immersive: false, sample_rate: 0, bit_depth: 0 });
+    commit_audio_selection(&mut ps, CarriedAudio { sid: 99, ordinal: 1, codec: "aac".into(), channels: 2, can_normalize_loudness: false, immersive: false, sample_rate: 0, bit_depth: 0, dts_extension: false });
 
     assert!(ps.auto_original.is_none());
     let action = claim_route_action().expect("the new audio track needs HLS retranscode");
@@ -1339,11 +1338,45 @@ fn a_same_id_route_change_invalidates_the_outgoing_worker() {
 
 #[test]
 fn a_resume_intent_belongs_to_exactly_one_resolve_generation() {
-    let mut pending = Some((41, 3_600_000_000_000));
-    assert_eq!(take_resume_for(&mut pending, 40), 0);
-    assert_eq!(pending, Some((41, 3_600_000_000_000)));
-    assert_eq!(take_resume_for(&mut pending, 41), 3_600_000_000_000);
-    assert_eq!(pending, None);
+    use super::super::resolve_mailbox::{MailboxFx, MailboxInput, PlayLanding, ResolveMailbox};
+    let mut m = ResolveMailbox::new();
+    let fx = m.step(MailboxInput::BeginResolve {
+        is_preview: false,
+        resume_ns: Some(3_600_000_000_000),
+    });
+    let [MailboxFx::Accepted { gen: g1, .. }] = fx.as_slice() else {
+        panic!("expected Accepted")
+    };
+    let fx2 = m.step(MailboxInput::BeginResolve {
+        is_preview: false,
+        resume_ns: None,
+    });
+    let [MailboxFx::Accepted { gen: g2, .. }] = fx2.as_slice() else {
+        panic!("expected Accepted")
+    };
+    assert_ne!(g1, g2);
+    assert!(!m.has_resume());
+    assert!(matches!(
+        m.step(MailboxInput::ArmResume { resume_ns: 3_600_000_000_000 }).as_slice(),
+        [MailboxFx::ResumeArmed(true)]
+    ));
+    assert!(m.has_resume());
+    m.step(MailboxInput::Publish {
+        landing: PlayLanding {
+            gen: *g2,
+            trace_generation: 0,
+            contract_revision: 1,
+            candidate_purpose: CandidatePurpose::NewCandidate,
+            plan: Plan::default(),
+            rk: "rk".into(),
+        },
+    });
+    let delivered = m.step(MailboxInput::TakeLanding);
+    assert!(matches!(
+        delivered.as_slice(),
+        [MailboxFx::DeliverLanding { resume_ns: 3_600_000_000_000, .. }]
+    ));
+    assert!(!m.has_resume());
 }
 
 #[test]
@@ -1396,38 +1429,38 @@ fn abandoned_resolves_retire_the_streaming_resources_they_created() {
         "stale-resolve-client",
     );
 
-    PLAY_GEN.store(2, Ordering::SeqCst);
-    *PLAY_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(PlayLanding {
-        gen: 1,
-        trace_generation: 1,
-        contract_revision: desired_contract_revision(),
-        candidate_purpose: CandidatePurpose::NewCandidate,
-        plan: Plan {
+    set_resolving_for_test(true);
+    let stale_gen = resolve_gen();
+    set_resolving_for_test(true);
+    publish_stale_landing_for_test(
+        stale_gen,
+        1,
+        desired_contract_revision(),
+        CandidatePurpose::NewCandidate,
+        Plan {
             sid,
             sess: "abandoned-logical-resource".into(),
             url: "https://example.invalid/source.mkv".into(),
             ..Default::default()
         },
-        rk: "abandoned-rk".into(),
-    });
+        "abandoned-rk".into(),
+    );
 
     assert!(pump_play(&mut ps, &mut plx_data::stores::metadata::MetadataStore::default()).is_none(),
         "the superseded plan may not be installed");
 
-    PLAY_GEN.store(3, Ordering::SeqCst);
-    *PLAY_SLOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(PlayLanding {
-        gen: 3,
-        trace_generation: 2,
-        contract_revision: desired_contract_revision(),
-        candidate_purpose: CandidatePurpose::NewCandidate,
-        plan: Plan {
+    let _ = seed_play_landing_for_test(
+        2,
+        desired_contract_revision(),
+        CandidatePurpose::NewCandidate,
+        Plan {
             sid,
             sess: "refused-logical-resource".into(),
             verdict: Some(PlayVerdict::Server("server refused this route".into(), DecisionCodes::default())),
             ..Default::default()
         },
-        rk: "refused-rk".into(),
-    });
+        "refused-rk".into(),
+    );
     assert!(pump_play(&mut ps, &mut plx_data::stores::metadata::MetadataStore::default()).is_none(), "a refusal has no playable URL");
     assert!(
         play_refused(&ps),
@@ -1436,6 +1469,7 @@ fn abandoned_resolves_retire_the_streaming_resources_they_created() {
 
     let requests = rx.recv().expect("cleanup observations");
     server.join().unwrap();
+    assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
     assert_eq!(
         requests.len(),
         2,
@@ -3174,10 +3208,9 @@ fn forced_resolve_on_a_learned_dts_refusal_with(
         "sanity: the boot value feeds DTS 5.1 under Force Direct Play before the row"
     );
     let dts6 = plx_os::devcaps::Facet::Audio { codec: "dca".into(), channels: 6 };
-    assert!(plx_plex::plex::session::record_named_refusal(&dts6), "the write is queued");
-    plx_base::storage_worker::drain_for_test();
-    assert_eq!(plx_plex::plex::session::peek().native_audio_refused().len(), 1, "the row is stored");
-    let start = plx_os::devcaps::start_caps(&plx_plex::plex::session::peek().applied_refusals());
+    assert!(plx_plex::plex::session::record_named_refusal(&dts6), "the refusal is recorded");
+    assert_eq!(plx_plex::plex::session::learned_audio_refusals().len(), 1, "the row is recorded");
+    let start = plx_os::devcaps::start_caps(&plx_plex::plex::session::applied_audio_refusals());
     cold_audio_resolve_held(
         &ps,
         name,
@@ -3483,9 +3516,8 @@ fn the_facts_row_reads_the_start_value() {
     assert_eq!(playback_preview(&detail), Some(Preview::DirectPlay), "sanity: the set decodes DTS 5.1 and no row says otherwise");
 
     let dts6 = plx_os::devcaps::Facet::Audio { codec: "dca".into(), channels: 6 };
-    assert!(plx_plex::plex::session::record_named_refusal(&dts6), "the write is queued");
-    plx_base::storage_worker::drain_for_test();
-    assert_eq!(plx_plex::plex::session::peek().native_audio_refused().len(), 1, "the row is stored");
+    assert!(plx_plex::plex::session::record_named_refusal(&dts6), "the refusal is recorded");
+    assert_eq!(plx_plex::plex::session::learned_audio_refusals().len(), 1, "the row is recorded");
     assert_ne!(
         playback_preview(&detail),
         Some(Preview::DirectPlay),

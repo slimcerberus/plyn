@@ -936,6 +936,8 @@ pub(crate) unsafe fn construct(
     #[cfg(feature = "devtriggers")]
     crate::dev::scenarios::toast_probe::arm_at_boot();
     #[cfg(feature = "devtriggers")]
+    crate::dev::scenarios::updater_probe::arm_at_boot();
+    #[cfg(feature = "devtriggers")]
     crate::dev::scenarios::arm_hud_text_metrics();
     // dev: /tmp/plxnative-clockfact=nokey|keychanged|engaged[:<year>] — plants a wrong-clock fact
     // (`net::keypin`) so the Home/Library read-out and the toast can be looked at with no
@@ -1388,7 +1390,10 @@ pub(crate) unsafe fn construct(
     // deferred press's liveness beat, and nothing else since phase 12).
     let modal_repeat = RepeatGate::IDLE;
     let marker_tried = false; // dev: the /tmp/plxnative-marker jump has been resolved
-    let player = plx_media::player::machine::Player::new();
+    let mut player = plx_media::player::machine::Player::new();
+    if !plx_os::tv::native_video::repair_supported() {
+        player.repair = plx_media::player::machine::RepairAttempt::unavailable();
+    }
     // The token stops being an argument here and becomes a field. `PlayerAdapter::new` CONSUMES
     // it, so the adapter is the only thing in the process that holds one, and a `&mut` to it is
     // what every native-session call now asks for. See `player::adapter`.
@@ -1552,6 +1557,7 @@ pub(crate) unsafe fn construct(
     let hud = super::run::boot_hud(&mut bridge, controlled);
     // End the bootstrap capability before moving its physical owners into App.
     drop(bridge);
+    let extension = super::take_pending_extension();
     let mut app = App {
         home_one_poster,
         platform,
@@ -1579,6 +1585,10 @@ pub(crate) unsafe fn construct(
         repause_at,
         decoder_parked: false,
         foreground_retry: None,
+        extension,
+        pending_ext_actions: Vec::new(),
+        pending_extension_play: None,
+        extension_resume_pending: false,
 
         last_route_reported,
         ptr,
@@ -1734,6 +1744,9 @@ pub(crate) unsafe fn construct(
     // the event log says whether this boot's person and Watchlist reads reach a stand-in, the real
     // provider, or nothing, before any request is made.
     plx_plex::plex::account::announce_discover();
+    if !controlled {
+        app.extension.on_boot(app.platform.services());
+    }
     if controlled {
         let initial = app.snapshot_init().expect("controlled constructor retains initial inputs");
         initial.validate().map_err(|reason| { log(&format!("rec: REFUSED — {reason}")); Exit::refused(1) })?;

@@ -78,9 +78,56 @@ pub struct DolbyHdrInfo {
     pub encryption_type: &'static str,
 }
 
+/// Receiver passthrough plan decided once by `route::receiver` and executed by `play-feed`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ReceiverAudioPlan {
+    /// Normal pipeline playback (hardware decode or app PCM decode).
+    #[default]
+    Standard,
+    /// Wrap the 48 kHz DTS core into IEC 61937 type-I/II/III bursts inside a 48 kHz S16 stereo PCM Load.
+    DtsCore { output: String },
+    /// Pack DTS-HD MA / HRA / DTS:X into IEC 61937 Type IV HBR carrier chunks over eARC.
+    HbrDts { output: String },
+    /// Pack TrueHD / Atmos into MAT IEC 61937 Type 22 HBR carrier chunks over eARC.
+    HbrTrueHd { output: String },
+}
+
+impl ReceiverAudioPlan {
+    pub fn is_passthrough(&self) -> bool {
+        !matches!(self, Self::Standard)
+    }
+
+    pub fn is_dts_core(&self) -> bool {
+        matches!(self, Self::DtsCore { .. })
+    }
+
+    pub fn declares_hbr_carrier(&self) -> bool {
+        matches!(self, Self::HbrDts { .. } | Self::HbrTrueHd { .. })
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::DtsCore { .. } => "dts_core",
+            Self::HbrDts { .. } => "hbr_dts",
+            Self::HbrTrueHd { .. } => "hbr_truehd",
+        }
+    }
+}
+
+/// Typed refusal when arming high-bitrate eARC passthrough on the native Load thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HbrArmError {
+    /// `KADP_AUDIO_FeedRenderer` interposer did not resolve `libkadaptor.so`.
+    SeamUnavailable,
+    /// `/dev/earc_route` validation or lease open/write failed.
+    LeaseRefused(String),
+}
+
 /// Facts frozen by the common route adapter before native Load construction.
 pub struct PayloadFacts {
     pub pcm: Option<Result<PcmFormat, String>>,
+    pub receiver: ReceiverAudioPlan,
     pub max_raster: (u16, u16),
     pub fps: f64,
     pub dv: Option<DolbyHdrInfo>,
@@ -182,6 +229,7 @@ pub struct OpenStream {
     pub video_codec: String,
     pub audio_codec: String,
     pub pcm_is_lossy: bool,
+    pub receiver: ReceiverAudioPlan,
     pub audio_channels: i64,
     pub feed_payload: PayloadFacts,
     pub payload_options: PayloadOptions,
@@ -831,6 +879,7 @@ pub enum FeedCommand {
     /// a node it can take out): the Dolby Vision guard never acts again for this Engine and the held
     /// landing feeds.
     DvStandDown,
+    ViewerHoldsStartup,
 }
 
 // ---------------------------------------------------------------------------------------------

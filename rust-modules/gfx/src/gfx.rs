@@ -250,12 +250,49 @@ macro_rules! glsl_rclip {
     };
 }
 
+/// The CIRCULAR-CUTOUT variant of a fragment source: the same file behind `#define PLX_RCUT` with
+/// `shaders/rcut.glsl` in front of it. Bound only while [`rcut_set`] holds a cutout (`dither.glsl`
+/// cost rule 1: every plain program stays byte-identical).
+macro_rules! glsl_rcut {
+    ($file:literal) => {
+        unsafe {
+            ::std::ffi::CStr::from_bytes_with_nul_unchecked(
+                concat!("#define PLX_RCUT\n", include_str!("shaders/rcut.glsl"), include_str!($file), "\0").as_bytes(),
+            )
+        }
+    };
+    ($file:literal, dither) => {
+        unsafe {
+            ::std::ffi::CStr::from_bytes_with_nul_unchecked(
+                concat!("#define PLX_RCUT\n", include_str!("shaders/dither.glsl"), include_str!("shaders/rcut.glsl"), include_str!($file), "\0").as_bytes(),
+            )
+        }
+    };
+    ($file:literal, $extra:literal) => {
+        unsafe {
+            ::std::ffi::CStr::from_bytes_with_nul_unchecked(
+                concat!("#define PLX_RCUT\n", $extra, include_str!("shaders/rcut.glsl"), include_str!($file), "\0").as_bytes(),
+            )
+        }
+    };
+}
+
 const VS_SRC: &CStr = glsl!("shaders/vs_src.vert");
 const FS_SRC: &CStr = glsl!("shaders/fs_src.frag");
 /// The rect program under a rounded clip ([`RECT_RC`]): `vs_src.vert` handing the fragment its
 /// authored px, and `fs_src.frag` writing every fragment through `rclip_out`.
 const VS_SRC_RC: &CStr = glsl!("shaders/vs_src.vert", "#define PLX_RCLIP\n");
 const FS_SRC_RC: &CStr = glsl_rclip!("shaders/fs_src.frag");
+/// Circular-cutout variants for the profile chip's notice-dot cutout.
+const VS_SRC_RCUT: &CStr = glsl!("shaders/vs_src.vert", "#define PLX_RCUT\n");
+const FS_SRC_RCUT: &CStr = glsl_rcut!("shaders/fs_src.frag");
+const FS_SHADOW_RCUT: &CStr = glsl_rcut!("shaders/fs_shadow.frag");
+const VS_IMG_RCUT: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_RCUT\n");
+const FS_IMG_RCUT: &CStr = glsl_rcut!("shaders/fs_img.frag");
+const VS_FOCUS_RCUT: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_FOCUS\n#define PLX_RCUT\n");
+const FS_FOCUS_RCUT: &CStr = glsl_rcut!("shaders/fs_img.frag", "#define PLX_FOCUS\n");
+const VS_IMG_DITHERED_RCUT: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_DITHER_NC\n#define PLX_RCUT\n");
+const FS_GLASS_RCUT: &CStr = glsl_rcut!("shaders/fs_glass.frag", dither);
 const FS_AMBIENT: &CStr = glsl_dithered!("shaders/fs_ambient.frag");
 const FS_AMBIENT_PLAIN: &CStr = glsl_undithered!("shaders/fs_ambient.frag");
 const VS_AMBIENT: &CStr = glsl!("shaders/vs_ambient.vert");
@@ -289,6 +326,7 @@ const FS_FIELD: &CStr = glsl_dithered!("shaders/fs_field.frag");
 const FS_FIELD_PANEL: &CStr = glsl_dithered!("shaders/fs_field_panel.frag");
 const VS_STILL: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_STILL_GROUND\n");
 const FS_STILL: &CStr = glsl_lean!("shaders/fs_img.frag", "#define PLX_STILL_GROUND\n");
+const VS_ROTATED: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_ROTATED\n");
 /// The FOCUSED-tile specialization: the lit-glass edge + risen shadow, in their own program rather
 /// than a branch every plain IPROG draw paid for (when this was measured, that was every resting
 /// card, glyph, blur reduction, `field_kick` and `FrameCache` quad; the square-cornered ones among
@@ -324,6 +362,11 @@ const FS_BLUR: &CStr = glsl!("shaders/fs_blur.frag");
 const FS_GLASS: &CStr = glsl_dithered!("shaders/fs_glass.frag");
 /// [`FS_GLASS`] behind `PLX_FROST`: the glass a menu's frosted body is drawn with ([`GLASS_FROST`]).
 const FS_GLASS_FROST: &CStr = glsl_dithered_frost!("shaders/fs_glass.frag");
+/// Lean settled-frost glass composite (`GLASS_FROST_SETTLED`): `FS_GLASS_FROST` without morph join,
+/// 5-tap deep blur, wash delta, clear face or specular `pow`, avoiding Midgard register spilling.
+const FS_GLASS_SETTLED: &CStr = glsl_dithered!("shaders/fs_glass_settled.frag");
+/// Plain texture + affine gloss for a split focused card's interior (`FOCUS_INTERIOR`), on `VS_FOCUS`.
+const FS_TEX_GLOSS: &CStr = glsl!("shaders/fs_tex_gloss.frag");
 /// The frost's BODY BAKE ([`FrostBake`]): the retained blur dimmed and capped once, at 1/8 resolution.
 const FS_FROST_BAKE: &CStr = glsl!("shaders/fs_frost_bake.frag");
 const FS_FLAT: &CStr = glsl!("shaders/fs_flat.frag");
@@ -651,6 +694,60 @@ unsafe fn rclip_upload(rc: c_int, rr: c_int, seen: *mut u32) {
     *seen = RCLIP_GEN;
 }
 
+/// A circular cutout in authored px (`shaders/rcut.glsl`): removes alpha inside `(cx, cy, radius)`
+/// weighted by `strength` (`1.0` = full transparent hole, `0.0` = untouched), revealing whatever
+/// lies underneath the layer without painting a dark ring over it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RCut {
+    pub cx: f32,
+    pub cy: f32,
+    pub radius: f32,
+    pub strength: f32,
+}
+
+static mut LIVE_RCUT: Option<RCut> = None;
+static mut RCUT_GEN: u32 = 0;
+
+/// **The one writer of the live circular cutout.** Saved/cleared/restored across [`RegionTarget`],
+/// and cleared on `DirectPass` entry/drop (not restored across `DirectPass`). Precedence when
+/// variants overlap: `rcut` takes precedence over `rclip` in `rect_program()`, and `frost` takes
+/// precedence over `rcut` in `glass_program()` / `draw_glass_frozen()`. Callers should not combine
+/// a live circular cutout with a simultaneous rounded clip or frosted glass pass.
+pub fn rcut_set(c: Option<RCut>) {
+    // SAFETY: render thread only, like every static in this file.
+    let next = c.filter(|cut| cut.radius > 0.0 && cut.strength > 0.004);
+    unsafe {
+        if LIVE_RCUT != next {
+            LIVE_RCUT = next;
+            RCUT_GEN = RCUT_GEN.wrapping_add(1);
+        }
+    }
+}
+
+/// The circular cutout in force, if any.
+#[inline]
+pub fn rcut() -> Option<RCut> {
+    // SAFETY: as `rcut_set`; copied by value.
+    unsafe { LIVE_RCUT }
+}
+
+/// `shaders/rcut.glsl`'s `rcut_cover` on the CPU: 0 inside (at `strength = 1`), 0.5 on edge, 1 out.
+pub fn rcut_cover(p: [f32; 2], c: RCut) -> f32 {
+    let d = ((p[0] - c.cx).powi(2) + (p[1] - c.cy).powi(2)).sqrt() - c.radius;
+    1.0 - c.strength.clamp(0.0, 1.0) * (1.0 - (d + 0.5).clamp(0.0, 1.0))
+}
+
+#[inline]
+unsafe fn rcut_upload(loc: c_int, seen: *mut u32) {
+    if loc < 0 || *seen == RCUT_GEN {
+        return;
+    }
+    if let Some(c) = rcut() {
+        glUniform4f(loc, c.cx, c.cy, c.radius, c.strength.clamp(0.0, 1.0));
+    }
+    *seen = RCUT_GEN;
+}
+
 /// The clear colour the GL context holds, as the last [`set_clear_color`] left it (GL's initial
 /// transparent black before any). There is no getter bound for it, and the `glClear`s that set no
 /// colour of their own (the blur chain's tiler hints) read whatever is held, so a draw that clears
@@ -955,12 +1052,22 @@ static mut RECT_UNIFORMS: RectUniforms = RectUniforms::NONE;
 static mut RECT_RC: Option<(c_uint, RectUniforms)> = None;
 /// The generation of [`RCLIP_GEN`] the masked rect program was last sent ([`rclip_upload`]).
 static mut RECT_RC_SEEN: u32 = u32::MAX;
+/// The rect program under a CIRCULAR CUTOUT ([`VS_SRC_RCUT`] / [`FS_SRC_RCUT`]).
+static mut RECT_RCUT: Option<(c_uint, RectUniforms, c_int)> = None;
+static mut RECT_RCUT_SEEN: u32 = u32::MAX;
 
-/// **The rect program for this draw, bound, with its uniform locations**: the masked variant while a
-/// rounded clip is live (and linked), else the plain program. The ONLY way a draw obtains the rect
-/// program's locations. Under a clip it also sends the clip's two uniforms when they changed.
+/// **The rect program for this draw, bound, with its uniform locations**: the cutout variant while
+/// a circular cutout is live, the masked variant while a rounded clip is live, else the plain
+/// program.
 #[inline]
 unsafe fn rect_program() -> RectUniforms {
+    if rcut().is_some() {
+        if let Some((program, u, cut_loc)) = std::ptr::addr_of!(RECT_RCUT).read() {
+            use_prog(program);
+            rcut_upload(cut_loc, std::ptr::addr_of_mut!(RECT_RCUT_SEEN));
+            return u;
+        }
+    }
     if rclip().is_some() {
         if let Some((program, u)) = std::ptr::addr_of!(RECT_RC).read() {
             use_prog(program);
@@ -972,12 +1079,13 @@ unsafe fn rect_program() -> RectUniforms {
     std::ptr::addr_of!(RECT_UNIFORMS).read()
 }
 
-/// Is the masked rect program the one a rect draw takes right now? A flat or ramp rect then goes
-/// through it ([`rect_fill`]): `fs_flat` and `fs_ramp` stay branch-free and unmasked.
+/// Is a masked/cutout rect program the one a rect draw takes right now? A flat or ramp rect then
+/// goes through it ([`rect_fill`]): `fs_flat` and `fs_ramp` stay branch-free and unmasked.
 #[inline]
 fn rect_masked() -> bool {
     // SAFETY: as every static here: render thread only; read by value.
-    rclip().is_some() && unsafe { std::ptr::addr_of!(RECT_RC).read() }.is_some()
+    (rcut().is_some() && unsafe { std::ptr::addr_of!(RECT_RCUT).read() }.is_some())
+        || (rclip().is_some() && unsafe { std::ptr::addr_of!(RECT_RC).read() }.is_some())
 }
 
 static mut APROG: c_uint = 0;
@@ -1140,6 +1248,20 @@ static mut SL_BLUR: c_int = 0;
 static mut SL_OFF: c_int = 0;
 static mut SL_CUT: c_int = 0;
 static mut SL_COL: c_int = 0;
+#[derive(Clone, Copy)]
+struct ShadowUniforms {
+    rect: c_int,
+    size: c_int,
+    map: c_int,
+    radius: c_int,
+    blur: c_int,
+    off: c_int,
+    cut: c_int,
+    col: c_int,
+    cut_c: c_int,
+}
+static mut SHADOW_RCUT: Option<(c_uint, ShadowUniforms)> = None;
+static mut SHADOW_RCUT_SEEN: u32 = u32::MAX;
 
 static mut IPROG: c_uint = 0;
 static mut IL_RECT: c_int = 0;
@@ -1187,6 +1309,8 @@ struct ImageUniforms {
 static mut DISSOLVE_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut DISSOLVE_PLAIN: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut DISSOLVE_TRIED: bool = false;
+static mut ROTATED_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
+static mut ROTATED_TRIED: bool = false;
 /// Optional focused-card specialization with a contained picture ([`FS_INSET`], over [`VS_FOCUS`]):
 /// the program, its uniforms and its `u_inset` location. Linked at init beside [`FOCUS_IMAGE`], never
 /// on the first focused draw (that is mid-animation); `None` when it did not link, and the caller
@@ -1196,6 +1320,14 @@ static mut STILL_IMAGE: Option<(c_uint, ImageUniforms, c_int, c_int)> = None;
 /// Optional FOCUSED-card specialization ([`VS_FOCUS`]/[`FS_FOCUS`]) — [`IPROG`] remains the
 /// fallback (the plain look, same as before this program existed) if this fails to link.
 static mut FOCUS_IMAGE: Option<(c_uint, ImageUniforms)> = None;
+/// Optional circular-cutout variants for the profile chip photo avatar.
+static mut RCUT_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
+static mut RCUT_IMAGE_SEEN: u32 = u32::MAX;
+static mut RCUT_FOCUS_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
+static mut RCUT_FOCUS_IMAGE_SEEN: u32 = u32::MAX;
+/// Optional lean interior program for a split focused card ([`VS_FOCUS`]/[`FS_TEX_GLOSS`]):
+/// runs only `texture2D * u_tint` + affine `v_gloss` mix without `FS_FOCUS`'s SDF/rim/shadow registers.
+static mut FOCUS_INTERIOR: Option<(c_uint, ImageUniforms)> = None;
 /// What the plain texture program reads per draw: the quad ([`VS_IMG`]'s `u_trect`), the source
 /// window it samples (`u_uvrect`) and the tint (`fs_tex.frag`'s `u_tint`). Its screen size and
 /// sampler unit are set once at link time, like every image program's. Nothing else: no card
@@ -1648,6 +1780,16 @@ pub fn init_gl() -> Result<(), GfxFault> {
         if std::ptr::addr_of!(RECT_RC).read().is_none() {
             log("rect rclip prog unavailable — a rounded clip bounds the rows by its scissor box only");
         }
+        RECT_RCUT = link_optional_program(VS_SRC_RCUT.as_ptr(), FS_SRC_RCUT.as_ptr()).map(|program| {
+            use_prog(program);
+            let u = RectUniforms::of(program);
+            glUniform2f(u.screen, SCR_W, SCR_H);
+            (program, u, glGetUniformLocation(program, c"u_cut_c".as_ptr()))
+        });
+        RECT_RCUT_SEEN = u32::MAX;
+        if std::ptr::addr_of!(RECT_RCUT).read().is_none() {
+            log("rect rcut prog unavailable — profile notice dot cutout falls back to uncut rect");
+        }
         use_prog(PROG);
 
         let mut vbo: c_uint = 0;
@@ -1766,6 +1908,23 @@ pub fn init_gl() -> Result<(), GfxFault> {
             SL_CUT = glGetUniformLocation(SPROG, c"u_cut".as_ptr());
             SL_COL = glGetUniformLocation(SPROG, c"u_col".as_ptr());
         }
+        SHADOW_RCUT = link_optional_program(VS_SRC_RCUT.as_ptr(), FS_SHADOW_RCUT.as_ptr()).map(|program| {
+            let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+            use_prog(program);
+            glUniform2f(loc(c"u_screen"), SCR_W, SCR_H);
+            (program, ShadowUniforms {
+                rect: loc(c"u_rect"),
+                size: loc(c"u_size"),
+                map: loc(c"u_map"),
+                radius: loc(c"u_radius"),
+                blur: loc(c"u_blur"),
+                off: loc(c"u_off"),
+                cut: loc(c"u_cut"),
+                col: loc(c"u_col"),
+                cut_c: loc(c"u_cut_c"),
+            })
+        });
+        SHADOW_RCUT_SEEN = u32::MAX;
 
         FPROG = degrade_on_link_failure(
             link_program(VS_SRC.as_ptr(), FS_FLAT.as_ptr()),
@@ -1980,8 +2139,9 @@ enum RectFill {
 /// passes such a value on a square rect, and `draw_flat` already had the same property.
 #[inline]
 fn rect_fill(radius: f32, focus: f32, one_colour: bool, clipped: bool) -> RectFill {
-    // Under a rounded clip the masked rect program draws every rect (`rect_masked`): its flat fast
-    // path IS the flat and ramp programs' expression, and it carries the mask they do not.
+    // Under a rounded clip or circular cutout the masked/cutout rect program draws every rect
+    // (`rect_masked`): its flat fast path IS the flat and ramp programs' expression, and it carries
+    // the mask/cutout they do not.
     if clipped {
         return RectFill::Sdf;
     }
@@ -2930,16 +3090,29 @@ pub fn draw_shadow(
         return;
     }
     unsafe {
-        if SPROG == 0 {
+        let (sl_rect, sl_size, sl_map, sl_radius, sl_blur, sl_off, sl_cut, sl_col) = if rcut().is_some() {
+            if let Some((prog, u)) = std::ptr::addr_of!(SHADOW_RCUT).read() {
+                use_prog(prog);
+                rcut_upload(u.cut_c, std::ptr::addr_of_mut!(SHADOW_RCUT_SEEN));
+                (u.rect, u.size, u.map, u.radius, u.blur, u.off, u.cut, u.col)
+            } else if SPROG != 0 {
+                use_prog(SPROG);
+                (SL_RECT, SL_SIZE, SL_MAP, SL_RADIUS, SL_BLUR, SL_OFF, SL_CUT, SL_COL)
+            } else {
+                return;
+            }
+        } else if SPROG != 0 {
+            use_prog(SPROG); // SL_SCREEN is set once at init
+            (SL_RECT, SL_SIZE, SL_MAP, SL_RADIUS, SL_BLUR, SL_OFF, SL_CUT, SL_COL)
+        } else {
             return;
-        }
-        use_prog(SPROG); // SL_SCREEN is set once at init
-        glUniform2f(SL_SIZE, qw, qh);
-        glUniform1f(SL_RADIUS, radius);
-        glUniform1f(SL_BLUR, b);
-        glUniform1f(SL_OFF, off); // occluder (tile) offset above the shadow box; shader discards the covered interior
-        glUniform1f(SL_CUT, cut); // <0 = the opaque tile's box cut; >=0 = cut the occluder's rounded shape
-        glUniform4fv(SL_COL, 1, col);
+        };
+        glUniform2f(sl_size, qw, qh);
+        glUniform1f(sl_radius, radius);
+        glUniform1f(sl_blur, b);
+        glUniform1f(sl_off, off); // occluder (tile) offset above the shadow box; shader discards the covered interior
+        glUniform1f(sl_cut, cut); // <0 = the opaque tile's box cut; >=0 = cut the occluder's rounded shape
+        glUniform4fv(sl_col, 1, col);
         // **Draw the bands around the part the shader certainly discards, not the whole quad.** A
         // glass menu's shadow is a 30 px blur under a panel hundreds of px across: most of the quad
         // is the panel interior, where every fragment was rasterized and shaded only to be
@@ -2953,8 +3126,8 @@ pub fn draw_shadow(
         let (bands, n) = shadow_bands([qx, qy, qw, qh], inner, target_map().2);
         let (cx, cy) = (qx + qw * 0.5, qy + qh * 0.5);
         for r in &bands[..n] {
-            let ext = set_rect(SL_RECT, r[0], r[1], r[2], r[3]);
-            glUniform4f(SL_MAP, r[0] - cx, r[1] - cy, r[2], r[3]);
+            let ext = set_rect(sl_rect, r[0], r[1], r[2], r[3]);
+            glUniform4f(sl_map, r[0] - cx, r[1] - cy, r[2], r[3]);
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         }
     }
@@ -3210,6 +3383,36 @@ pub fn init_image() -> Result<(), GfxFault> {
         if std::ptr::addr_of!(FOCUS_IMAGE).read().is_none() {
             log("focus image prog unavailable — focused cards keep the plain look");
         }
+        let init_rcut_image = |vs: &CStr, fs: &CStr| -> Option<(c_uint, ImageUniforms, c_int)> {
+            link_optional_program(vs.as_ptr(), fs.as_ptr()).map(|program| {
+                let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+                let uniforms = ImageUniforms {
+                    rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                    card: loc(c"u_card"), rimw: loc(c"u_rimw"), rimcol: loc(c"u_rimcol"),
+                    shinv: loc(c"u_shinv"), shcol: loc(c"u_shcol"), focus: loc(c"u_focus"),
+                };
+                use_prog(program);
+                glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
+                glUniform1i(loc(c"u_tex"), 0);
+                (program, uniforms, loc(c"u_cut_c"))
+            })
+        };
+        RCUT_IMAGE = init_rcut_image(VS_IMG_RCUT, FS_IMG_RCUT);
+        RCUT_IMAGE_SEEN = u32::MAX;
+        RCUT_FOCUS_IMAGE = init_rcut_image(VS_FOCUS_RCUT, FS_FOCUS_RCUT);
+        RCUT_FOCUS_IMAGE_SEEN = u32::MAX;
+        FOCUS_INTERIOR = link_optional_program(VS_FOCUS.as_ptr(), FS_TEX_GLOSS.as_ptr()).map(|program| {
+            let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+            let uniforms = ImageUniforms {
+                rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                card: loc(c"u_card"), rimw: -1, rimcol: -1,
+                shinv: -1, shcol: -1, focus: loc(c"u_focus"),
+            };
+            use_prog(program);
+            glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
+            glUniform1i(loc(c"u_tex"), 0);
+            (program, uniforms)
+        });
 
         INSET_IMAGE = link_optional_program(VS_FOCUS.as_ptr(), FS_INSET.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
@@ -3847,7 +4050,7 @@ fn draw_tex_core(
 ) {
     draw_tex_core_in(
         class, tex, qx, qy, qw, qh, uv, radius, tint, rimw, rimcol, chw, chh, shinv, shcol, focus, dy,
-        image, CardCut::None,
+        image, CardCut::None, None,
     );
 }
 
@@ -3892,8 +4095,10 @@ fn draw_tex_core_in(
     dy: f32,
     image: Option<(c_uint, ImageUniforms)>,
     card: CardCut,
+    cull_bounds: Option<[f32; 4]>,
 ) {
-    if tex == 0 || culled(qx, qy, qw, qh) || gate(class, qx, qy, qw, qh) {
+    let bounds = cull_bounds.unwrap_or([qx, qy, qw, qh]);
+    if tex == 0 || culled(bounds[0], bounds[1], bounds[2], bounds[3]) || gate(class, bounds[0], bounds[1], bounds[2], bounds[3]) {
         return;
     }
     unsafe {
@@ -3913,6 +4118,18 @@ fn draw_tex_core_in(
             bind_plain_image(program, loc, tint, uv, quad);
         } else {
             use_prog(program); // fixed screen size and sampler unit are initialized per program
+            if rcut().is_some() {
+                if let Some((rp, _, cut_loc)) = std::ptr::addr_of!(RCUT_IMAGE).read() {
+                    if rp == program {
+                        rcut_upload(cut_loc, std::ptr::addr_of_mut!(RCUT_IMAGE_SEEN));
+                    }
+                }
+                if let Some((rp, _, cut_loc)) = std::ptr::addr_of!(RCUT_FOCUS_IMAGE).read() {
+                    if rp == program {
+                        rcut_upload(cut_loc, std::ptr::addr_of_mut!(RCUT_FOCUS_IMAGE_SEEN));
+                    }
+                }
+            }
             if loc.tint >= 0 { glUniform4fv(loc.tint, 1, tint); }
             glUniform4f(loc.uvrect, uv[0], uv[1], uv[2], uv[3]);
             glUniform4fv(loc.card, 1, image_card_geometry(chw, chh, radius).as_ptr());
@@ -3927,6 +4144,7 @@ fn draw_tex_core_in(
             glUniform4f(loc.rect, qx, qy, qw, qh);
         }
         glBindTexture(GL_TEXTURE_2D, tex);
+        let mut focus_split = false;
         let boxes = match card {
             CardCut::None => None,
             CardCut::Whole(path) => {
@@ -3934,7 +4152,28 @@ fn draw_tex_core_in(
                 if card_whole_refused(path, masked_part) {
                     return;
                 }
-                None
+                if path == CardPath::Focus
+                    && card_split()
+                    && radius >= 0.5
+                    && std::ptr::addr_of!(FOCUS_IMAGE).read().is_some_and(|(fp, _)| fp == program)
+                    && std::ptr::addr_of!(FOCUS_INTERIOR).read().is_some()
+                {
+                    let card_rect = [
+                        qx + qw * 0.5 - chw,
+                        qy + qh * 0.5 - dy - chh,
+                        2.0 * chw,
+                        2.0 * chh,
+                    ];
+                    match card_boxes([qx, qy, qw, qh], card_rect, radius.max(12.0), rimw) {
+                        Ok(b) => {
+                            focus_split = true;
+                            Some(b)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
             }
             CardCut::Pieces(rect) => match card_boxes([qx, qy, qw, qh], rect, radius, rimw) {
                 Ok(boxes) => {
@@ -3948,10 +4187,14 @@ fn draw_tex_core_in(
             },
         };
         let Some(boxes) = boxes else {
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Quad(quad));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Quad(bounds));
             return;
         };
-        let plan = card_plan(&boxes, LIVE_SCISSOR, masked_part);
+        let plan = if focus_split {
+            card_plan(&boxes, LIVE_SCISSOR, |_| false)
+        } else {
+            card_plan(&boxes, LIVE_SCISSOR, masked_part)
+        };
         // A card wholly outside the clip the caller holds, or whose every piece a `drawmask` leg
         // refuses, shades nothing: leave the scissor alone.
         if plan.pieces.iter().all(Option::is_none) {
@@ -3968,9 +4211,21 @@ fn draw_tex_core_in(
             // The UNMASKED plain program, never the clip's variant: the ring is on the image program,
             // which has no clip slot, and a card is masked wholly or bounded by its scissor wholly.
             if piece.interior {
-                match interior_plain_program(plain_unmasked, image.is_some()) {
-                    Some((program, loc)) => bind_plain_image(program, loc, tint, uv, quad),
-                    None => glUniform4fv(loc.card, 1, image_card_geometry(chw, chh, 0.0).as_ptr()),
+                if focus_split {
+                    if let Some((fprog, floc)) = std::ptr::addr_of!(FOCUS_INTERIOR).read() {
+                        use_prog(fprog);
+                        glUniform4fv(floc.tint, 1, tint);
+                        glUniform4f(floc.uvrect, uv[0], uv[1], uv[2], uv[3]);
+                        glUniform4fv(floc.card, 1, image_card_geometry(chw, chh, radius).as_ptr());
+                        let uf = image_focus_geometry(focus, chw, chh, dy);
+                        glUniform3f(floc.focus, uf[0], uf[1], uf[2]);
+                        glUniform4f(floc.rect, qx, qy, qw, qh);
+                    }
+                } else {
+                    match interior_plain_program(plain_unmasked, image.is_some()) {
+                        Some((program, loc)) => bind_plain_image(program, loc, tint, uv, quad),
+                        None => glUniform4fv(loc.card, 1, image_card_geometry(chw, chh, 0.0).as_ptr()),
+                    }
                 }
             }
             let b = piece.scissor;
@@ -4178,15 +4433,32 @@ fn draw_tex_impl(
     // never onto all of it unless that is what `crop` says (a cover crop keeps the aspect).
     let uv = uv_compose(crop, uv_rect_padded(w, h, sides, top, qw, qh));
     let shinv = if shblur > 0.0 { 0.5 / shblur } else { 0.0 };
-    // An explicit `image` override (the still-fusion, dissolve and inset programs) always wins — it is a whole different
-    // specialization, never the plain/focus choice below. Otherwise, only a draw that is actually
-    // focused or risen reaches for `FOCUS_IMAGE`; every other draw passes `None`, which
-    // `draw_tex_core_in` resolves. A rounded resting card keeps drawing through the smaller `IPROG`
-    // exactly as before this program existed, and a square-cornered draw (the blur reductions,
-    // `warm_tex`, the `FrameCache` quads and the `field_kick` chain enter `draw_tex_core` that way
-    // directly) and a split card's interior go to `PLAIN_IMAGE` (`takes_plain_exit`) — see
-    // `FOCUS_IMAGE`'s own comment for why the focus split exists.
-    let image = image.or_else(|| if wants_focus_program(focus, dy) { unsafe { FOCUS_IMAGE } } else { None });
+    // An explicit `image` override (the still-fusion, dissolve and inset programs) always wins — it
+    // is a whole different specialization, never the plain/focus/cutout choice below. Otherwise, when
+    // `rcut().is_some()`, `draw_tex_impl` selects `RCUT_FOCUS_IMAGE` (falling back to `FOCUS_IMAGE`)
+    // when focused/risen and `RCUT_IMAGE` for resting draws too (bypassing `IPROG` and `PLAIN_IMAGE`).
+    // When no circular cutout is live, only a draw that is actually focused or risen reaches for
+    // `FOCUS_IMAGE`; every other draw passes `None`, which `draw_tex_core_in` resolves (`IPROG` for
+    // rounded resting cards, `PLAIN_IMAGE` via `takes_plain_exit` for square-cornered draws and split
+    // card interiors — see `FOCUS_IMAGE`'s own comment for why the focus split exists).
+    let image = image.or_else(|| {
+        if rcut().is_some() {
+            if wants_focus_program(focus, dy) {
+                unsafe {
+                    std::ptr::addr_of!(RCUT_FOCUS_IMAGE)
+                        .read()
+                        .map(|(p, u, _)| (p, u))
+                        .or(FOCUS_IMAGE)
+                }
+            } else {
+                unsafe { std::ptr::addr_of!(RCUT_IMAGE).read().map(|(p, u, _)| (p, u)) }
+            }
+        } else if wants_focus_program(focus, dy) {
+            unsafe { FOCUS_IMAGE }
+        } else {
+            None
+        }
+    });
     // A resting card's quad is symmetric about the card (`sides == top == bottom == pad`), which is
     // what lets its interior be drawn apart from its ring; see `draw_tex_core_in`.
     let card = card_cut(class, radius, focus, dy, card_split(), [x, y, w, h]);
@@ -4210,6 +4482,7 @@ fn draw_tex_impl(
         dy,
         image,
         card,
+        None,
     );
 }
 
@@ -4278,6 +4551,82 @@ pub fn draw_tex_premultiplied(tex: c_uint, x: f32, y: f32, w: f32, h: f32, tint:
     let tint = premultiplied_tint(tint);
     let _blend = PremultipliedBlend::enter();
     draw_tex_uv(tex, UV_FULL, x, y, w, h, 0.0, tint.as_ptr());
+}
+
+/// Axis-aligned bounding box of `(x, y, w, h)` after rotating around its center by `angle_rad`.
+fn rotated_bounds(x: f32, y: f32, w: f32, h: f32, angle_rad: f32) -> [f32; 4] {
+    let c = angle_rad.cos().abs();
+    let s = angle_rad.sin().abs();
+    let bw = w * c + h * s;
+    let bh = w * s + h * c;
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    [cx - bw * 0.5, cy - bh * 0.5, bw, bh]
+}
+
+/// Draw a rounded-corner textured card rotated around its center by `angle_rad` (radians,
+/// screen-space clockwise positive, so `-14°` tilts counter-clockwise like CSS `rotate(-14deg)`).
+/// Uses a lazily linked `VS_ROTATED` + `FS_IMG` program so ordinary card programs stay untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tex_rotated(
+    tex: c_uint,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    angle_rad: f32,
+    radius: f32,
+    tint: [f32; 4],
+) {
+    if tex == 0 {
+        return;
+    }
+    unsafe {
+        if !ROTATED_TRIED {
+            ROTATED_TRIED = true;
+            ROTATED_IMAGE = link_optional_program(VS_ROTATED.as_ptr(), FS_IMG.as_ptr()).map(|program| {
+                let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+                let uniforms = ImageUniforms {
+                    rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                    card: loc(c"u_card"), rimw: loc(c"u_rimw"), rimcol: loc(c"u_rimcol"),
+                    shinv: loc(c"u_shinv"), shcol: loc(c"u_shcol"), focus: loc(c"u_focus"),
+                };
+                use_prog(program);
+                glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
+                glUniform1i(loc(c"u_tex"), 0);
+                (program, uniforms, loc(c"u_rot"))
+            });
+        }
+        let Some((program, uniforms, rot_loc)) = std::ptr::addr_of!(ROTATED_IMAGE).read() else {
+            draw_tex(tex, x, y, w, h, radius, tint.as_ptr());
+            return;
+        };
+        let bounds = rotated_bounds(x, y, w, h, angle_rad);
+        use_prog(program);
+        glUniform2f(rot_loc, angle_rad.cos(), angle_rad.sin());
+        draw_tex_core_in(
+            Class::Image,
+            tex,
+            x,
+            y,
+            w,
+            h,
+            UV_FULL,
+            radius,
+            tint.as_ptr(),
+            0.0,
+            NO_RIM.as_ptr(),
+            w * 0.5,
+            h * 0.5,
+            0.0,
+            NO_RIM.as_ptr(),
+            0.0,
+            0.0,
+            Some((program, uniforms)),
+            CardCut::None,
+            Some(bounds),
+        );
+    }
 }
 
 /// Two equally sized images through the ordinary card compositor. One coverage/opacity
@@ -4941,10 +5290,12 @@ impl FrameCache {
                 cull: CULL_RECT,
                 clear: CLEAR_COLOR,
                 rclip: rclip(),
+                rcut: rcut(),
             };
             // The fill draws a page layer into the region's own texture: a rounded clip held by the
             // frame is not that layer's, and the guard puts it back.
             rclip_set(None);
+            rcut_set(None);
             // Authored y counts down from the canvas top and GL's rows count up, so the rect's bottom
             // edge sits `vh - y - h` rows above the canvas bottom, which must land on the target's row 0.
             let (ox, oy) = (-x, -(vh - y - h));
@@ -5103,9 +5454,9 @@ fn frame_cache_uv() -> [f32; 4] {
 }
 
 /// A [`FrameCache::render_region`] in progress: dropping it puts back everything the fill borrowed
-/// (the viewport, [`CLIP_TARGET`], [`CULL_RECT`], the scissor box, the rounded clip, the clear colour) and rebinds the
-/// frame's framebuffer. `BLUR_IN_PASS` is never touched: the region is drawn at full resolution, as
-/// the frame is.
+/// (the viewport, [`CLIP_TARGET`], [`CULL_RECT`], the scissor box, the rounded clip, the circular
+/// cutout, the clear colour) and rebinds the frame's framebuffer. `BLUR_IN_PASS` is never touched:
+/// the region is drawn at full resolution, as the frame is.
 pub struct RegionTarget {
     _page: plx_base::surface::PageTarget,
     scissor: Option<[c_int; 4]>,
@@ -5113,6 +5464,7 @@ pub struct RegionTarget {
     cull: Option<[f32; 4]>,
     clear: [f32; 4],
     rclip: Option<RClip>,
+    rcut: Option<RCut>,
 }
 
 impl Drop for RegionTarget {
@@ -5122,6 +5474,7 @@ impl Drop for RegionTarget {
             CLIP_TARGET = self.clip_target;
             CULL_RECT = self.cull;
             rclip_set(self.rclip);
+            rcut_set(self.rcut);
             let (vx, vy, vw, vh) = plx_base::surface::viewport();
             glViewport(vx, vy, vw, vh);
             match self.scissor {
@@ -6404,12 +6757,17 @@ impl GlassUniforms {
 
 /// [`GPROG`]'s locations, written once at [`blur_lazy_init`].
 static mut GLASS_UNIFORMS: GlassUniforms = GlassUniforms::NONE;
+static mut GLASS_RCUT: Option<(c_uint, GlassUniforms, c_int)> = None;
+static mut GLASS_RCUT_SEEN: u32 = u32::MAX;
 /// The glass program for a FROSTED BODY ([`FS_GLASS_FROST`]: `fs_glass.frag` behind
 /// `PLX_FROST`), linked at boot beside the plain one so the first menu open pays no compile hitch.
 /// Bound by [`glass_program`] only for a draw that has a [`GlassFrost`]; `None` (a driver that
 /// refused it) leaves every glass surface on [`GPROG`], and [`glass_frost_linked`] tells the frost's
 /// owner not to build a frost nobody can draw.
 static mut GLASS_FROST: Option<(c_uint, GlassUniforms, FrostBake)> = None;
+/// Lean settled-frost glass program ([`FS_GLASS_SETTLED`]), bound by `draw_glass_frozen` when a
+/// frosted menu is at rest (no morph join, no clear face, no specular lobe).
+static mut GLASS_FROST_SETTLED: Option<(c_uint, GlassUniforms)> = None;
 
 /// **The frost's body bake program** (`fs_frost_bake.frag` on [`VS_IMG`], the blur chain's own vertex
 /// half) and its locations, linked with [`GLASS_FROST`]'s variant and part of the same optional unit: a
@@ -6454,15 +6812,23 @@ impl FrostBake {
 }
 
 /// **The glass program for this draw, bound, with its uniform locations**, and whether it is the
-/// frost variant: the variant when `frost` asks for it and it linked, else the plain program. The
-/// ONLY way a draw obtains the glass program's locations (a draw that wrote the plain program's
-/// locations while the variant is bound would be a silent miss).
+/// frost variant: `GLASS_FROST` when `frost` asks for it and it linked (`true`), else `GLASS_RCUT`
+/// when `rcut()` is live and it linked (`false`), else the plain `GPROG` (`false`). The ONLY way a
+/// draw obtains the glass program's locations (a draw that wrote the plain program's locations
+/// while a variant is bound would be a silent miss).
 #[inline]
 unsafe fn glass_program(frost: bool) -> (GlassUniforms, bool) {
     if frost {
         if let Some((program, u, _)) = std::ptr::addr_of!(GLASS_FROST).read() {
             use_prog(program);
             return (u, true);
+        }
+    }
+    if rcut().is_some() {
+        if let Some((program, u, cut_loc)) = std::ptr::addr_of!(GLASS_RCUT).read() {
+            use_prog(program);
+            rcut_upload(cut_loc, std::ptr::addr_of_mut!(GLASS_RCUT_SEEN));
+            return (u, false);
         }
     }
     use_prog(GPROG);
@@ -6785,6 +7151,15 @@ fn blur_lazy_init() -> bool {
         let plain = GlassUniforms::of(GPROG);
         plain.init(GPROG);
         GLASS_UNIFORMS = plain;
+        GLASS_RCUT = link_optional_program(VS_IMG_DITHERED_RCUT.as_ptr(), FS_GLASS_RCUT.as_ptr()).map(|program| {
+            let u = GlassUniforms::of(program);
+            u.init(program);
+            (program, u, glGetUniformLocation(program, c"u_cut_c".as_ptr()))
+        });
+        GLASS_RCUT_SEEN = u32::MAX;
+        if std::ptr::addr_of!(GLASS_RCUT).read().is_none() {
+            log("glass rcut prog unavailable — profile notice dot cutout falls back to uncut glass");
+        }
         // The same source behind `PLX_FROST`, for the menus' frosted body. Optional: a compiler that
         // refuses the variant must cost the menus their frost and not every glass surface its program.
         GLASS_FROST = link_optional_program(VS_IMG_DITHERED.as_ptr(), FS_GLASS_FROST.as_ptr()).and_then(|program| {
@@ -6792,6 +7167,11 @@ fn blur_lazy_init() -> bool {
             let u = GlassUniforms::of(program);
             u.init(program);
             Some((program, u, bake))
+        });
+        GLASS_FROST_SETTLED = link_optional_program(VS_IMG_DITHERED.as_ptr(), FS_GLASS_SETTLED.as_ptr()).map(|program| {
+            let u = GlassUniforms::of(program);
+            u.init(program);
+            (program, u)
         });
         if !glass_frost_linked() {
             log("glass frost prog unavailable — menus keep the field ground and the heavier face");
@@ -8312,6 +8692,7 @@ impl Drop for DirectPass {
             CULL_RECT = None;
             scissor_off();
             rclip_set(None);
+            rcut_set(None);
             glBindFramebuffer(GL_FRAMEBUFFER, plx_base::surface::default_fb());
             let (vx, vy, vw, vh) = plx_base::surface::viewport();
             glViewport(vx, vy, vw, vh);
@@ -8432,6 +8813,7 @@ pub fn blur_snapshot_direct(reg: [f32; 4], draw_scene: &mut dyn FnMut()) -> bool
             let _restore = DirectPass;
             // The replayed page is not the rows a rounded clip was opened for.
             rclip_set(None);
+            rcut_set(None);
             glBindFramebuffer(GL_FRAMEBUFFER, c.a_fbo);
             glViewport(vx, vy, c.gw / step, c.gh / step);
             // The viewport places the image; the scissor is what stops the rest of the page
@@ -9114,8 +9496,22 @@ pub fn draw_glass_frozen(
         // draw WITH a frost takes the frost variant of the glass program (the one that draws the
         // baked body as it is); every other glass draw keeps the plain program, and a driver that
         // refused the variant leaves a frost nobody can draw, so it falls back to the field here too.
-        let (gu, framed) =
-            glass_program(frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0);
+        let want_frost = frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0;
+        let (bevel, lens, spec) = rim.params();
+        let settled_frost = want_frost
+            && morph.merge.is_none()
+            && morph.clear <= 0.0
+            && spec[3] <= 0.0;
+        let (gu, framed) = if settled_frost {
+            if let Some((prog, u)) = std::ptr::addr_of!(GLASS_FROST_SETTLED).read() {
+                use_prog(prog);
+                (u, true)
+            } else {
+                glass_program(want_frost)
+            }
+        } else {
+            glass_program(want_frost)
+        };
         let body = if framed { frost.tex } else { ground };
         // A frost body is the BAKED texel (`FrameCache::frost_bake_owed`): its dim and its ceiling are in
         // it, and the variant's composite carries neither. The dim set below is for the SHARP source
@@ -9166,7 +9562,6 @@ pub fn draw_glass_frozen(
         glUniform1f(gu.rimclear, rim.rimclear());
         // The field is already the softest picture of the page there is: no deep cross.
         glUniform2f(gu.deep, 0.0, 0.0);
-        let (bevel, lens, spec) = rim.params();
         glUniform1f(gu.bevel, bevel);
         glUniform1f(gu.lens, lens);
         glUniform4fv(gu.spec, 1, spec.as_ptr());
@@ -10939,6 +11334,7 @@ mod tests {
             ("fs_field_panel.frag", FS_FIELD_PANEL),
             ("fs_glass.frag", FS_GLASS),
             ("fs_glass.frag (frost)", FS_GLASS_FROST),
+            ("fs_glass_settled.frag", FS_GLASS_SETTLED),
             ("fs_art_wash.frag", FS_ART_WASH),
         ] {
             let code = shader_code(src);
@@ -11838,7 +12234,7 @@ mod tests {
         };
         let draw = body("fn draw_tex_core_in(");
         let (gate, whole, interior) = (
-            draw.find("gate(class, qx, qy, qw, qh)").expect("the ledger's gate"),
+            draw.find("gate(class, bounds[0], bounds[1], bounds[2], bounds[3])").expect("the ledger's gate"),
             draw.find("plain_texture_program(plain, image.is_some(), radius)").expect("the whole-draw choice"),
             draw.find("interior_plain_program(plain_unmasked, image.is_some())").expect("the interior piece's choice"),
         );
@@ -12177,7 +12573,7 @@ mod tests {
     /// The tap geometry, against an independent statement of it: a texel is `dims / region` per
     /// authored px, counted from the region's origin, and from its bottom edge when the image is
     /// stored bottom-up. Both parities, at the two widths the bar takes (679 px at Home's narrower
-    /// tab sets, 1404 px at the widest, `widgets::TAB_VIEW_MAX` plus the track's inset).
+    /// tab sets, 1360 px at the widest, `widgets::TAB_VIEW_MAX` plus the track's inset).
     #[test]
     fn the_taps_land_in_the_band_image_at_its_own_scale() {
         for (x, w) in [(620.5f32, 679.0f32), (188.0, 1544.0)] {
@@ -13096,6 +13492,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_plain_programs_carry_nothing_of_the_circular_cutout_and_cutout_variants_mask_every_exit() {
+        for (name, src) in [
+            ("fs_src.frag", FS_SRC),
+            ("fs_img.frag", FS_IMG),
+            ("fs_shadow.frag", FS_SHADOW),
+            ("fs_glass.frag", FS_GLASS),
+            ("vs_src.vert", VS_SRC),
+            ("vs_img.vert", VS_IMG),
+        ] {
+            let plain = preprocess(src.to_str().unwrap(), &[]);
+            for needle in ["v_cut_px", "u_cut_c", "rcut"] {
+                assert!(!plain.contains(needle), "{name} (plain) names `{needle}`");
+            }
+        }
+        for (name, file, defs, writes) in [
+            ("fs_src.frag", include_str!("shaders/fs_src.frag"), &["PLX_RCUT"][..], 3),
+            ("fs_img.frag", include_str!("shaders/fs_img.frag"), &["PLX_RCUT"][..], 4),
+            ("fs_img.frag (focus)", include_str!("shaders/fs_img.frag"), &["PLX_FOCUS", "PLX_RCUT"][..], 4),
+            ("fs_shadow.frag", include_str!("shaders/fs_shadow.frag"), &["PLX_RCUT"][..], 1),
+            ("fs_glass.frag", include_str!("shaders/fs_glass.frag"), &["PLX_RCUT"][..], 2),
+        ] {
+            let cut = preprocess(file, defs);
+            assert_eq!(cut.matches("gl_FragColor = rcut_out(").count(), writes, "{name}: every non-zero write is cut");
+        }
+        let c = RCut { cx: 100.0, cy: 50.0, radius: 10.0, strength: 1.0 };
+        assert_eq!(rcut_cover([100.0, 50.0], c), 0.0);
+        assert!((rcut_cover([110.0, 50.0], c) - 0.5).abs() < 1e-5);
+        assert_eq!(rcut_cover([120.0, 50.0], c), 1.0);
+        let half = RCut { strength: 0.5, ..c };
+        assert!((rcut_cover([100.0, 50.0], half) - 0.5).abs() < 1e-5);
+    }
+
     /// The wiring no host test can drive, pinned in the source. Both masked programs are OPTIONAL
     /// links at boot (a driver that refuses one leaves the plain program and a log line, never an
     /// exit, and linking at boot avoids a compile hitch the first time a menu opens), the live
@@ -13316,7 +13745,7 @@ mod tests {
         assert!(prod.contains("log(\"glass frost prog unavailable"), "a refusal logs one line");
         assert!(prod.contains("let u = GlassUniforms::of(program);"), "the variant looks its own locations up");
         assert!(
-            body("pub fn draw_glass_frozen(").contains("glass_program(frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0)"),
+            body("pub fn draw_glass_frozen(").contains("let want_frost = frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0;"),
             "a frozen glass asks for the variant only when it has a frost"
         );
         assert!(body("pub fn draw_blur_backdrop(").contains("glass_program(false)"), "the live glass never does");
@@ -13324,6 +13753,44 @@ mod tests {
         assert!(prod.contains("!self.off && !self.fbo_off && !self.frost_off && glass_frost_linked()"), "no variant, no frost owed");
         assert!(prod.contains("|| !blur_lazy_init() || !glass_frost_linked()"), "and none built");
         assert!(!prod.contains("static mut GL_"), "the glass's locations are GlassUniforms, not a static per uniform");
+    }
+
+    #[test]
+    fn the_settled_frost_glass_carries_no_morph_deep_wash_clear_or_spec() {
+        let code = shader_code(FS_GLASS_SETTLED);
+        for forbidden in [
+            "u_boff",
+            "u_mrg",
+            "u_mrg_rk",
+            "u_mrg_tint",
+            "u_deep",
+            "u_wash_on",
+            "u_clear",
+            "u_spec",
+            "pow(",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "fs_glass_settled.frag must omit `{forbidden}` to avoid Midgard register spilling"
+            );
+        }
+        assert!(code.contains("plx_dither("), "settled frost keeps the shared output dither");
+    }
+
+    #[test]
+    fn the_focus_interior_program_matches_the_focus_shaders_gloss_exit() {
+        let gloss = shader_code(FS_TEX_GLOSS);
+        let focus = preprocess(FS_IMG.to_str().unwrap(), &["PLX_FOCUS"]);
+        const GLOSS_EXPR: &str =
+            "tex = mix(tex, vec3(1.0), clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);";
+        assert!(focus.contains(GLOSS_EXPR), "fs_img.frag PLX_FOCUS gloss expression moved");
+        assert!(gloss.contains(GLOSS_EXPR), "fs_tex_gloss.frag must match PLX_FOCUS's gloss expression");
+        for forbidden in ["u_card", "u_rimw", "u_rimcol", "u_shinv", "u_shcol", "sdBox", "length("] {
+            assert!(
+                !gloss.contains(forbidden),
+                "fs_tex_gloss.frag must not carry `{forbidden}`"
+            );
+        }
     }
 
     /// Under a live rounded clip a flat or ramp rect is the rect program's SDF fill (its flat fast
@@ -14489,7 +14956,22 @@ mod fault_tests {
             .expect("the end of blur_lazy_init")
             .0;
         assert!(!body.contains(concat!("link_", "program(")), "a required program linked from the frame");
-        assert_eq!(body.matches(concat!("link_optional_", "program(")).count(), 3,
-            "the blur, the glass and the frost programs are all optional");
+        assert_eq!(body.matches(concat!("link_optional_", "program(")).count(), 5,
+            "the blur, glass, cutout glass, frost and settled-frost programs are all optional");
+    }
+
+    #[test]
+    fn rotated_bounds_keeps_tilted_card_corners_visible_to_culling() {
+        // Card sits just to the left of x = 200 (unrotated right edge = 195), tilted 45°.
+        // Its rotated half-width is (100 + 200) * sqrt(2)/2 / 2 ≈ 106.07, so its right edge
+        // reaches ~251 and overlaps a region starting at x = 200.
+        let [rx, ry, rw, rh] = rotated_bounds(95.0, 100.0, 100.0, 200.0, std::f32::consts::FRAC_PI_4);
+        assert!(rx < 95.0, "rotated left edge expands past unrotated left edge");
+        assert!(rx + rw > 200.0, "rotated right corner crosses into x >= 200");
+        assert!(ry < 100.0 && ry + rh > 300.0, "rotated vertical bounds expand too");
+
+        // Zero rotation preserves the original rectangle exactly.
+        let zero = rotated_bounds(10.0, 20.0, 100.0, 200.0, 0.0);
+        assert_eq!(zero, [10.0, 20.0, 100.0, 200.0]);
     }
 }

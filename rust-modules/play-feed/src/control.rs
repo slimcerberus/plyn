@@ -334,6 +334,7 @@ impl FeedControl for FeedBackend {
             FeedCommand::SelectAudio { idx } => feed_pump::select_audio(idx),
             FeedCommand::BeginPlayback => crate::seek::set_native_seek_refused(false),
             FeedCommand::DvStandDown => feed_pump::dv_stand_down(&mut self.resources),
+            FeedCommand::ViewerHoldsStartup => feed_pump::viewer_holds_startup(&mut self.resources),
             FeedCommand::SyncSideReader(want) => crate::side_reader::sync(
                 want.map(|spec| (*spec).clone()), self.resources.hooks().prepare.side_reader_job),
         }
@@ -383,6 +384,7 @@ pub(crate) mod tests {
     const HOOKS: NativeHooks = NativeHooks {
         prepare: PrepareHooks {
             sink, on_exported_window_create: || {}, load_refusal_latch: 0,
+            receiver_lease_refused_latch: 0, receiver_seam_unavailable_latch: 0,
             side_reader_job: &NoSideJob,
         },
         launch: LaunchHooks {

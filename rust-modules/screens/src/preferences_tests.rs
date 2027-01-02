@@ -13,7 +13,8 @@ fn census_f1_page_and_picker_use_independent_retained_values() {
     let a = crate::registry::ScreenInputs { preferences: Some(ProfilePrefs {
         deck_press: Some(DeckPress::Play), skip_interval: Some(SkipInterval::Seconds60),
         direct_play_mode: Some(DirectPlayMode::Disabled), subtitle_size: Some(SubtitleSize::Large),
-        subtitle_position: Some(SubtitlePosition::High), subtitle_tone: Some(SubtitleTone::Yellow),
+        subtitle_position: Some(SubtitlePosition::HIGH), subtitle_tone: Some(SubtitleTone::Yellow),
+        subtitle_font: Some(SubtitleFont::Arimo),
         hdr_overlay_brightness: Some(HdrOverlayBrightness::Half), next_episode_mode: Some(NextEpisodeMode::Off),
         uri_engine: Some(UriEngine::On), dolby_vision_mode: Some(DolbyVisionMode::Off),
         instant_dpad_seeking: Some(InstantDpadSeeking::On), remote_control: Some(RemoteControl::Off), ..Default::default()
@@ -25,7 +26,7 @@ fn census_f1_page_and_picker_use_independent_retained_values() {
     let page_a = PreferencesPage::new(EntryId(0), Kind::Playback, &a);
     let page_b = PreferencesPage::new(EntryId(1), Kind::Playback, &b);
     assert_eq!(page_a.deck_press, DeckPress::Play);
-    assert_eq!(page_a.look, (SubtitleSize::Large, SubtitlePosition::High, SubtitleTone::Yellow, HdrOverlayBrightness::Half));
+    assert_eq!(page_a.look, (SubtitleSize::Large, SubtitlePosition::HIGH, SubtitleTone::Yellow, SubtitleFont::Arimo, HdrOverlayBrightness::Half));
     assert_eq!(page_a.state.direct_play, DirectPlayMode::Disabled);
     assert_eq!(page_a.next_episode, NextEpisodeMode::Off);
     assert_eq!(page_a.uri_engine, UriEngine::On);
@@ -33,9 +34,6 @@ fn census_f1_page_and_picker_use_independent_retained_values() {
     assert_eq!(page_a.instant_dpad_seeking, InstantDpadSeeking::On);
     assert_eq!(page_a.remote_control, RemoteControl::Off);
     for (field, want) in [
-        (PickerKind::SubtitleSize, Value::SubtitleSize(SubtitleSize::Large)),
-        (PickerKind::SubtitlePosition, Value::SubtitlePosition(SubtitlePosition::High)),
-        (PickerKind::SubtitleColor, Value::SubtitleTone(SubtitleTone::Yellow)),
         (PickerKind::HdrOverlay, Value::HdrOverlay(HdrOverlayBrightness::Half)),
         (PickerKind::NextEpisode, Value::NextEpisode(NextEpisodeMode::Off)),
         (PickerKind::RemoteControl, Value::RemoteControl(RemoteControl::Off)),
@@ -199,7 +197,7 @@ fn every_field_row_pushes_its_picker_and_nothing_else() {
     let mut audio = loaded_audio_page(&account);
     for (page, fields) in [
         (&mut playback, vec![PickerKind::Quality, PickerKind::DirectPlay, PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::DolbyVision, PickerKind::UriEngine]),
-        (&mut audio, vec![PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]),
+        (&mut audio, vec![PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]),
     ] {
         for field in fields {
             let key = RowId::Field(field).key().0;
@@ -208,6 +206,11 @@ fn every_field_row_pushes_its_picker_and_nothing_else() {
             assert_eq!(preference_commands(&emitted), 0);
         }
     }
+    // Style's one row, Style editor, pushes the Subtitle style page
+    let key = RowId::SubtitleStyle.key().0;
+    let emitted = drive(&mut audio, ScreenEvent::Activate(key), key);
+    assert_eq!(pushed(&emitted), vec![SettingsPage::SubtitleStyle]);
+    assert_eq!(preference_commands(&emitted), 0);
 }
 
 /// After a picker's durable write the list's own rows show the new value: the picker publishes the
@@ -249,52 +252,8 @@ fn the_field_list_rereads_a_local_value_a_picker_committed() {
     plx_media::route::restore_quality(previous);
 }
 
-/// A Size/Position pick made anywhere (the player's Style pages publish the live value before
-/// their write lands) shows in the list's cached read-outs on its next tick.
-#[test]
-fn the_field_list_rereads_a_subtitle_look_picked_elsewhere() {
-    let _serial = plx_base::testlock::serial();
-    let _session = plx_plex::plex::session::TempSession::new("pref-parent-look");
-    let (size, position) = (plx_media::route::subtitle_size(), plx_media::route::subtitle_position());
-    plx_media::route::restore_subtitle_size(plx_media::route::SubtitleSize::Medium);
-    plx_media::route::restore_subtitle_position(plx_media::route::SubtitlePosition::Low);
-    let account = Account::new("pref-parent-look", 14, AudioPreferences::default());
-    let mut parent = loaded_audio_page(&account);
-    let size_row = parent.form.index_of(&RowId::Field(PickerKind::SubtitleSize)).unwrap();
-    let position_row = parent.form.index_of(&RowId::Field(PickerKind::SubtitlePosition)).unwrap();
-    assert_eq!(parent.state.values[size_row], plx_os::i18n::msg::settings_playback_subtitle_size_medium());
-
-    plx_media::route::restore_subtitle_size(plx_media::route::SubtitleSize::Large);
-    plx_media::route::restore_subtitle_position(plx_media::route::SubtitlePosition::High);
-    drive_preferences(&mut parent, tick(), 0, plx_plex::plex::session::ProfilePrefs { subtitle_size: Some(SubtitleSize::Large), subtitle_position: Some(SubtitlePosition::High), ..Default::default() });
-    assert_eq!(parent.state.values[size_row], plx_os::i18n::msg::settings_playback_subtitle_size_large());
-    assert_eq!(parent.state.values[position_row], plx_os::i18n::msg::settings_playback_subtitle_position_high());
-    plx_media::route::restore_subtitle_size(size);
-    plx_media::route::restore_subtitle_position(position);
-}
-
-/// **The Subtitle color row** sits in the Look group beside Size and Position, reads out the live
-/// pick (white by default) and notices a pick made in the player's Color section, which is the
-/// same preference.
-#[test]
-fn the_audio_page_has_a_subtitle_color_row_that_follows_the_live_pick() {
-    let _serial = plx_base::testlock::serial();
-    let _session = plx_plex::plex::session::TempSession::new("pref-parent-color");
-    let tone = plx_media::player::subtitle_tone();
-    plx_media::player::restore_subtitle_tone(plx_plex::plex::session::SubtitleTone::White);
-    let account = Account::new("pref-parent-color", 15, AudioPreferences::default());
-    let mut parent = loaded_audio_page(&account);
-    let row = parent.form.index_of(&RowId::Field(PickerKind::SubtitleColor)).expect("a Subtitle color row");
-    assert_eq!(row, parent.form.index_of(&RowId::Field(PickerKind::SubtitlePosition)).unwrap() + 1, "right under Position");
-    assert_eq!(parent.state.values[row], plx_os::i18n::msg::widgets_tracks_tone_white());
-    plx_media::player::restore_subtitle_tone(plx_plex::plex::session::SubtitleTone::Yellow);
-    drive_preferences(&mut parent, tick(), 0, plx_plex::plex::session::ProfilePrefs { subtitle_tone: Some(SubtitleTone::Yellow), ..Default::default() });
-    assert_eq!(parent.state.values[row], plx_os::i18n::msg::widgets_tracks_tone_yellow());
-    plx_media::player::restore_subtitle_tone(tone);
-}
-
 /// Every field belongs to exactly the page whose list shows it: the Audio & subtitles page lists
-/// its four account fields and the two Look rows (this app's own) and nothing else, the Video &
+/// its four account fields and the one Style row (Style editor, this app's own) and nothing else, the Video &
 /// playback page the rest of the local ones, so a picker's
 /// `kind()` (its crumb, its copy, whether it loads the Plex account) can never disagree with the
 /// list that opened it.
@@ -310,7 +269,7 @@ fn every_field_reports_the_page_whose_list_shows_it() {
     }
     let audio = FieldListInputs { local: crate::registry::empty_fixture(), kind: Kind::AudioSubtitles, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
         prefs: Some(&prefs), busy: false, show_retry: false, marker_prefs: Default::default(), read_only: false };
-    assert_eq!(fields_of(&audio), &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]);
+    assert_eq!(fields_of(&audio), &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]);
 }
 
 /// The Continue Watching row: shipped default is Open details, the picker lists the two options
@@ -466,15 +425,13 @@ fn playback_rows_are_read_only_while_no_profile_is_seated() {
         let row = audio.form.index_of(&RowId::Field(field)).expect("the account row is listed");
         assert!(!disabled_rows(&audio)[row], "{field:?}: the account fields are not read-only");
     }
-    // …but the Look rows are this app's own per-profile picks, read-only like the Playback rows.
-    for field in [PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor] {
-        let key = RowId::Field(field).key().0;
-        let row = audio.form.index_of(&RowId::Field(field)).expect("the Look row is still listed");
-        assert!(disabled_rows(&audio)[row], "{field:?}: dimmed");
-        let ok = drive(&mut audio, ScreenEvent::Activate(key), key);
-        let right = drive(&mut audio, right_at_edge(), key);
-        assert!(pushed(&ok).is_empty() && pushed(&right).is_empty(), "{field:?}: OK and RIGHT open nothing");
-    }
+    // …but the Style row (Style editor) is this app's own per-profile picks, read-only like the Playback rows.
+    let key = RowId::SubtitleStyle.key().0;
+    let row = audio.form.index_of(&RowId::SubtitleStyle).expect("the Style editor row is still listed");
+    assert!(disabled_rows(&audio)[row], "Subtitle style: dimmed");
+    let ok = drive(&mut audio, ScreenEvent::Activate(key), key);
+    let right = drive(&mut audio, right_at_edge(), key);
+    assert!(pushed(&ok).is_empty() && pushed(&right).is_empty(), "Subtitle style: OK and RIGHT open nothing");
 }
 
 /// **The Player HUD row is read-only with the rest of the Profile rows while nobody is seated**: the row stays on the
@@ -540,12 +497,78 @@ fn automatic_marker_settings_use_separate_grants_and_captured_scope() {
     inputs.marker_prefs = MarkerPrefsView { scope: 9, intro_granted: true, ..Default::default() };
     assert!(fields_of(&inputs).contains(&PickerKind::IntroSkip));
     assert!(!fields_of(&inputs).contains(&PickerKind::CreditsSkip));
-    assert_eq!(options_with_marker(PickerKind::IntroSkip, inputs.quality, inputs.direct_play, None, inputs.marker_prefs),
+    assert_eq!(options_with_marker(PickerKind::IntroSkip, inputs.quality, inputs.direct_play, None, inputs.marker_prefs, plx_os::tv::sound::ReceiverOffer::None),
         MarkerSkipMode::LADDER.into_iter().map(|m| (marker_label(m).into(), Value::IntroSkip(m, 9))).collect::<Vec<_>>());
     inputs.marker_prefs.credits_granted = true;
     assert!(fields_of(&inputs).contains(&PickerKind::CreditsSkip));
     inputs.marker_prefs = Default::default();
-    assert!(options_with_marker(PickerKind::IntroSkip, inputs.quality, inputs.direct_play, None, inputs.marker_prefs).is_empty());
+    assert!(options_with_marker(PickerKind::IntroSkip, inputs.quality, inputs.direct_play, None, inputs.marker_prefs, plx_os::tv::sound::ReceiverOffer::None).is_empty());
+}
+
+#[test]
+fn receiver_audio_picker_gates_hbr_option_and_clamps_stored_hbr_on_core_only_offer() {
+    use plx_os::tv::sound::ReceiverOffer;
+    use plx_plex::plex::session::{ProfilePrefs, ReceiverAudio};
+
+    let core_opts = options_with_marker(
+        PickerKind::ReceiverAudio,
+        Quality::Original,
+        DirectPlayMode::Auto,
+        None,
+        Default::default(),
+        ReceiverOffer::DtsCore,
+    );
+    assert_eq!(
+        core_opts.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
+        vec![
+            Value::ReceiverAudio(ReceiverAudio::Off),
+            Value::ReceiverAudio(ReceiverAudio::DtsCore),
+        ],
+        "webOS 5 DtsCore offer must hide the High-bitrate eARC choice"
+    );
+
+    let hbr_opts = options_with_marker(
+        PickerKind::ReceiverAudio,
+        Quality::Original,
+        DirectPlayMode::Auto,
+        None,
+        Default::default(),
+        ReceiverOffer::DtsCoreAndHbr,
+    );
+    assert_eq!(
+        hbr_opts.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>(),
+        vec![
+            Value::ReceiverAudio(ReceiverAudio::Off),
+            Value::ReceiverAudio(ReceiverAudio::DtsCore),
+            Value::ReceiverAudio(ReceiverAudio::Hbr),
+        ],
+        "webOS 6 DtsCoreAndHbr offer exposes all three receiver audio choices"
+    );
+
+    let mut local_core = crate::registry::ScreenInputs {
+        preferences: Some(ProfilePrefs { receiver_audio: Some(ReceiverAudio::Hbr), ..Default::default() }),
+        receiver_offer: ReceiverOffer::DtsCore,
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_value(PickerKind::ReceiverAudio, Quality::Original, DirectPlayMode::Auto, None, &local_core),
+        Value::ReceiverAudio(ReceiverAudio::DtsCore),
+        "stored Hbr must clamp to DtsCore on a core-only offer so the checked row stays valid"
+    );
+    assert_eq!(
+        field_readout(PickerKind::ReceiverAudio, Quality::Original, DirectPlayMode::Auto, None, &local_core),
+        receiver_audio_label(ReceiverAudio::DtsCore),
+    );
+
+    local_core.receiver_offer = ReceiverOffer::DtsCoreAndHbr;
+    assert_eq!(
+        resolve_value(PickerKind::ReceiverAudio, Quality::Original, DirectPlayMode::Auto, None, &local_core),
+        Value::ReceiverAudio(ReceiverAudio::Hbr),
+    );
+    assert_eq!(
+        field_readout(PickerKind::ReceiverAudio, Quality::Original, DirectPlayMode::Auto, None, &local_core),
+        receiver_audio_label(ReceiverAudio::Hbr),
+    );
 }
 
 // ---- Settings v2 stage 2: the groups, the rows each page lists and the sentences they state -------
@@ -590,8 +613,6 @@ fn video_and_playback_lists_video_player_and_up_next() {
     assert_eq!(groups.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(),
         [msg::settings_playback_group_video(), msg::settings_playback_group_player(), msg::settings_playback_group_up_next()]);
     assert_eq!(groups[2].1, vec![PickerKind::NextEpisode, PickerKind::DeckPress], "Up next");
-    assert!(!fields_of(&all).contains(&PickerKind::SubtitleSize) && !fields_of(&all).contains(&PickerKind::SubtitlePosition) && !fields_of(&all).contains(&PickerKind::SubtitleColor),
-        "subtitle size and position are on Audio & subtitles");
     assert_eq!(["Video", "Player", "Up next"], [msg::settings_playback_group_video(), msg::settings_playback_group_player(), msg::settings_playback_group_up_next()]);
 }
 
@@ -613,38 +634,50 @@ fn intro_and_credits_skip_rows_follow_their_grants_in_the_player_group() {
         "the skips stand in the Player group, ahead of Up next: {order:?}");
 }
 
-/// **Audio & subtitles is Audio, Subtitles and Look**: the account groups wait for the account, the Look
+/// **Audio & subtitles is Audio, Subtitles and Style**: the account groups wait for the account, the Style
 /// rows (this app's own) join them once the page has settled, and a loading page lists nothing.
 #[test]
-fn audio_and_subtitles_lists_audio_subtitles_and_look_once_the_page_has_settled() {
+fn audio_and_subtitles_lists_audio_subtitles_and_style_once_the_page_has_settled() {
     use plx_os::i18n::msg;
     let _serial = plx_base::testlock::serial();
     let prefs = AudioPreferences::default();
     let loaded = inputs_of(Kind::AudioSubtitles, Some(&prefs));
     let groups = groups_listed(&loaded);
     let headers: Vec<&str> = groups.iter().filter(|(_, f)| !f.is_empty()).map(|(h, _)| h.as_str()).collect();
-    assert_eq!(headers, [msg::settings_audio_group_audio(), msg::settings_audio_group_subtitles(), msg::settings_audio_group_look()]);
+    assert_eq!(headers, [msg::settings_audio_group_audio(), msg::settings_audio_group_subtitles()], "the pickers' groups");
     let by_header = |h: &str| groups.iter().find(|(x, _)| x == h).map(|(_, f)| f.clone()).unwrap();
     assert_eq!(by_header(msg::settings_audio_group_audio()), vec![PickerKind::AudioLanguage]);
     assert_eq!(by_header(msg::settings_audio_group_subtitles()), vec![PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]);
-    assert_eq!(by_header(msg::settings_audio_group_look()), vec![PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]);
+    assert_eq!(style_labels(&loaded), vec![msg::settings_subtitle_style_editor().to_string()], "Style is the one Style editor row");
     // loading: nothing listed, so the first landing seats the page's top row
     assert!(fields_of(&FieldListInputs { busy: true, show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }).is_empty());
+    assert!(style_labels(&FieldListInputs { busy: true, show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }).is_empty());
     assert!(fields_of(&inputs_of(Kind::AudioSubtitles, None)).is_empty());
-    // a failed load: Retry and the Look rows (they never needed the account)
-    assert_eq!(fields_of(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }),
-        vec![PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]);
+    // a failed load: Retry and the Style editor row (it never needed the account)
+    assert!(fields_of(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }).is_empty());
+    assert_eq!(style_labels(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }),
+        vec![msg::settings_subtitle_style_editor().to_string()]);
 }
 
-/// The Retry button stands after the account groups and ahead of Look, and only for the account page.
+/// The labels of the Style group's rows as the page builds them.
+fn style_labels(inputs: &FieldListInputs<'_>) -> Vec<String> {
+    let mut form: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
+    form.set(field_form(inputs), None);
+    form.table.sections.iter()
+        .filter(|section| section.header == plx_os::i18n::msg::settings_audio_group_style())
+        .flat_map(|section| section.rows.iter().map(|row| row.label.to_string()))
+        .collect()
+}
+
+/// The Retry button stands after the account groups and ahead of Style, and only for the account page.
 #[test]
-fn the_retry_button_stands_between_the_account_groups_and_look() {
+fn the_retry_button_stands_between_the_account_groups_and_style() {
     let _serial = plx_base::testlock::serial();
     let mut form: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
     form.set(field_form(&FieldListInputs { show_retry: true, ..inputs_of(Kind::AudioSubtitles, None) }), None);
     let retry = form.index_of(&RowId::Retry).expect("Retry is listed after a failed load");
-    let size = form.index_of(&RowId::Field(PickerKind::SubtitleSize)).unwrap();
-    assert!(retry < size);
+    let style = form.index_of(&RowId::SubtitleStyle).unwrap();
+    assert!(retry < style);
     let mut playback: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
     playback.set(field_form(&FieldListInputs { show_retry: true, ..inputs_of(Kind::Playback, None) }), None);
     assert!(playback.index_of(&RowId::Retry).is_none(), "Video & playback has no account to retry");
@@ -663,10 +696,10 @@ fn default_quality_reads_overridden_while_direct_play_is_forced() {
     assert_ne!(field_readout(PickerKind::Quality, Quality::Original, DirectPlayMode::Auto, None, crate::registry::empty_fixture()), "Overridden");
 }
 
-/// **The sentence each field-list row states**: a Playback row and a Look row their own explanation,
+/// **The sentence each field-list row states**: a Playback row and the Style editor row their own explanation,
 /// an account row, the Retry button and the Player HUD the page's, a status the page's whatever has
 /// focus, Default quality under Force the overridden sentence ahead of its own, and nobody seated the
-/// page's (Playback) or the unseated sentence (Look).
+/// page's (Playback) or the unseated sentence (Style).
 #[test]
 fn every_field_list_row_states_its_own_sentence() {
     use plx_os::i18n::msg;
@@ -679,11 +712,10 @@ fn every_field_list_row_states_its_own_sentence() {
         PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RemoteControl, PickerKind::NextEpisode, PickerKind::DeckPress] {
         assert_eq!(sentence(Kind::Playback, Some(&RowId::Field(field)), false, false, &seated), field.copy(), "{field:?}");
     }
-    for field in [PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor] {
-        assert_eq!(sentence(Kind::AudioSubtitles, Some(&RowId::Field(field)), false, false, &seated), field.copy(), "{field:?}: the Look rows state their own");
-        assert_eq!(sentence(Kind::AudioSubtitles, Some(&RowId::Field(field)), false, false, &Whose::Nobody), msg::settings_playback_unseated(),
-            "{field:?}: nobody seated says a profile has to be chosen");
-    }
+    assert_eq!(sentence(Kind::AudioSubtitles, Some(&RowId::SubtitleStyle), false, false, &seated), msg::settings_subtitle_style_copy(),
+        "the Style editor row states its own");
+    assert_eq!(sentence(Kind::AudioSubtitles, Some(&RowId::SubtitleStyle), false, false, &Whose::Nobody), msg::settings_playback_unseated(),
+        "and names the missing seat");
     for field in [PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles] {
         assert_eq!(sentence(Kind::AudioSubtitles, Some(&RowId::Field(field)), false, false, &seated), page, "{field:?}: the account rows have none of their own");
     }
@@ -727,13 +759,14 @@ fn retained_profile_identity_does_not_follow_an_ambient_seat_change() {
 fn the_field_rows_name_themselves_with_distinct_ids() {
     use PickerKind as K;
     let fields = [
-        K::Quality, K::DirectPlay, K::SubtitleSize, K::SubtitlePosition, K::SubtitleColor, K::HdrOverlay,
+        K::Quality, K::DirectPlay, K::HdrOverlay,
         K::NextEpisode, K::SkipInterval, K::DeckPress, K::AudioLanguage, K::SubtitleMode, K::SubtitleLanguage,
         K::ForcedSubtitles, K::UiResolution, K::InstantDpadSeeking, K::RemoteControl, K::UriEngine, K::DolbyVision, K::DetailAutoplay, K::IntroSkip,
         K::CreditsSkip,
     ];
     let mut names: Vec<&str> = fields.iter().map(|k| RowId::Field(*k).a11y().expect("a field names itself")).collect();
     names.push(RowId::PlayerHud.a11y().expect("the HUD row names itself"));
+    names.push(RowId::SubtitleStyle.a11y().expect("the Subtitle style row names itself"));
     names.push(RowId::Retry.a11y().expect("Retry names itself"));
     assert!(names.iter().all(|n| plx_ui::a11y::is_name(n)), "a name outside the id grammar: {names:?}");
     let before = names.len();

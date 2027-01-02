@@ -1967,6 +1967,22 @@ pub enum ConsentCmd {
     Record { errors: bool, usage: bool },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionMenuRow {
+    pub screen_kind: u32,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionAction {
+    OpenScreen { kind: u32, replace: bool },
+    CloseScreen,
+    ResumePendingPlay,
+    CancelPendingPlay,
+    RefreshInputs,
+}
+
 /// Commands requiring app-owned resources. The runner executes these at their dispatcher FIFO
 /// head; the historical phase annotations below describe their original migration boundaries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2010,6 +2026,20 @@ pub enum LoopReq {
     /// Lab builds only, and it changes no route: the tester stays where they were and the toast
     /// says what happened.
     AccountSendDiagnostics,
+    /// Toggle automatic update checks in device state (`update-check.json`).
+    SetUpdateCheck(bool),
+    /// Mark the currently offered update notice dot as seen when opening the Account menu.
+    UpdateNoticeSeen,
+    /// User chose "Update available" in the Account menu: try HBC first, else open `UpdatePanel`.
+    OpenUpdate,
+    /// Open a host-provided extension screen (`AppArg::Extension(kind)`).
+    OpenExtension(u32),
+    /// An action emitted by an active extension screen (`ExtensionScreen::step`).
+    Extension(ExtensionAction),
+}
+
+pub fn room_press(elem: u32) -> Option<LoopReq> {
+    (elem == plx_ui::widgets::TAB_KEY_ROOM).then_some(LoopReq::OpenSettings(SettingsPage::WatchParty))
 }
 
 /// Any host that carries this bundle. The screens under `screens/` are written against it, so the
@@ -2039,6 +2069,7 @@ pub mod word {
     /// `route=` word (`Route::Account`) while the menu was a legacy popover with a route of its
     /// own, and `tests/manifest.json`'s `home-acct-glass` scene was re-keyed with it.
     pub const ACCOUNT: &str = "account";
+    pub const UPDATE_PANEL: &str = "update_panel";
     /// The item context menu (`screens::item_menu`). An `overlay=` word since phase 10 — it was a
     /// `route=` word (`Route::ItemMenu { over }`) while the menu was a legacy popover with a route
     /// of its own, and `tests/manifest.json`'s `item-menu` scene was re-keyed with it. The
@@ -2073,6 +2104,7 @@ pub mod word {
     pub const HUD_DETAIL: &str = "hud-detail";
     pub const HUD_ABOUT: &str = "hud-about";
     pub const HUD_PREVIEW: &str = "hud-preview";
+    pub const SUBTITLE_STYLE: &str = "subtitle-style";
     pub const WATCH_PARTY: &str = "watch-party";
     pub const WATCH_PARTY_JOIN: &str = "watch-party-join";
     pub const CONSENT: &str = "consent";
@@ -2535,6 +2567,8 @@ pub enum AppArg {
     /// The Collection page's summary sheet — the About panel over `collection::current()`. **It
     /// carries nothing**, for `PersonBio`'s reasons.
     CollectionAbout,
+    /// Fallback update instructions Alert sheet when Homebrew Channel cannot be launched automatically.
+    UpdatePanel,
     /// plex.tv sign-in (QR) — shown when there is no usable session.
     Login,
     /// The "who's watching" Plex Home picker.
@@ -2584,6 +2618,8 @@ pub enum AppArg {
     /// The first-run consent question, rooted at this stage byte (0 for every real opening;
     /// `screens::consent`'s `STAGE_PRODUCT` for `/tmp/plxnative-consent=product`).
     FirstRunConsent(u8),
+    /// A product extension screen mounted outside public `plx_screens` (`ScreenId(1000 + kind)`).
+    Extension(u32),
 }
 
 /// Data-only frame probe policy. A new ordinary screen selects `Generic` here; it does not
@@ -2617,10 +2653,11 @@ impl AppArg {
             Self::Content(ContentArg::Person { .. } | ContentArg::Filmography { .. }) => ("person", Content),
             Self::Content(ContentArg::Collection(_)) => ("collection", Content),
             Self::Content(ContentArg::Catalog { .. }) => ("catalog", Content),
+            Self::Extension(_) => ("extension", Generic),
             Self::Settings(_) | Self::FirstRunConsent(_) | Self::LibraryMenu(_)
             | Self::AccountMenu | Self::WatchlistMenu(_) | Self::ItemMenu(_)
             | Self::PlayerOverlay(_) | Self::AltSources(_) | Self::VersionsPanel(_)
-            | Self::PreplayPanel(_) | Self::ChannelEntry(_) | Self::LiveTvFilter(_) | Self::TracksPanel(_) | Self::AboutPanel | Self::PersonBio | Self::CollectionAbout => ("", Surface),
+            | Self::PreplayPanel(_) | Self::ChannelEntry(_) | Self::LiveTvFilter(_) | Self::TracksPanel(_) | Self::AboutPanel | Self::PersonBio | Self::CollectionAbout | Self::UpdatePanel => ("", Surface),
         };
         RouteProbe { word, kind }
     }
@@ -2652,10 +2689,11 @@ pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryC
      PreplayPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>,source:{Page,Failed{part_id:u64}}},\
      ChannelEntry{host:u32,digits:str,playing:Option<{sid:u32,dvr:str,channel:str}>},\
      LiveTvFilter{host:u32,chosen:u32,anchor:[u32;4],opener:{entry:u32,elem:u32}},\
-     TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
+     TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,UpdatePanel,AccountMenu,\
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32},Catalog{state:u32},WatchlistAdd{hex:str},HeroOverflow{rows:len,delete:Option<{kind:u32,rk:str,title:str,show_rk:str}>}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool,catalog:Option<{guid:str}>},\
-     WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]}}";
+     WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]},\
+     Extension(u32)}";
 
 /// Append-only page samples for heartbeat/scenario validation. Adding an ordinary screen
 /// extends this registration census here, never a central application test table.
@@ -2673,6 +2711,7 @@ pub fn every_page_arg() -> Vec<AppArg> {
         AppArg::Content(ContentArg::Catalog { hex: [0; 12] }),
         AppArg::Search, AppArg::Watchlist, AppArg::Player, AppArg::LiveTv,
         AppArg::ServerSetup,
+        AppArg::Extension(0),
     ]
 }
 
@@ -2705,6 +2744,8 @@ impl LogicalState for AppArg {
             Self::ChannelEntry(arg) => { c.u32(16); arg.write(c); }
             // 17, forward of number entry's 16.
             Self::LiveTvFilter(arg) => { c.u32(17); arg.write(c); }
+            // 18, forward of LiveTvFilter's 17.
+            Self::UpdatePanel => { c.u32(18); }
             // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
             // then the route's own — so a recording taken before the fold and one taken after are
             // byte-comparable at every page frame. Only the SHAPE STRING moved, which is what the
@@ -2727,6 +2768,7 @@ impl LogicalState for AppArg {
             Self::Content(arg) => { c.u32(1); arg.write(c); }
             Self::Settings(page) => { c.u32(2); page.write(c); }
             Self::FirstRunConsent(stage) => { c.u32(3).u8(*stage); }
+            Self::Extension(kind) => { c.u32(0).u32(15).u32(*kind); }
         }
     }
     fn probe(&self, out: &mut String) { out.push_str("app_arg"); }
@@ -2764,7 +2806,9 @@ impl plx_ui::screen::ScreenArg for AppArg {
             | AppArg::TracksPanel(_)
             | AppArg::AboutPanel
             | AppArg::PersonBio
-            | AppArg::CollectionAbout => Chrome::None,
+            | AppArg::CollectionAbout
+            | AppArg::UpdatePanel
+            | AppArg::Extension(_) => Chrome::None,
         }
     }
     fn id(&self) -> ScreenId {
@@ -2827,6 +2871,10 @@ impl plx_ui::screen::ScreenArg for AppArg {
             AppArg::ChannelEntry(_) => 33,
             // 34, forward of number entry's 33.
             AppArg::LiveTvFilter(_) => 34,
+            // 35, forward of LiveTvFilter's 34.
+            AppArg::UpdatePanel => 35,
+            // Product extension screens: distinct ScreenId per kind so same_instance never conflates them.
+            AppArg::Extension(kind) => 1000u32.saturating_add(*kind),
         })
     }
     fn title(&self) -> Option<&str> {
@@ -2983,6 +3031,9 @@ where
             AppArg::CollectionAbout => Box::new(
                 crate::about_panel::AboutPanelScreen::collection(entry),
             ),
+            AppArg::UpdatePanel => Box::new(
+                crate::account_menu::update_panel::UpdatePanelScreen::new(entry),
+            ),
             AppArg::Content(ContentArg::Detail { sid, rk }) => {
                 let mut page = crate::detail::DetailScreen::new(entry, *sid, rk.clone(), H::hubs(cx));
                 // No `RequestDetail` push here: `DetailScreen`'s own `Enter(Fresh)` handler (fired
@@ -3105,8 +3156,61 @@ where
                 Family::FirstRunConsent,
                 SettingsPage::ConsentStage(*stage),
             )),
+            AppArg::Extension(_) => Box::new(InertExtensionScreen),
         }
     }
+}
+
+/// Inert fallback returned when no [`crate::registry::AppArg::Extension`] screen is mounted
+/// (public OSS / `NoProductExtension`, `every_page_arg()`, or an unmounted `kind`).
+pub struct InertExtensionScreen;
+
+struct InertExtensionState;
+
+impl LogicalState for InertExtensionState {
+    fn write(&self, c: &mut Canon) {
+        c.u32(0);
+    }
+    fn probe(&self, out: &mut String) {
+        out.push_str("extension");
+    }
+}
+
+static INERT_EXTENSION_STATE: InertExtensionState = InertExtensionState;
+
+impl<H: Host<Elem = u32, Fx = AppFx, Msg = AppMsg>> plx_machine::machine::Machine<H> for InertExtensionScreen {
+    type Ev = plx_ui::screen::ScreenEvent<H>;
+    fn step(&mut self, _: &Self::Ev, _: &Cx<'_, H>, _: &mut Effects<'_, H>) -> plx_machine::machine::Handled {
+        plx_machine::machine::Handled::No
+    }
+}
+
+impl<H: Host<Elem = u32>> plx_ui::screen::Focusable<H> for InertExtensionScreen {
+    fn groups(&self, _: &Cx<'_, H>, _: &mut Vec<plx_ui::screen::GroupSpec>) {}
+    fn group_of(&self, _: &u32, _: &Cx<'_, H>) -> Option<plx_machine::machine::GroupId> { None }
+    fn neighbour(&self, _from: plx_machine::machine::FocusKey<u32>, _: plx_ui::screen::Dir, _: &Cx<'_, H>) -> plx_ui::screen::Step<u32> {
+        plx_ui::screen::Step::Edge
+    }
+    fn place(&self, _: &u32, _: &Cx<'_, H>, _: plx_ui::screen::At) -> Option<plx_ui::screen::Placed> { None }
+    fn reconcile(&self, want: plx_machine::machine::FocusKey<u32>, _: &Cx<'_, H>) -> plx_machine::machine::FocusKey<u32> { want }
+    fn seat(&self, _: plx_machine::machine::GroupId, _: plx_ui::screen::Placed, cx: &Cx<'_, H>) -> plx_machine::machine::FocusKey<u32> {
+        plx_machine::machine::FocusKey {
+            entry: match cx.owner {
+                plx_machine::machine::InputOwner::Entry(e) => e,
+                _ => EntryId(0),
+            },
+            elem: 0,
+        }
+    }
+}
+
+impl<H: Host<Elem = u32, Fx = AppFx, Msg = AppMsg>> Screen<H> for InertExtensionScreen {
+    fn name(&self) -> &'static str { "extension" }
+    fn state(&self) -> &dyn LogicalState { &INERT_EXTENSION_STATE }
+    fn crumb(&self, _: &Cx<'_, H>) -> Option<std::borrow::Cow<'_, str>> { None }
+    fn prepare(&mut self, _: &mut plx_ui::frame::Budget, _: &Cx<'_, H>) {}
+    fn draw(&mut self, _: &mut plx_ui::screen::DrawFrame<'_, '_, H>) {}
+    fn render(&self) -> plx_ui::screen::RenderStrategy { plx_ui::screen::RenderStrategy::Page }
 }
 
 /// **Every `AppArg` a SURFACE can be presented with, one per variant** — the domain the heartbeat's
@@ -3197,6 +3301,7 @@ pub fn every_surface_arg() -> Vec<AppArg> {
         AppArg::AboutPanel,
         AppArg::PersonBio,
         AppArg::CollectionAbout,
+        AppArg::UpdatePanel,
     ];
     // The player's panels are ONE screen with several kinds, and each answers a different
     // `Screen::name` — so every kind is listed, not one representative.
@@ -3217,6 +3322,7 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::AboutPanel
             | AppArg::PersonBio
             | AppArg::CollectionAbout
+            | AppArg::UpdatePanel
             | AppArg::PlayerOverlay(_)
             | AppArg::Settings(_)
             | AppArg::FirstRunConsent(_) => {}
@@ -3234,7 +3340,8 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::Watchlist
             | AppArg::LiveTv
             | AppArg::Player
-            | AppArg::Content(_) => {
+            | AppArg::Content(_)
+            | AppArg::Extension(_) => {
                 panic!("a page argument is not a surface: its word is `route=`")
             }
         }
@@ -3305,6 +3412,8 @@ pub const SCREEN_SHAPES: &[&str] = &[
     crate::channel_entry_panel::SHAPE,
     crate::livetv::filter_menu::SHAPE,
     "ServerSetupV1{phase:u8,editing:bool,address:str,message:str}",
+    "Extension{kind:u32}",
+    crate::account_menu::update_panel::SHAPE,
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -3545,7 +3654,9 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // (`HeroOverflow{rows:len,delete:Option<…>}`). Previous pin: 0x0c73_d7b2_0b49_1548.
 // Re-record incompatible replay anchors.
 // Server Setup joins the registered screen inventory. Previous pin: 0x4987_1f2b_9eb5_3126.
-const SCREEN_SHAPES_PIN: u64 = 0xa875_ce12_5828_f241;
+// Store Paywall & Distribution (M1.1): add `AppArg::Extension(u32)` (`ARG_SHAPE`) and `"Extension{kind:u32}"` (`SCREEN_SHAPES`).
+// In-app update fallback sheet (#1607): add `AppArg::UpdatePanel` (`ARG_SHAPE`) and `account_menu::update_panel::SHAPE` (`SCREEN_SHAPES`).
+const SCREEN_SHAPES_PIN: u64 = 0x757e_b193_3f46_c117;
 
 #[cfg(test)]
 mod arg_tests {
@@ -3930,6 +4041,7 @@ mod a11y_coverage_tests {
             AppArg::AboutPanel => Covered("AboutPanel", crate::about_panel::tests::about_panel_conforms),
             AppArg::PersonBio => Covered("PersonBio", crate::person_bio::tests::person_bio_conforms),
             AppArg::CollectionAbout => Covered("CollectionAbout", crate::about_panel::tests::collection_about_conforms),
+            AppArg::UpdatePanel => Covered("UpdatePanel", crate::account_menu::update_panel::tests::update_panel_conforms),
             AppArg::Login => Covered("Login", crate::login::tests::login_conforms),
             AppArg::ServerSetup => Covered(
                 "ServerSetup",
@@ -3980,17 +4092,19 @@ mod a11y_coverage_tests {
                 SettingsPage::HudDetail(_) => Covered("Settings::HudDetail", crate::hud_settings::tests::hud_detail_conforms),
                 SettingsPage::HudAbout(_) => Covered("Settings::HudAbout", crate::hud_settings::tests::hud_about_conforms),
                 SettingsPage::HudPreview(_) => Covered("Settings::HudPreview", crate::hud_settings::tests::hud_preview_conforms),
+                SettingsPage::SubtitleStyle => Covered("Settings::SubtitleStyle", crate::preferences::subtitle_style_conforms),
                 SettingsPage::WatchParty => Covered("Settings::WatchParty", || surface(SettingsPage::WatchParty)),
                 SettingsPage::WatchPartyJoin => Covered("Settings::WatchPartyJoin", || surface(SettingsPage::WatchPartyJoin)),
             },
             AppArg::FirstRunConsent(_) => Covered("FirstRunConsent", crate::settings::root_navigation_tests::first_run_consent_conforms),
+            AppArg::Extension(_) => Coverage::Pending("Extension", "external ProductExtension screen mounted outside public plyn-tv/plyn"),
         }
     }
 
     /// How many leaf arms the table has: the length of the census `every_arm()` builds, one entry per leaf arm of
     /// [`coverage`]. A new arm fails [`coverage`] to compile, and then this to pass until the census
     /// below holds it too.
-    const ARMS: usize = 57;
+    const ARMS: usize = 60;
 
     /// **A value of every leaf arm** the table names: the registry's own page and surface censuses, plus
     /// the arms those leave out (Filmography and every Settings page).
@@ -4027,6 +4141,7 @@ mod a11y_coverage_tests {
                 SettingsPage::HudDetail(sha),
                 SettingsPage::HudAbout(sha),
                 SettingsPage::HudPreview(sha),
+                SettingsPage::SubtitleStyle,
                 SettingsPage::WatchParty,
                 SettingsPage::WatchPartyJoin,
             ]

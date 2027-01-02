@@ -900,6 +900,194 @@ fn server_stop_is_visible_while_dashboard_cleanup_waits_and_retires_the_row_once
     assert!(remaining[1].contains("/transcode/universal/stop"));
 }
 
+/// Issue #1702: an in-flight `/:/timeline` POST for an encoder the client has already replaced
+/// (ABR commit or transcode reload) can be answered by PMS with `terminationCode: 2005`
+/// ("Client stopped playback") because the client's own stop raced ahead of the answer. A stop
+/// returned for a locally retired route must not fail the replacement route.
+#[test]
+fn a_retired_session_termination_in_flight_does_not_stop_the_replacement_route() {
+    use std::time::Duration;
+
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    drain_scrobble();
+    crate::player::SHARED.reset_session();
+    let (port, rx, release, _server) = held_pms_answering(
+        1,
+        r#"{"MediaContainer":{"size":0,"terminationCode":2005,"terminationText":"Client stopped playback"}}"#,
+    );
+    let lease = playing_on_port(&mut ps, "logical-1702-abr-1", port);
+    let reporter = std::thread::spawn(move || {
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Playing, 10_000, 60_000)
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("playing(abr-1)");
+    commit_hls_encoder("logical-1702-abr-2");
+
+    release.send(()).unwrap();
+    let first_outcome = reporter.join().unwrap();
+    let stop_applied_after_first = crate::player::server_stop_applies(&ps);
+    let shape_after_first = crate::player::error_for_test(&ps);
+    let encoder_after_first = active_encoder();
+
+    let next_outcome =
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Playing, 20_000, 60_000);
+    let remaining = requests_until_quiet(&rx);
+    let stop_applied_after_second = crate::player::server_stop_applies(&ps);
+    let encoder_after_second = active_encoder();
+    leave_recording_pms_case(&mut ps);
+    crate::player::SHARED.reset_session();
+
+    assert!(
+        first.contains("state=playing")
+            && first.contains("X-Plex-Session-Identifier=logical-1702-abr-1"),
+        "first request must target abr-1: {first}"
+    );
+    assert_eq!(
+        first_outcome,
+        TimelineReportOutcome::Sent,
+        "a stale 2005 for retired abr-1 must keep the active lease alive"
+    );
+    assert!(!stop_applied_after_first, "stale 2005 must not apply a server stop");
+    assert_ne!(
+        shape_after_first.kind,
+        crate::player::FailureKind::ServerStopped,
+        "stale 2005 must not fail playback as ServerStopped: {:?}",
+        shape_after_first
+    );
+    assert_eq!(encoder_after_first, "logical-1702-abr-2");
+    assert_eq!(next_outcome, TimelineReportOutcome::Sent);
+    assert!(!stop_applied_after_second);
+    assert_eq!(encoder_after_second, "logical-1702-abr-2");
+    assert_eq!(
+        remaining.len(),
+        2,
+        "next report must send stopped(abr-1, continuing=1) then playing(abr-2): {remaining:#?}"
+    );
+    assert!(
+        remaining[0].contains("state=stopped")
+            && remaining[0].contains("continuing=1")
+            && remaining[0].contains("X-Plex-Session-Identifier=logical-1702-abr-1")
+            && remaining[0].contains("time=20000"),
+        "retired session must still be retired with continuing=1: {}",
+        remaining[0]
+    );
+    assert!(
+        remaining[1].contains("state=playing")
+            && !remaining[1].contains("continuing")
+            && remaining[1].contains("X-Plex-Session-Identifier=logical-1702-abr-2"),
+        "replacement route must resume timeline reporting: {}",
+        remaining[1]
+    );
+}
+
+/// Issue #1702 reload variant: when a transcode seek/reload replaces both the active encoder and
+/// the Engine lease (`begin_engine_teardown(true)`) while the old lease's POST is in flight, a
+/// `2005` termination on that POST retires the old reporter without failing the replacement route,
+/// and the replacement reporter still retires `abr-1` with `continuing=1` before `playing(abr-2)`.
+#[test]
+fn a_retired_session_termination_during_reload_exits_old_reporter_without_stopping_replacement() {
+    use std::time::Duration;
+
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    drain_scrobble();
+    crate::player::SHARED.reset_session();
+    let (port, rx, release, _server) = held_pms_answering(
+        1,
+        r#"{"MediaContainer":{"size":0,"terminationCode":2005,"terminationText":"Client stopped playback"}}"#,
+    );
+    let old_lease = playing_on_port(&mut ps, "logical-1702-abr-1", port);
+    let old_reporter = std::thread::spawn(move || {
+        report_timeline_detailed(&old_lease, plx_plex::plex::TimelineState::Playing, 10_000, 60_000)
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("playing(abr-1)");
+    commit_hls_encoder("logical-1702-abr-2");
+    begin_engine_teardown(true);
+
+    release.send(()).unwrap();
+    let old_outcome = old_reporter.join().unwrap();
+    let stop_applied = crate::player::server_stop_applies(&ps);
+    let shape = crate::player::error_for_test(&ps);
+    let encoder = active_encoder();
+
+    let new_lease = begin_timeline_reporting(&ps).expect("replacement reporter lease");
+    let new_outcome =
+        report_timeline_detailed(&new_lease, plx_plex::plex::TimelineState::Playing, 20_000, 60_000);
+    let remaining = requests_until_quiet(&rx);
+    leave_recording_pms_case(&mut ps);
+    crate::player::SHARED.reset_session();
+
+    assert!(first.contains("state=playing") && first.contains("logical-1702-abr-1"));
+    assert_eq!(
+        old_outcome,
+        TimelineReportOutcome::Retired,
+        "old lease ended at teardown, so its reporter exits after ignoring the stale stop"
+    );
+    assert!(!stop_applied, "stale 2005 on old lease must not fail the replacement");
+    assert_ne!(shape.kind, crate::player::FailureKind::ServerStopped);
+    assert_eq!(encoder, "logical-1702-abr-2");
+    assert_eq!(new_outcome, TimelineReportOutcome::Sent);
+    assert_eq!(remaining.len(), 2, "stopped(abr-1, continuing=1) then playing(abr-2): {remaining:#?}");
+    assert!(
+        remaining[0].contains("state=stopped")
+            && remaining[0].contains("continuing=1")
+            && remaining[0].contains("X-Plex-Session-Identifier=logical-1702-abr-1"),
+        "{}",
+        remaining[0]
+    );
+    assert!(
+        remaining[1].contains("state=playing")
+            && !remaining[1].contains("continuing")
+            && remaining[1].contains("X-Plex-Session-Identifier=logical-1702-abr-2"),
+        "{}",
+        remaining[1]
+    );
+}
+
+/// Positive control: a `2006` server-admin stop returned while the same route/session is still
+/// current (even if an un-committed claim entered `Applying` in flight) still ends playback.
+#[test]
+fn an_admin_termination_while_the_same_route_is_still_current_still_ends_playback() {
+    use std::time::Duration;
+
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    drain_scrobble();
+    crate::player::SHARED.reset_session();
+    let (port, rx, release, _server) = held_pms_answering(
+        1,
+        r#"{"MediaContainer":{"size":0,"terminationCode":2006,"terminationText":"stopped by the admin"}}"#,
+    );
+    let lease = playing_on_port(&mut ps, "logical-1702-admin-1", port);
+    let reporter = std::thread::spawn(move || {
+        report_timeline_detailed(&lease, plx_plex::plex::TimelineState::Playing, 10_000, 60_000)
+    });
+    let first = rx.recv_timeout(Duration::from_secs(5)).expect("playing(admin-1)");
+    force_applying_for_test(99);
+
+    release.send(()).unwrap();
+    let outcome = reporter.join().unwrap();
+    let lines = requests_until_quiet(&rx);
+    let stop_applied = crate::player::server_stop_applies(&ps);
+    let shape = crate::player::error_for_test(&ps);
+    leave_recording_pms_case(&mut ps);
+    crate::player::SHARED.reset_session();
+
+    assert!(first.contains("state=playing"));
+    assert_eq!(outcome, TimelineReportOutcome::Retired);
+    assert!(stop_applied);
+    assert_eq!(shape.kind, crate::player::FailureKind::ServerStopped);
+    assert_eq!(shape.detail, "stopped by the admin");
+    assert_eq!(lines.len(), 1, "retired continuing=1 stopped must be sent: {lines:#?}");
+    assert!(
+        lines[0].contains("state=stopped")
+            && lines[0].contains("continuing=1")
+            && lines[0].contains("X-Plex-Session-Identifier=logical-1702-admin-1"),
+        "{}",
+        lines[0]
+    );
+}
+
 fn leave_recording_pms_case(ps: &mut crate::route::PlaybackSession) {
     plx_plex::plex::reset_servers_for_test();
     reset_session(ps);
@@ -1360,43 +1548,7 @@ fn live_pms_with_codecs(decision_refused: bool, video: &str, audio: &str)
     let live_decided = String::from_utf8_lossy(LIVE_DECIDED)
         .replace("\"h264\"", &format!("\"{video}\""))
         .replace("\"aac\"", &format!("\"{audio}\""));
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-    listener.set_nonblocking(true).unwrap();
-    let port = listener.local_addr().unwrap().port() as i32;
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while std::time::Instant::now() < deadline {
-            match plx_base::testnet::accept(&listener) {
-                Ok((mut socket, _)) => {
-                    let first = drain_http(&mut socket);
-                    let decision = first.starts_with("GET /video/:/transcode/universal/decision?");
-                    if decision && decision_refused {
-                        // PMS 1.43.3 on the TV, 2026-10-21: "unable to find a matching profile".
-                        write_status(&mut socket, 400);
-                    } else {
-                        let body = if first.starts_with("POST /livetv/dvrs/7/channels/C101.242.ersatztv.org/tune") {
-                            LIVE_TUNED
-                        } else if decision {
-                            if query_param(&first, "directPlay") == Some("0") {
-                                LIVE_TRANSCODED
-                            } else {
-                                live_decided.as_bytes()
-                            }
-                        } else {
-                            EMPTY_MC
-                        };
-                        write_json(&mut socket, body);
-                    }
-                    if tx.send(first).is_err() {
-                        return;
-                    }
-                }
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(4)),
-            }
-        }
-    });
-    (port, rx)
+    live_pms_custom(decision_refused, live_decided, Some(LIVE_TRANSCODED))
 }
 
 fn assert_live_conversion(video: &str, audio: &str, no_video_copy: bool) {
@@ -1502,7 +1654,7 @@ fn a_live_switch_waits_for_the_abandoned_tune_to_free_its_tuner() {
     if let Ok(early) = wire_rx.recv_timeout(Duration::from_millis(200)) { requests.push(early); }
     release_tx.send(()).unwrap();
     let finished = wait_resolve_workers_for_test(Duration::from_secs(10));
-    let landing = PLAY_SLOT.lock().unwrap().take();
+    let landing = take_landing_for_test();
     cancel_play(&mut ps);
     assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
     done_tx.send(()).unwrap();
@@ -1527,7 +1679,7 @@ fn live_resolve_fence_times_out_cancels_and_waits_for_retirement() {
     let _guard = fresh_registry(&mut ps);
     cancel_play(&mut ps);
     assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
-    let gen = PLAY_GEN.load(Ordering::SeqCst);
+    let gen = resolve_gen();
     let older = ResolveWorker::enter();
     let current = ResolveWorker::enter();
     assert!(!current.wait_for_previous(gen, Duration::ZERO), "timeout must refuse another tune");
@@ -1943,14 +2095,13 @@ fn a_live_build_that_unwinds_after_its_tune_stops_the_recording_once() {
     assert!(request.starts_with("POST /livetv/"), "{request}");
     assert_eq!(query_param(&request, "X-Plex-Session-Identifier"), Some(session.as_str()));
 
-    *PLAY_SLOT.lock().unwrap() = Some(PlayLanding {
-        gen: PLAY_GEN.load(Ordering::SeqCst),
-        trace_generation: 0,
-        contract_revision: desired_contract_revision(),
-        candidate_purpose: CandidatePurpose::NewCandidate,
+    let _ = seed_play_landing_for_test(
+        0,
+        desired_contract_revision(),
+        CandidatePurpose::NewCandidate,
         plan,
-        rk: String::new(),
-    });
+        String::new(),
+    );
     let mut meta = plx_data::stores::metadata::MetadataStore::default();
     assert!(pump_play(&mut ps, &mut meta).is_none(), "a half-built source never plays");
     assert!(wait_resolve_workers_for_test(Duration::from_secs(5)), "cleanup releases the tune fence");
@@ -1990,6 +2141,212 @@ fn a_full_stop_retires_the_live_request_but_replacement_keeps_its_descriptor() {
         assert!(matches!(dispatch_refusal_conversion(&mut ps, 0, video), RecoveryDispatch::Refused));
     }
     crate::player::stop_playback(&mut ps, &mut adapter);
+}
+
+const LIVE_TRANSCODED_VIDEO_ONLY: &[u8] = br#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{
+    "decision":"transcode","Stream":[{"streamType":1,"codec":"h264"}]
+    }]}]}]}}"#;
+
+const LIVE_TRANSCODED_EMPTY_AUDIO_CODEC: &[u8] = br#"{"MediaContainer":{"Metadata":[{"Media":[{"Part":[{
+    "decision":"transcode","Stream":[{"streamType":1,"codec":"h264"},{"streamType":2,"codec":""}]
+    }]}]}]}}"#;
+
+fn live_decided_video_only(video: &str) -> String {
+    format!(
+        r#"{{"MediaContainer":{{"Metadata":[{{"Media":[{{"videoCodec":"{video}","Part":[{{"key":"/livetv/sessions/9b9fe727-0000-46db-b94c-ef512e3e61d2/cid-live/index.m3u8?offset=-1.000000","decision":"directplay","Stream":[{{"streamType":1,"codec":"{video}"}}]}}]}}]}}]}}}}"#
+    )
+}
+
+fn live_pms_custom(
+    decision_refused: bool,
+    live_decided: String,
+    transcoded_body: Option<&'static [u8]>,
+) -> (i32, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port() as i32;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            match plx_base::testnet::accept(&listener) {
+                Ok((mut socket, _)) => {
+                    let first = drain_http(&mut socket);
+                    let decision = first.starts_with("GET /video/:/transcode/universal/decision?");
+                    let transcode_decision = decision && query_param(&first, "directPlay") == Some("0");
+                    if decision && (decision_refused || (transcode_decision && transcoded_body.is_none())) {
+                        // PMS 1.43.3 on the TV, 2026-10-21: "unable to find a matching profile".
+                        write_status(&mut socket, 400);
+                    } else {
+                        let body = if first.starts_with("POST /livetv/dvrs/7/channels/C101.242.ersatztv.org/tune") {
+                            LIVE_TUNED
+                        } else if transcode_decision {
+                            transcoded_body.expect("checked above")
+                        } else if decision {
+                            live_decided.as_bytes()
+                        } else {
+                            EMPTY_MC
+                        };
+                        write_json(&mut socket, body);
+                    }
+                    if tx.send(first).is_err() {
+                        return;
+                    }
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(4)),
+            }
+        }
+    });
+    (port, rx)
+}
+
+fn live_plan_with_decided(
+    mode: plx_plex::plex::session::DirectPlayMode,
+    decision_refused: bool,
+    live_decided: String,
+    transcoded_body: Option<&'static [u8]>,
+) -> (Plan, Vec<String>) {
+    let mut ps = PlaybackSession::IDLE;
+    let _guard = fresh_registry(&mut ps);
+    let (port, rx) = live_pms_custom(decision_refused, live_decided, transcoded_body);
+    let sid = plx_plex::plex::register_for_test("live-video-only", "127.0.0.1", port, "tok", "cid");
+    let mut env = ResolveEnv::snapshot(&ps, plx_data::stores::metadata::MetadataStore::default().view(), sid, "");
+    let mut caps = (*env.caps).clone();
+    caps.hevc = true;
+    caps.audio = "aac,ac3,eac3".into();
+    env.caps = std::sync::Arc::new(caps);
+    env.direct_play_mode = mode;
+    env.live = Some(LiveTune { dvr: "7".into(), channel: "C101.242.ersatztv.org".into() });
+    let plan = build_stream(&plx_base::task::OffFrame::for_test(), "", "", "", "", &env);
+    let mut requests = Vec::new();
+    while let Ok(line) = rx.recv_timeout(std::time::Duration::from_millis(400)) {
+        requests.push(line);
+    }
+    (plan, requests)
+}
+
+/// Regression for Live TV video-only channels (e.g. broadcast MPEG-TS with H.264 video and zero
+/// audio streams): confirmed video-only H.264 plays directly with empty `acodec` under Auto and
+/// Forced, converts cleanly with empty `acodec` under Disabled or when video requires transcoding,
+/// and missing audio metadata (no `Part.Stream` or an unnamed audio stream) never falsely opens
+/// as video-only.
+#[test]
+fn a_video_only_live_channel_direct_plays_or_converts_without_fabricating_audio() {
+    use plx_plex::plex::session::DirectPlayMode;
+
+    // Auto + confirmed H.264 video-only -> direct play, no second /decision, empty acodec.
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Auto, false, live_decided_video_only("h264"), Some(LIVE_TRANSCODED_VIDEO_ONLY),
+    );
+    assert!(plan.source_decodable, "H.264 video-only live channel is direct-playable");
+    assert!(plan.url.contains("/cid-live/index.m3u8?"), "{}", plan.url);
+    assert!(plan.tsession.is_empty(), "direct play starts no encoder");
+    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("h264", ""));
+    assert_eq!((plan.src_vcodec.as_str(), plan.src_acodec.as_str()), ("h264", ""));
+    assert!(plan.verdict.is_none());
+    assert_eq!(requests.len(), 2, "tune + directPlay=1 decision only: {requests:?}");
+
+    // Forced + confirmed H.264 video-only -> direct play with empty acodec (not as_recorded's aac).
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Forced, false, live_decided_video_only("h264"), Some(LIVE_TRANSCODED_VIDEO_ONLY),
+    );
+    assert!(plan.source_decodable);
+    assert!(plan.url.contains("/cid-live/index.m3u8?"), "{}", plan.url);
+    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("h264", ""));
+    assert!(plan.verdict.is_none());
+    assert_eq!(requests.len(), 2, "tune + directPlay=1 decision only: {requests:?}");
+
+    // Disabled + confirmed H.264 video-only -> converts via directPlay=0 and keeps empty acodec.
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Disabled, false, live_decided_video_only("h264"), Some(LIVE_TRANSCODED_VIDEO_ONLY),
+    );
+    assert!(plan.source_decodable);
+    assert!(plan.url.contains("/start.m3u8?"), "{}", plan.url);
+    assert_eq!(plan.tsession, plan.sess);
+    assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("h264", ""));
+    assert!(plan.verdict.is_none());
+    assert_eq!(requests.len(), 3, "tune + directPlay=1 + directPlay=0: {requests:?}");
+
+    // Disabled + confirmed H.264 video-only when conversion is refused -> DirectPlayDisabled verdict.
+    let (plan, requests) = live_plan_with_decided(
+        DirectPlayMode::Disabled, false, live_decided_video_only("h264"), None,
+    );
+    assert!(plan.source_decodable);
+    assert!(plan.url.is_empty(), "must not fall back to direct play while Disabled: {}", plan.url);
+    assert_eq!(plan.verdict, Some(PlayVerdict::DirectPlayDisabled));
+    assert!(plan.live.is_some(), "refused plan still owns the recording it tuned");
+    assert_eq!(requests.len(), 3, "tune + directPlay=1 + refused directPlay=0: {requests:?}");
+
+    // Missing metadata (H.264 with omitted audioCodec and NO Part.Stream, or an unnamed audio
+    // stream) must NOT direct-play as video-only: convert instead of opening needAudio:false.
+    let no_streams = String::from_utf8_lossy(LIVE_DECIDED).replace("\"aac\"", "\"\"");
+    let unnamed_audio = r#"{"MediaContainer":{"Metadata":[{"Media":[{"videoCodec":"h264","Part":[{"key":"/livetv/sessions/9b9fe727-0000-46db-b94c-ef512e3e61d2/cid-live/index.m3u8?offset=-1.000000","decision":"directplay","Stream":[{"streamType":1,"codec":"h264"},{"streamType":2,"codec":""}]}]}]}]}}"#.to_owned();
+    for (label, decided) in [("no Part.Stream", no_streams), ("unnamed audio stream", unnamed_audio)] {
+        let (plan, requests) = live_plan_with_decided(
+            DirectPlayMode::Auto, false, decided, Some(LIVE_TRANSCODED),
+        );
+        assert!(!plan.source_decodable, "{label} must stay unknown, not video-only");
+        assert!(plan.url.contains("/start.m3u8?"), "{label}: {}", plan.url);
+        assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("h264", "aac"), "{label}");
+        assert_eq!(requests.len(), 3, "{label} must ask for conversion: {requests:?}");
+    }
+
+    // Auto + non-HLS video codec (HEVC / MPEG-2) video-only -> converts to H.264 with empty acodec.
+    for vcodec in ["hevc", "mpeg2video"] {
+        let (plan, requests) = live_plan_with_decided(
+            DirectPlayMode::Auto, false, live_decided_video_only(vcodec), Some(LIVE_TRANSCODED_VIDEO_ONLY),
+        );
+        assert!(!plan.source_decodable, "{vcodec} video-only requires conversion");
+        assert!(plan.contract.no_video_copy);
+        assert!(plan.url.contains("/start.m3u8?"), "{vcodec}: {}", plan.url);
+        assert_eq!((plan.vcodec.as_str(), plan.acodec.as_str()), ("h264", ""));
+        assert!(plan.verdict.is_none());
+        assert_eq!(requests.len(), 3, "{vcodec}: {requests:?}");
+    }
+
+    // Malformed transcode decision with a streamType=2 audio stream whose codec is empty must fail
+    // closed (not be mistaken for a video-only broadcast).
+    let (plan, _) = live_plan_with_decided(
+        DirectPlayMode::Auto, false, live_decided_video_only("hevc"), Some(LIVE_TRANSCODED_EMPTY_AUDIO_CODEC),
+    );
+    assert!(plan.url.is_empty(), "empty codec on an existing audio stream must not resolve");
+
+    // VOD `decision_codecs` preserves its existing contract: requires both video and audio codecs.
+    let video_only_mc: plx_plex::plex::MediaContainer =
+        serde_json::from_slice::<plx_plex::plex::Envelope>(LIVE_TRANSCODED_VIDEO_ONLY)
+            .expect("valid fixture")
+            .media_container;
+    assert_eq!(decision_codecs(&video_only_mc), None, "VOD decision_codecs still requires audio");
+}
+
+/// When a video-only Live TV direct play fails at open and falls back to the live universal
+/// transcoder, the conversion installs empty `stream_acodec` rather than fabricating `"aac"`.
+#[test]
+fn a_video_only_live_channel_refusal_conversion_keeps_empty_acodec() {
+    use std::time::Duration;
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let (port, rx) = live_pms_custom(false, live_decided_video_only("h264"), Some(LIVE_TRANSCODED_VIDEO_ONLY));
+    let sid = plx_plex::plex::register_for_test("route-live-vo-conv", "127.0.0.1", port, "tok-live", "cid-live");
+    let mut meta = plx_data::stores::metadata::MetadataStore::default();
+    assert!(request_live(&mut ps, &mut meta, plx_os::devcaps::caps(), sid, "7",
+        "C101.242.ersatztv.org", "Video-only channel"));
+    assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
+    let plan = pump_play(&mut ps, &mut meta).expect("the video-only tune lands");
+    assert_eq!((stream_vcodec(&ps).as_str(), stream_acodec(&ps).as_str()), ("h264", ""));
+    settle_plan_start_in_unit_test(&mut ps, plan.route_start);
+    assert!(matches!(dispatch_live_refusal_conversion(&mut ps), RecoveryDispatch::Flying { .. }));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let landing = loop {
+        if let Some(landing) = take_ready_recovery_flight(&mut ps) {
+            break landing;
+        }
+        assert!(std::time::Instant::now() < deadline, "the video-only conversion never landed");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(matches!(landing.verdict, RecoveryVerdict::Install));
+    assert_eq!((stream_vcodec(&ps).as_str(), stream_acodec(&ps).as_str()), ("h264", ""));
+    drop(rx);
 }
 
 /// **Try again plays the pick it was made for, through the real stop**: the viewer's pick on the failure
@@ -2046,7 +2403,7 @@ fn a_live_retry_tunes_again_and_starts_at_the_edge_not_at_the_failed_position() 
     assert!(retry_current_play(&mut ps, &mut meta, 30_000_000_000, crate::player::Recovery::RetrySame.overrides()),
         "a tuned channel can be tuned again");
     assert_eq!(unpresented_resume_ns(&ps), 0, "the retry carries no position to return to");
-    assert!(PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner()).is_none(), "and no resume is pending");
+    assert!(!has_pending_play_resume_for_test(), "and no resume is pending");
     assert!(wait_resolve_workers_for_test(Duration::from_secs(10)));
     let retried = pump_play(&mut ps, &mut meta).expect("the retried tune lands");
     assert_eq!(retried.resume_ns, 0, "the retry starts at the live edge");
@@ -2204,7 +2561,7 @@ fn report_timeline_detailed_distinguishes_applying_suppression_from_retired_leas
 fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stopped() {
     let mut ps = PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
-    PLAY_BUSY.store(false, Ordering::SeqCst);
+    set_resolving_for_test(false);
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
 
     let reg_sid = plx_plex::plex::register_for_test("mach-reg", "127.0.0.1", 32400, "tok", "cid");
@@ -2223,6 +2580,7 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
         immersive: false,
         sample_rate: 0,
         bit_depth: 0,
+        dts_extension: false,
     });
     ps.cur_sub_sid = 301;
     ps.requested_rate_permille = 1250;
@@ -2431,7 +2789,7 @@ fn external_player_readout_preserves_queue_across_resolving_and_feed_reload() {
     let mut ps = PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
     reset_player_control_for_test(&ps);
-    PLAY_BUSY.store(false, Ordering::SeqCst);
+    set_resolving_for_test(false);
 
     let reg_sid = plx_plex::plex::register_for_test("mach-pq", "127.0.0.1", 32400, "tok", "cid");
     let rows = vec![
@@ -2451,7 +2809,7 @@ fn external_player_readout_preserves_queue_across_resolving_and_feed_reload() {
     let pending = super::super::queue_navigation::QueueContinuation::capture(&ps, &rows[1])
         .expect("target queue row captured")
         .pending_identity();
-    PLAY_BUSY.store(true, Ordering::SeqCst);
+    set_resolving_for_test(true);
     ps.queue.clear();
     ps.pending_queue = Some(pending);
     ps.requested_resume_ns = 0;
@@ -2532,7 +2890,7 @@ fn external_player_readout_preserves_queue_across_resolving_and_feed_reload() {
         ),
         ("4284", "", 0)
     );
-    PLAY_BUSY.store(false, Ordering::SeqCst);
+    set_resolving_for_test(false);
 
     // 4. Internal reload_at after SessionReset emits Buffering + continuing + target time, never Stopped.
     ps.cur_rk = "2117".into();
@@ -2588,7 +2946,7 @@ fn external_player_readout_uses_recovery_flight_offset_and_guards_early_uri_posi
     let mut ps = PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
     reset_player_control_for_test(&ps);
-    PLAY_BUSY.store(false, Ordering::SeqCst);
+    set_resolving_for_test(false);
 
     let reg_sid = plx_plex::plex::register_for_test("mach-flight", "127.0.0.1", 32400, "tok", "cid");
     ps.cur_sid = reg_sid;

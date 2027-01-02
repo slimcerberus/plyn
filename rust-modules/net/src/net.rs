@@ -2419,6 +2419,34 @@ fn request_tls_result(
         .map_err(|failure| failure.cause)
 }
 
+/// [`request_result`], verified explicitly against a caller-supplied PEM CA bundle path
+/// (`Tls::CaBundle`), preserving [`RequestError`] instead of collapsing failures to `Option`.
+#[allow(clippy::too_many_arguments)]
+#[track_caller]
+pub fn request_tls_ca_bundle(
+    url: &str,
+    headers: &[String],
+    verb: &str,
+    body: Option<&[u8]>,
+    t: Timeouts,
+    follow_redirects: bool,
+    max_body: Option<usize>,
+    ca_pem_path: &str,
+    resolve: Option<&str>,
+) -> Result<Resp, RequestError> {
+    request_tls_result(
+        url,
+        headers,
+        verb,
+        body,
+        t,
+        follow_redirects,
+        max_body,
+        Tls::CaBundle(ca_pem_path),
+        resolve,
+    )
+}
+
 /// Opt-in detailed twin; compatibility callers project only the original cause above.
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
@@ -2502,18 +2530,18 @@ impl Drop for FallbackWaitHookGuard {
 }
 
 #[cfg(test)]
-static POST_PERFORM_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
-    std::sync::Mutex::new(None);
+thread_local! {
+    static POST_PERFORM_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
 
 #[cfg(test)]
 struct PostPerformHookGuard;
 
 #[cfg(test)]
 impl PostPerformHookGuard {
-    fn install(hook: impl FnOnce() + Send + 'static) -> Self {
-        *POST_PERFORM_HOOK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Box::new(hook));
+    fn install(hook: impl FnOnce() + 'static) -> Self {
+        POST_PERFORM_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
         Self
     }
 }
@@ -2521,9 +2549,7 @@ impl PostPerformHookGuard {
 #[cfg(test)]
 impl Drop for PostPerformHookGuard {
     fn drop(&mut self) {
-        *POST_PERFORM_HOOK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        POST_PERFORM_HOOK.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
@@ -2921,12 +2947,11 @@ fn request_tls_sink_guarded(
             *perform_entered = true;
             let mut rc = curl_easy_perform(easy.0);
             #[cfg(test)]
-            if let Some(hook) = POST_PERFORM_HOOK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
             {
-                hook();
+                let hook = POST_PERFORM_HOOK.with(|slot| slot.borrow_mut().take());
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
             let mut code: c_long = 0;
             let info_rc = curl_easy_getinfo_long(easy.0, CURLINFO_RESPONSE_CODE, &mut code as *mut c_long);
@@ -3383,13 +3408,16 @@ fn shipped_ca_bundle(dir: &std::path::Path) -> Option<String> {
 /// debugging a 400 and guessing at one.
 const TELEMETRY_MAX_REPLY: usize = 4096;
 
+/// Response-body memory ceiling for public credential-free fetches (e.g. QR sign-in image, 8 MiB).
+pub const MAX_PUBLIC_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// Redirect-following HTTPS GET for a PUBLIC, credential-free resource. The QR image fetch
-/// (`session::auth`) calls it, and [`https_get_public_bounded`] is its body-bounded twin for the
-/// HUD-package install-from-address fetch: at most five HTTP(S)-only redirects are followed, and an
-/// HTTPS request may never downgrade. Account/PMS requests keep redirects off because replayed
-/// headers/URLs carry tokens.
+/// (`session::auth`) calls it, and [`https_get_public_bounded`] is its explicitly-bounded twin for
+/// the HUD-package install-from-address fetch: at most five HTTP(S)-only redirects are followed,
+/// an HTTPS request may never downgrade, and bodies past [`MAX_PUBLIC_BODY_BYTES`] abort cleanly.
+/// Account/PMS requests keep redirects off because replayed headers/URLs carry tokens.
 pub fn https_get_public(url: &str) -> Option<Resp> {
-    request(url, &[], "GET", None, API, true, None, None)
+    request(url, &[], "GET", None, API, true, Some(MAX_PUBLIC_BODY_BYTES), None)
 }
 
 /// [`https_get_public`] with a body bound, answering the whole [`RequestFailure`] instead of folding
@@ -5044,6 +5072,40 @@ mod request_tests {
     }
 
     #[test]
+    fn request_tls_ca_bundle_preserves_request_error_and_reads_plyn_roots_pem() {
+        let pem = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("pkg/plyn-roots.pem");
+        let text = std::fs::read_to_string(&pem).expect("pkg/plyn-roots.pem exists");
+        assert!(text.contains("ISRG Root X1"));
+        assert!(text.contains("ISRG Root X2"));
+        assert!(text.contains("GTS Root R1"));
+        assert!(text.contains("GTS Root R4"));
+        assert!(text.contains("DigiCert Global Root G2"));
+        assert!(text.contains("SSL.com Root Certification Authority"));
+
+        if !curl_ready() {
+            return;
+        }
+        let Err(err) = request_tls_ca_bundle(
+            "https://127.0.0.1:1/",
+            &[],
+            "GET",
+            None,
+            Timeouts { connect_s: 1, total_s: 2, ..API },
+            false,
+            Some(4096),
+            pem.to_str().unwrap(),
+            None,
+        ) else {
+            panic!("unreachable port returns typed RequestError");
+        };
+        assert_eq!(err, RequestError::Transport);
+    }
+
+    #[test]
     fn request_cancellable_aborts_before_dial_and_during_stalled_https_response() {
         use std::io::Read;
         use std::sync::Arc;
@@ -5321,6 +5383,57 @@ mod request_tests {
             }
             other => panic!("completed 200 response must not be discarded when still_valid flips false: {other:?}"),
         }
+    }
+
+    #[test]
+    fn post_perform_hook_is_not_stolen_by_another_thread() {
+        use std::sync::Arc;
+        let _serial = plx_base::testlock::serial();
+        if !global_init() {
+            return;
+        }
+        let fired = Arc::new(AtomicBool::new(false));
+        let fired_hook = Arc::clone(&fired);
+        let _post_perform = PostPerformHookGuard::install(move || {
+            fired_hook.store(true, Ordering::Release);
+        });
+        let probe_timeouts = Timeouts {
+            connect_s: 1,
+            total_s: 2,
+            ..API
+        };
+        std::thread::spawn(move || {
+            let _ = request_result(
+                "http://127.0.0.1:1/",
+                &[],
+                "GET",
+                None,
+                probe_timeouts,
+                false,
+                None,
+                None,
+            );
+        })
+        .join()
+        .unwrap();
+        assert!(
+            !fired.load(Ordering::Acquire),
+            "another thread's curl_easy_perform must not steal this thread's PostPerformHookGuard"
+        );
+        let _ = request_result(
+            "http://127.0.0.1:1/",
+            &[],
+            "GET",
+            None,
+            probe_timeouts,
+            false,
+            None,
+            None,
+        );
+        assert!(
+            fired.load(Ordering::Acquire),
+            "PostPerformHookGuard must still fire on the installing thread's curl_easy_perform"
+        );
     }
 
     #[test]

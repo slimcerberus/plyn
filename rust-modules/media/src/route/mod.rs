@@ -16,6 +16,7 @@ pub use uri_offer::{QualifiedUriOffer, UriRecoveryNotice, UriSourceRecipe};
 mod decision;
 mod link_probe;
 mod queue_navigation;
+mod resolve_mailbox;
 pub use queue_navigation::{
     queue_neighbor, queue_neighbors, queue_row_by_id_or_rk, QueueContinuation, QueueStep,
 };
@@ -23,6 +24,7 @@ pub use link_probe::{PartProbe, PartThroughput, SideLinkPort};
 mod flight;
 mod plan;
 mod prefs;
+pub mod receiver;
 mod server_selection;
 pub use server_selection::{settle_start_selection, start_selection_pending};
 #[cfg(any(test, feature = "test-support"))]
