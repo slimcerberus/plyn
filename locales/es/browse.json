@@ -91,7 +91,7 @@
   "browse.login.slow": "Esto está tardando más de lo habitual.",
   "browse.login.title": "Iniciar sesión en Plex",
   "browse.login.instructions": "Escanea el código con la cámara del teléfono o vincula este televisor manualmente usando la dirección y el código que aparecen aquí.",
-  "browse.search.placeholder": "Buscar en tu biblioteca",
+  "browse.search.placeholder": "Buscar películas y series",
   "browse.search.one_more": "un carácter más",
   "browse.search.recents": "BÚSQUEDAS RECIENTES",
   "browse.search.clear": "Borrar búsquedas recientes",
@@ -101,6 +101,7 @@
   "browse.search.results": "RESULTADOS DE BÚSQUEDA",
   "browse.search.your_server": "tu servidor",
   "browse.search.shared_server": "un servidor compartido",
+  "browse.search.catalog": "Catálogo de Plex",
   "browse.home.loading": "Cargando tu biblioteca…",
   "browse.login.failed": "No se pudo iniciar sesión",
   "browse.login.finding": "Buscando tu servidor…",
@@ -322,6 +323,14 @@
     "many": "{count} canales",
     "other": "{count} canales"
   },
+  "browse.kind.other_videos": "Otros vídeos",
+  "browse.kind.videos": "Vídeos",
+  "browse.library.videos": {
+    "one": "{count} vídeo",
+    "many": "{count} vídeos",
+    "other": "{count} vídeos"
+  },
+  "browse.library.no_videos": "No hay vídeos en {library}",
   "browse.server_setup.title": "Conectar con el servidor Plex",
   "browse.server_setup.instructions": "Busca un servidor en tu red o introduce su dirección local.",
   "browse.server_setup.address": "Dirección del servidor",

@@ -308,6 +308,16 @@ pub fn fail_for_test(stream_id: i64, age: Duration) {
     st.failed = Some((want, Failure::Empty, Instant::now().checked_sub(age).unwrap_or_else(Instant::now)));
 }
 
+/// Block until any in-flight sidecar download worker has gone idle so a subsequent mock PMS
+/// registered in the same server slot cannot receive a late fetch from the previous step.
+#[cfg(any(test, feature = "test-support"))]
+pub fn wait_download_for_test() {
+    let (st, timeout) = SETTLED
+        .wait_timeout_while(state(), Duration::from_secs(30), |st| st.running)
+        .unwrap_or_else(|e| e.into_inner());
+    assert!(!timeout.timed_out() && !st.running, "sidecar worker finished");
+}
+
 /// A new item is starting: nothing of the previous one's may survive. MAIN THREAD.
 pub fn reset() {
     let mut st = state();
@@ -325,8 +335,8 @@ pub fn reset() {
 /// remembered external subtitle uses the file THIS episode has, never the one it was picked on. The
 /// embedded twin is `route::pick_dp_subtitle`, which leaves an external selection off because nothing
 /// could render it; now something can. `remembered` must still be a sidecar the app can draw
-/// (`Stream::sidecar_renderable`) or it is ignored. Direct play, or a plain remux start (the
-/// caller's gate): a start that burns keeps subtitles off, as before.
+/// (`Stream::sidecar_renderable`) or it is ignored. Direct play, or a copy remux start, outside
+/// Forced only (the caller's gate; it restores its own match with [`restore_stream`]): a start that burns keeps subtitles off, as before.
 pub fn restore_selection(
     server: plx_plex::plex::ServerId, meta: plx_data::metadata::MetadataView<'_>, remembered: Option<i64>,
 ) -> Option<i64> {
@@ -340,6 +350,24 @@ pub fn restore_selection(
         }
     };
     super::log(&format!("{whose} sidecar subtitle: sid={}", s.id));
+    select(server, s.id, s.key.clone(), s.codec.clone());
+    Some(s.id)
+}
+
+/// **Honour the exact sidecar `stream_id` a plan already selected** (e.g. a URI original whose
+/// certificate carries an external text sidecar). Looks up `stream_id` in the playing item,
+/// verifies [`sidecar_renderable`](plx_data::metadata::Stream::sidecar_renderable), and starts its
+/// fetch via [`select`]. Returns `None` for `stream_id <= 0`, embedded streams, unrenderable
+/// sidecars, or missing ids.
+pub fn restore_stream(
+    server: plx_plex::plex::ServerId, meta: plx_data::metadata::MetadataView<'_>, stream_id: i64,
+) -> Option<i64> {
+    if stream_id <= 0 {
+        return None;
+    }
+    let item = meta.playing()?;
+    let s = item.subs.iter().find(|s| s.id == stream_id && s.sidecar_renderable())?;
+    super::log(&format!("sidecar subtitle: sid={}", s.id));
     select(server, s.id, s.key.clone(), s.codec.clone());
     Some(s.id)
 }
@@ -1123,5 +1151,35 @@ mod tests {
             finish_download();
             deselect();
         }
+    }
+
+    #[test]
+    fn restore_stream_selects_only_the_exact_renderable_external_sidecar() {
+        let _guard = plx_base::testlock::serial();
+        reset();
+        finish_download();
+        let stream = |id: i64, codec: &str, key: &str, external: bool| plx_data::metadata::Stream {
+            id,
+            codec: codec.into(),
+            key: key.into(),
+            external,
+            ..Default::default()
+        };
+        let item = plx_data::metadata::PlayingItem::with_subs(vec![
+            stream(10, "srt", "/library/streams/10", true),
+            stream(11, "srt", "", true),
+            stream(12, "pgs", "/library/streams/12", true),
+            stream(13, "srt", "", false),
+        ]);
+        let mut store = plx_data::stores::metadata::MetadataStore::default();
+        assert!(store.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(item))));
+        for bad in [-1, 0, 11, 12, 13, 99] {
+            assert_eq!(restore_stream(plx_plex::plex::ServerId::UNSET, store.view(), bad), None, "sid={bad}");
+            assert!(!selected(), "sid={bad} must not select sidecar");
+        }
+        assert_eq!(restore_stream(plx_plex::plex::ServerId::UNSET, store.view(), 10), Some(10));
+        assert!(selected());
+        finish_download();
+        reset();
     }
 }

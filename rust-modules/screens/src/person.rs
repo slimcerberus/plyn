@@ -98,6 +98,17 @@ enum Located {
     Shelf(usize, usize),
 }
 
+/// The header's headshot, rendered by `images` when the person names no server: a person opened
+/// from a catalog title's cast is `UNSET` and its photo an absolute URL that a server's photo
+/// transcoder fetches ([`crate::registry::PersonLike::art_server`]). With neither, no photo is
+/// asked for, so nothing is ever asked of `UNSET`.
+fn portrait_art(person: &Person, images: Option<ServerId>) -> Art<'_> {
+    match Some(person.sid).filter(|s| s.is_set()).or(images) {
+        Some(sid) => Art::Person { sid: sid.raw(), key: &person.thumb, res: PORTRAIT_RES },
+        None => Art::Person { sid: person.sid.raw(), key: "", res: PORTRAIT_RES },
+    }
+}
+
 // -------------------------------------------------------------------------------------------
 // geometry constants — the shared person header, biography and compact Filmography action
 // -------------------------------------------------------------------------------------------
@@ -911,18 +922,21 @@ impl Page {
 
     // ---- draw ----
 
-    fn draw_header(&self, p: Painter, person: &Person, focus_elem: Option<u32>, measure: &dyn plx_machine::machine::Measure) {
+    fn portrait_rect(&self, top: f32) -> Rect {
+        // The staged screen has no facts yet. Match its pending header
+        // until the first measure supplies the actual portrait diameter.
+        let d = if self.header.exp_d > 0.0 { self.header.exp_d } else { PORTRAIT_EXP };
+        Rect::new(MARGIN_X, top + self.header.portrait_y, d, d)
+    }
+
+    fn draw_header(&self, p: Painter, person: &Person, images: Option<ServerId>, focus_elem: Option<u32>, measure: &dyn plx_machine::machine::Measure) {
         let flow = self.header;
         let d = flow.exp_d;
-        let portrait = Rect::new(MARGIN_X, flow.portrait_y, d, d);
+        let portrait = self.portrait_rect(0.0);
         plx_ui::widgets::card(
             p,
             portrait,
-            Art::Person {
-                sid: person.sid.raw(),
-                key: &person.thumb,
-                res: PORTRAIT_RES,
-            },
+            portrait_art(person, images),
             d * 0.5,
             false,
             1.0,
@@ -1207,7 +1221,7 @@ impl<H: ContentLike + PersonLike> StackPage<H> for Page {
                 let top = r.y + HEADER_TOP;
                 let held = matches!(cur.and_then(|e| self.locate(person, e)), Some(Located::Header | Located::Entry));
                 if held || plx_ui::on_axis(top, self.header.exp_h, SCR_H, 0.0) {
-                    self.draw_header(p.translate(0.0, top), person, cur, f.measure);
+                    self.draw_header(p.translate(0.0, top), person, H::art_server(f.cx), cur, f.measure);
                 }
             }
             Sec::State => self.draw_shelf_state(p, &Env::inert(), person, r.y + BAND_GAP_TO_SHELF),
@@ -1379,6 +1393,10 @@ impl<H: ContentLike + PersonLike> Machine<H> for PersonScreen {
 }
 
 impl<H: ContentLike + PersonLike> Screen<H> for PersonScreen {
+    fn transition_portrait(&self) -> Option<Rect> {
+        Some(self.page.portrait_rect(HEADER_TOP - self.stack.scroll()))
+    }
+
     fn focused_card<'a>(&self, cx: &Cx<'a, H>, focus: Option<plx_machine::machine::FocusKey<u32>>, at: Option<At>) -> Option<FocusedCard<'a>> {
         let item = self.focused_item(focus, cx)?;
         let placed = focus.zip(at).and_then(|(key, at)| Focusable::<H>::place(self, &key.elem, cx, at));
@@ -1485,7 +1503,9 @@ mod tests {
     }
     impl PersonLike for PersonHost {
         fn person<'a>(cx: &Cx<'a, Self>) -> plx_data::person::PersonView<'a> { cx.views }
+        fn art_server(_: &Cx<'_, Self>) -> Option<ServerId> { crate::registry::art_spy::ART_SERVER.with(|a| a.get()) }
     }
+
 
     fn item(rk: &str) -> PmsMovie {
         item_on(ServerId::UNSET, rk)
@@ -1526,21 +1546,26 @@ mod tests {
     /// [`entry_reachable_of`] directly instead (see that function's own doc for why no test seam
     /// can force `credited` back to `false` on a live `Person` from outside `plx_data::person`).
     fn seed(movies: usize, shows: usize) -> (plx_data::stores::person::PersonStore, PersonScreen) {
+        seed_on(ServerId::UNSET, "", movies, shows)
+    }
+
+    /// [`seed`] for a person opened from `sid`'s credit, with `thumb` for a headshot.
+    fn seed_on(sid: ServerId, thumb: &str, movies: usize, shows: usize) -> (plx_data::stores::person::PersonStore, PersonScreen) {
         let mut store = plx_data::stores::person::PersonStore::default();
         crate::registry::run_person_fixture(&mut store, PersonCmd::Open {
-            sid: ServerId::UNSET,
+            sid,
             key: "161".into(),
             guid: "5d77682aeb5d26001f1de4b0".into(),
             name: "Idina Menzel".into(),
-            thumb: String::new(),
+            thumb: thumb.into(),
         });
         let mut s = PersonScreen::new(
             EntryId(0),
-            ServerId::UNSET,
+            sid,
             "161".to_string(),
             "5d77682aeb5d26001f1de4b0".to_string(),
             "Idina Menzel".to_string(),
-            String::new(),
+            thumb.to_string(),
         );
         store.install_for_test(
             (0..movies).map(|i| item(&format!("m{i}"))).collect(),
@@ -1549,6 +1574,44 @@ mod tests {
         s.page.refresh_store_cache(&cx(&FixtureMeasure, store.view()));
         lay(&mut s, &store, &FixtureMeasure);
         (store, s)
+    }
+
+    /// **The headshot of a person opened from a catalog title's cast goes through the art server**
+    /// (#1952 review): the credit names no server (`UNSET`) and its photo is an absolute URL, which
+    /// only a server's photo transcoder fetches. Drawn through the page itself, the request names the
+    /// host's art server; with none reachable it names no photo; a person opened from a server's
+    /// credit keeps its own server. Nothing is ever asked of `UNSET`.
+    #[test]
+    fn a_catalog_persons_headshot_is_fetched_through_the_art_server() {
+        use crate::registry::art_spy::{ArtSpy, ART_SERVER, PROBED};
+        let _serial = plx_base::testlock::serial();
+        plx_ui::tex::install(&ArtSpy);
+        plx_ui::tex::reset_for_test(64 << 20);
+        const PHOTO: &str = "https://metadata-static.plex.tv/people/photo.jpg";
+        let (art, own) = (ServerId::from_raw(3), ServerId::from_raw(5));
+        for (origin, server, expect) in [
+            (ServerId::UNSET, Some(art), Some(art)),
+            (ServerId::UNSET, None, None),
+            (own, Some(art), Some(own)),
+        ] {
+            ART_SERVER.with(|a| a.set(server));
+            PROBED.with(|p| p.borrow_mut().clear());
+            let (mut store, mut s) = seed_on(origin, PHOTO, 1, 0);
+            let measure = FixtureMeasure;
+            let context = cx(&measure, store.view());
+            let mut frame = DrawFrame::new(&context, Painter::root());
+            plx_gfx::gfx::without_frame_clear(|| Screen::<PersonHost>::draw(&mut s, &mut frame));
+            let photo: Vec<u16> = PROBED.with(|p| p.borrow().iter().filter(|(_, path)| path == PHOTO).map(|(srv, _)| *srv).collect());
+            match expect {
+                Some(sid) => assert!(!photo.is_empty() && photo.iter().all(|&srv| srv == sid.raw()),
+                    "{origin:?} / {server:?}: the headshot is asked of {sid:?}, got {photo:?}"),
+                None => assert!(photo.is_empty(), "{server:?}: no server, no headshot asked for, got {photo:?}"),
+            }
+            assert!(PROBED.with(|p| p.borrow().iter().all(|(srv, path)| *srv != ServerId::UNSET.raw() || path.is_empty())),
+                "an image asked of UNSET: {:?}", PROBED.with(|p| p.borrow().clone()));
+            store.run(PersonCmd::Close);
+        }
+        ART_SERVER.with(|a| a.set(None));
     }
 
     /// **A person page, covered, notices that Settings changed what its filmography draws under the
@@ -1627,6 +1690,18 @@ mod tests {
     /// Put the page's scroll at `scroll`, without gliding there.
     fn jump_to(s: &mut PersonScreen, scroll: f32) {
         s.stack.restore(&StackMemory { scroll, shelves: Vec::new() });
+    }
+
+    #[test]
+    fn portrait_target_follows_the_measured_header_and_scroll() {
+        let _serial = plx_base::testlock::serial();
+        let (_store, mut screen) = seed(2, 0);
+        let target = |s: &PersonScreen| Screen::<PersonHost>::transition_portrait(s).unwrap();
+        screen.page.header = HeaderFlow::default();
+        assert_eq!(target(&screen), Rect::new(MARGIN_X, HEADER_TOP, PORTRAIT_EXP, PORTRAIT_EXP));
+        screen.page.header = header_flow(false, "", false, false, false, &FixtureMeasure);
+        jump_to(&mut screen, 42.0);
+        assert_eq!(target(&screen), Rect::new(MARGIN_X, HEADER_TOP - 42.0, PORTRAIT_BARE, PORTRAIT_BARE));
     }
 
     /// The hold hint (`ui::hold_hint`) on a Person shelf card: it stands after the dwell on a

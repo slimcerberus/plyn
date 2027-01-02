@@ -16,11 +16,13 @@
 # x86_64 targets the Tizen TV 10.0 emulator. armv7 cross-compiles with the pinned NDK for retail
 # Tizen 6.0 and newer. The retail library still needs a device run.
 #
-# THE PLAYBACK FEATURE is this crate's own `uri` (W10 part B: the Tizen URI driver over the host's native media player), NOT the
-# application's `play-uri` (the webOS ACB/LS2 driver, never on a Tizen build) or `play-feed`, and `PLAYBACK_BACKENDS` is NOT touched
-# (`PLAYBACK_BACKENDS=none` is a parse-time error for any goal outside the Makefile's side-effect-free list). The shipped Tizen
-# build plays, so `TIZEN_URI` is 1 and the feature list below names `uri`; `TIZEN_URI=0` builds the library WITHOUT it, which composes no
-# driver (`compose: backends=none resolver=no`, the Play control's no-driver path), for the checks that want that boot.
+# THE PLAYBACK FEATURES are this crate's own `uri` (W10 part B: the Tizen URI driver over the host's native media player) and
+# `play-feed` (W12: `EsPlusSink` over `libesplusplayer.so` and the neutral Feed engine), NOT the application's `play-uri`
+# (the webOS ACB/LS2 driver, never on a Tizen build), and `PLAYBACK_BACKENDS` is NOT touched (`PLAYBACK_BACKENDS=none` is a
+# parse-time error for any goal outside the Makefile's side-effect-free list). Since W12b-3 both `TIZEN_URI ?= 1` and
+# `TIZEN_FEED ?= 1` default to `1` across both nightly and `RELEASE=1` stable builds (`TIZEN_FEED=0` disables Feed for a
+# URI-only fallback build; `TIZEN_URI=0` disables the URI driver; setting both to `0` composes no backend,
+# `compose: backends=none resolver=no`, for the checks that want that boot).
 #
 # Emulator linking needs Linux x86_64. ARM linking needs an installed NDK.
 # Packaging needs .NET 8 with Tizen.NET.Sdk. The dev target uses a Samsung certificate profile in the environment.
@@ -68,12 +70,16 @@ TIZEN_PROFILE     ?= $(if $(RELEASE),release,tvdev)
 $(if $(filter release tvdev,$(TIZEN_PROFILE)),,$(error unknown TIZEN_PROFILE "$(TIZEN_PROFILE)" -- one of: release tvdev))
 TIZEN_PROFILE_FLAG = $(if $(filter release,$(TIZEN_PROFILE)),--release,--profile $(TIZEN_PROFILE))
 # The crate's feature set. `tizen` is the crate's own gate (its library is empty without it); `uri` is its playback (the driver and its
-# composition: `TIZEN_URI=0` leaves it out); `devtriggers` is the compile-time seam the dev boot's preset reads, and a `RELEASE=1` library does
-# not carry it (the webOS rule: a shipped build cannot arm a dev boot). Neither application backend (`play-uri`, `play-feed`) is named.
+# composition: `TIZEN_URI=0` leaves it out); `play-feed` is enabled when `TIZEN_FEED=1` (compiles `EsPlusSink` and the neutral Feed engine;
+# `TIZEN_FEED` defaults to `1` across both nightly and `RELEASE=1` stable builds since W12b-3, with `TIZEN_FEED=0` kept as the fallback kill
+# switch); `devtriggers` is the compile-time seam the dev boot's preset reads, and a `RELEASE=1` library does not carry it (the webOS
+# rule: a shipped build cannot arm a dev boot). `play-uri` is never named.
 TIZEN_COMMA        = ,
 TIZEN_URI         ?= 1
-$(if $(filter 0 1,$(TIZEN_URI)),,$(error TIZEN_URI "$(TIZEN_URI)" is not 0 or 1))
-TIZEN_FEATURES    ?= tizen$(if $(filter 1,$(TIZEN_URI)),$(TIZEN_COMMA)uri)$(if $(RELEASE),,$(TIZEN_COMMA)devtriggers)
+$(if $(and $(filter 1,$(words $(TIZEN_URI))),$(filter 0 1,$(TIZEN_URI))),,$(error TIZEN_URI "$(TIZEN_URI)" is not 0 or 1))
+TIZEN_FEED        ?= 1
+$(if $(and $(filter 1,$(words $(TIZEN_FEED))),$(filter 0 1,$(TIZEN_FEED))),,$(error TIZEN_FEED "$(TIZEN_FEED)" is not 0 or 1))
+TIZEN_FEATURES    ?= tizen$(if $(filter 1,$(TIZEN_URI)),$(TIZEN_COMMA)uri)$(if $(filter 1,$(TIZEN_FEED)),$(TIZEN_COMMA)play-feed)$(if $(RELEASE),,$(TIZEN_COMMA)devtriggers)
 
 # Derived output. The cargo tree has its own directory (the `target*` glob of tools/build-gc.sh sweeps it); everything else this file
 # writes is under tizen/out and tizen/sdl-build (.gitignore).
@@ -86,6 +92,10 @@ TIZEN_SDL          = tizen/sdl-build/$(TIZEN_NIGHTLY_SUBDIR)$(TIZEN_ARCH)
 TIZEN_SO           = $(TIZEN_BUILD)/libplx.so
 TIZEN_ASS          = $(TIZEN_BUILD)/$(TIZEN_ASS_NAME)
 TIZEN_ASS_HEADER   = include/ass.h
+TIZEN_FFMPEG_PREFIX = vendor/ffmpeg-prefix-tizen-$(TIZEN_ARCH)
+TIZEN_FFMPEG_INC   = $(TIZEN_FFMPEG_PREFIX)/include
+TIZEN_FFMPEG_LIBS  = libavutil-plx.so.61 libavcodec-plx.so.63 libavformat-plx.so.63
+TIZEN_FFMPEG_STAGED = $(addprefix $(TIZEN_BUILD)/,$(TIZEN_FFMPEG_LIBS))
 TIZEN_MAP          = $(TIZEN_BUILD)/plx_host.map
 TIZEN_HEADER       = rust-modules/platform-tizen/include/plx_host.h
 TIZEN_HOST_DIR     = tizen/host/PlxHost
@@ -98,7 +108,7 @@ TIZEN_CARGO_ENV    = env -u PLX_SENTRY_DSN -u PLX_SENTRY_DSN_DEV -u PLX_POSTHOG_
                      PATH="$$HOME/.cargo/bin:$$PATH" CARGO_INCREMENTAL=0 \
                      RUSTFLAGS="$(TIZEN_RUST_CODEGEN) $(RUST_REMAP) $(RUST_CAPLINTS)"
 
-.PHONY: tizen-abi tizen-check tizen-sdl tizen-libass tizen-so tizen-verify tizen-stage tizen-signing tizen-tpk tizen-tpk-nightly print-tizen-config
+.PHONY: tizen-abi tizen-check tizen-sdl tizen-libass tizen-ffmpeg tizen-ffabi tizen-so tizen-verify tizen-stage tizen-signing tizen-tpk tizen-tpk-nightly print-tizen-config
 .DEFAULT_GOAL := tizen-check
 
 # The header's `plx_host_*` exports the .NET host calls, and the C# DllImport list and callback table checked against it. Text only.
@@ -125,6 +135,21 @@ tizen-libass:
 	@$(TIZEN_GUARD)
 	$(TIZEN_ASS_ENV) PLX_ASS_STAGE='$(CURDIR)/$(TIZEN_BUILD)' ./ci/build-libass.sh
 
+# The bundled FFmpeg trio (libavutil-plx, libavcodec-plx, libavformat-plx; --disable-swscale) and its ABI assertions against
+# the headers those libraries were built from.
+tizen-ffabi:
+	@$(TIZEN_GUARD)
+	$(TIZEN_CC) $(TIZEN_CFLAGS) -I $(TIZEN_FFMPEG_INC) -std=c11 -c ci/ffabi-assert.c -o /dev/null
+
+tizen-ffmpeg:
+	@$(TIZEN_GUARD)
+	TIZEN_ARCH=$(TIZEN_ARCH) ./ci/build-ffmpeg.sh
+	mkdir -p $(TIZEN_BUILD)
+	for lib in $(TIZEN_FFMPEG_LIBS); do \
+	  cp -L $(TIZEN_FFMPEG_PREFIX)/lib/$$lib $(TIZEN_BUILD)/$$lib; \
+	done
+	$(TIZEN_CC) $(TIZEN_CFLAGS) -I $(TIZEN_FFMPEG_INC) -std=c11 -c ci/ffabi-assert.c -o /dev/null
+
 # The nanosvg rasterizer the UI's icons use, for this host (the ARM `src/svg.o` is a different object). nanosvg's headers are
 # staged from the pins by the Makefile's own rule.
 $(TIZEN_BUILD)/svg.o: src/svg.c $(NANOSVG_STAMP)
@@ -145,7 +170,7 @@ $(TIZEN_MAP): $(TIZEN_HEADER) ci/check-tizen-so.py
 # exported `plx_host_*` roots drops the code the platform never reaches before the undefined-symbol check, as rustc does for a cdylib.
 # `--as-needed` keeps DT_NEEDED to what the link truly uses. SDL's archives precede their dependencies; the system libraries come last.
 # The result is written beside its name and renamed, so a failed link never leaves a half-written libplx.so for `tizen-verify` to read.
-tizen-so: tizen-sdl tizen-libass $(TIZEN_BUILD)/svg.o $(TIZEN_COMPAT_OBJ) $(TIZEN_MAP)
+tizen-so: tizen-sdl tizen-libass tizen-ffmpeg $(TIZEN_BUILD)/svg.o $(TIZEN_COMPAT_OBJ) $(TIZEN_MAP)
 	@$(TIZEN_GUARD)
 	mkdir -p rust-modules/$(TIZEN_TDIR) $(TIZEN_BUILD)
 	cd rust-modules && $(TIZEN_CARGO_ENV) \
@@ -167,9 +192,9 @@ tizen-so: tizen-sdl tizen-libass $(TIZEN_BUILD)/svg.o $(TIZEN_COMPAT_OBJ) $(TIZE
 # loader's own, the exports equal to the header's and to the C# DllImport list, no text relocation, SDL/FreeType present and not exported, and
 # the glibc ceiling PLX_MAX_GLIBC. `--ass` holds the renderer to its own rules: the C runtime only, exactly the plx_ass_* functions of
 # include/ass.h as its exports, the same glibc ceiling and (armv7) the same Tizen 6.0 inventory. Needs the binutils of the build host.
-TIZEN_VERIFY = for f in $(TIZEN_SO) $(TIZEN_ASS); do test -f $$f || { echo "tizen-verify: $$f is missing; run: make PLATFORM=tizen tizen-so" >&2; exit 1; }; done; \
-	  python3 ci/check-tizen-so.py verify $(TIZEN_SO) --arch $(TIZEN_ARCH) $(TIZEN_ELF_TOOLS) $(TIZEN_ELF_REFERENCE) --header $(TIZEN_HEADER) --host-cs $(TIZEN_HOST_CS) \
-	    --ass $(TIZEN_ASS) --ass-header $(TIZEN_ASS_HEADER)
+TIZEN_VERIFY = for f in $(TIZEN_SO) $(TIZEN_ASS) $(TIZEN_FFMPEG_STAGED); do test -f $$f || { echo "tizen-verify: $$f is missing; run: make PLATFORM=tizen tizen-so" >&2; exit 1; }; done; \
+	  python3 ci/check-tizen-so.py verify $(TIZEN_SO) --arch $(TIZEN_ARCH) --profile $(TIZEN_PROFILE) $(TIZEN_ELF_TOOLS) $(TIZEN_ELF_REFERENCE) --header $(TIZEN_HEADER) --host-cs $(TIZEN_HOST_CS) \
+	    --ass $(TIZEN_ASS) --ass-header $(TIZEN_ASS_HEADER) --ffmpeg $(TIZEN_BUILD)
 tizen-verify:
 	@$(TIZEN_VERIFY)
 # `make -j tizen-so tizen-verify` must not read the old library while the new one links: when both are goals, verify waits for the link.
@@ -183,7 +208,7 @@ endif
 # and TIZEN_LOG_HOST=IPV4:PORT writes res/log-host.txt (the UDP log channel; tools/tizen-log-receiver.py); a value that is absent writes NO file and
 # removes a stale one, so the package is exactly what the command line asked for. The values are addresses, never a credential.
 tizen-stage:
-	python3 tizen/package.py stage --so $(TIZEN_SO) --ass $(TIZEN_ASS) $(if $(TIZEN_MOCK_HOST),--mock-host '$(TIZEN_MOCK_HOST)') $(if $(TIZEN_LOG_HOST),--log-host '$(TIZEN_LOG_HOST)')
+	python3 tizen/package.py stage --so $(TIZEN_SO) --ass $(TIZEN_ASS) --ffmpeg-dir $(TIZEN_BUILD) $(if $(TIZEN_MOCK_HOST),--mock-host '$(TIZEN_MOCK_HOST)') $(if $(TIZEN_LOG_HOST),--log-host '$(TIZEN_LOG_HOST)')
 
 # The signing environment is read by tizen/package.py from the environment itself: PLX_TIZEN_AUTHOR_P12, PLX_TIZEN_AUTHOR_PASS,
 # PLX_TIZEN_DIST_P12, PLX_TIZEN_DIST_PASS. A password is NEVER written in this file (make would echo it and put it in argv). This check
@@ -194,20 +219,21 @@ tizen-signing:
 # The verification is a RECIPE line, after the link: as a prerequisite of its own it could run beside `tizen-so` under -j and read the old library.
 tizen-tpk: tizen-signing tizen-so
 	@$(TIZEN_VERIFY)
-	python3 tizen/package.py tpk --so $(TIZEN_SO) --ass $(TIZEN_ASS) $(if $(TIZEN_MOCK_HOST),--mock-host '$(TIZEN_MOCK_HOST)') $(if $(TIZEN_LOG_HOST),--log-host '$(TIZEN_LOG_HOST)')
+	python3 tizen/package.py tpk --so $(TIZEN_SO) --ass $(TIZEN_ASS) --ffmpeg-dir $(TIZEN_BUILD) $(if $(TIZEN_MOCK_HOST),--mock-host '$(TIZEN_MOCK_HOST)') $(if $(TIZEN_LOG_HOST),--log-host '$(TIZEN_LOG_HOST)')
 
 # The configuration, for the CI job's log and a PR body (docs/platform-ports.md: "their variables are printed by the CI job").
 print-tizen-config:
 	@printf '%s\n' 'PLATFORM=$(PLATFORM)' 'TIZEN_ARCH=$(TIZEN_ARCH)' 'TIZEN_RUST_TARGET=$(TIZEN_RUST_TARGET)' 'TIZEN_TFM=$(TIZEN_TFM)' \
-	  'TIZEN_PROFILE=$(TIZEN_PROFILE)' 'TIZEN_FEATURES=$(TIZEN_FEATURES)' 'RUST_TOOLCHAIN=$(RUST_TOOLCHAIN)' 'TIZEN_CC=$(TIZEN_CC)' \
-	  'TIZEN_STATICLIB=$(TIZEN_A)' 'TIZEN_SO=$(TIZEN_SO)' 'TIZEN_ASS=$(TIZEN_ASS)' 'TIZEN_SYSLIBS=$(TIZEN_SYSLIBS)'
+	  'TIZEN_PROFILE=$(TIZEN_PROFILE)' 'TIZEN_FEATURES=$(TIZEN_FEATURES)' 'TIZEN_FEED=$(TIZEN_FEED)' 'RUST_TOOLCHAIN=$(RUST_TOOLCHAIN)' 'TIZEN_CC=$(TIZEN_CC)' \
+	  'TIZEN_STATICLIB=$(TIZEN_A)' 'TIZEN_SO=$(TIZEN_SO)' 'TIZEN_ASS=$(TIZEN_ASS)' 'TIZEN_FFMPEG_PREFIX=$(TIZEN_FFMPEG_PREFIX)' \
+	  'TIZEN_FFMPEG_STAGED=$(TIZEN_FFMPEG_STAGED)' 'TIZEN_SYSLIBS=$(TIZEN_SYSLIBS)'
 
 tizen-tpk-nightly:
 	@test '$(RELEASE)' = 1 || { echo 'tizen-tpk-nightly needs RELEASE=1' >&2; exit 1; }
 	python3 tizen/package.py check-nightly --label '$(TIZEN_NIGHTLY_LABEL)' $(if $(TIZEN_MOCK_HOST),--mock-host '$(TIZEN_MOCK_HOST)') $(if $(TIZEN_LOG_HOST),--log-host '$(TIZEN_LOG_HOST)')
 	$(MAKE) PLATFORM=tizen TIZEN_ARCH=$(TIZEN_ARCH) RELEASE=1 FLAVOR=nightly TIZEN_PROFILE=release \
-	  TIZEN_FEATURES=tizen,uri PLX_NIGHTLY_DATE='$(lastword $(subst -, ,$(TIZEN_NIGHTLY_LABEL)))' tizen-so tizen-verify
-	python3 tizen/package.py tpk-nightly --so tizen/out/nightly/$(TIZEN_ARCH)/libplx.so --ass tizen/out/nightly/$(TIZEN_ARCH)/$(TIZEN_ASS_NAME) --label '$(TIZEN_NIGHTLY_LABEL)'
+	  TIZEN_FEED=$(TIZEN_FEED) PLX_NIGHTLY_DATE='$(lastword $(subst -, ,$(TIZEN_NIGHTLY_LABEL)))' tizen-so tizen-verify
+	python3 tizen/package.py tpk-nightly --so tizen/out/nightly/$(TIZEN_ARCH)/libplx.so --ass tizen/out/nightly/$(TIZEN_ARCH)/$(TIZEN_ASS_NAME) --ffmpeg-dir tizen/out/nightly/$(TIZEN_ARCH) --label '$(TIZEN_NIGHTLY_LABEL)'
 
 # The disk budget at the two build entries of this file (docs/disk-budget.md): both start cargo. ORDER-ONLY, as every entry is. The estimate
 # is not a measurement yet: the checked-in table (tools/disk-budget.py NEED_GIB) has no `target-tizen` row.

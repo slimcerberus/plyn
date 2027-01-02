@@ -294,8 +294,8 @@ class BundledLibrarySymbols(unittest.TestCase):
 
     def test_the_cross_builds_give_the_libraries_a_build_id_and_ffmpeg_keeps_the_unstripped_copy(self):
         ffmpeg = (ROOT / "ci/build-ffmpeg.sh").read_text()
-        # cross branch only: the HOST build links with Apple's ld, which has no --build-id
-        self.assertEqual(ffmpeg.count("--build-id=sha1"), 2)   # the comment names it once more
+        # ELF builds only (ARM cross and Tizen x86_64): the HOST build links with Apple's ld, which has no --build-id
+        self.assertEqual(ffmpeg.count("--build-id=sha1"), 3)   # comment + Tizen x86_64 + ARM cross
         self.assertIn("--sysroot=\"$SYSROOT\" \\\n    --extra-ldflags='-Wl,--build-id=sha1'", ffmpeg)
         # the copy is taken BEFORE the strip, from the link output, into a directory no lib glob reaches
         keep = ffmpeg.index('cp "$elf" "$PREFIX/lib/unstripped/')
@@ -419,6 +419,15 @@ class NightlyHomebrewRepository(unittest.TestCase):
         hero = re.findall(r"Version \d+\.\d+\.\d+(?=<span)", (ROOT / "site/index.html").read_text())
         self.assertEqual(len(hero), 1, hero)
 
+    def test_the_site_stages_the_formats_and_audio_guide(self):
+        pages = code("pages.yml")
+        self.assertIn('"docs/formats-and-audio.md"', pages)
+        self.assertIn('"docs/formats-and-audio.pipeline.json"', pages)
+        self.assertIn("render-doc-page.py --selftest", pages)
+        self.assertIn("render-doc-page.py docs/formats-and-audio.md > _site/formats/index.html", pages)
+        self.assertIn('site / "formats" / "index.html"', pages)
+        self.assertIn("https://plyn.tv/formats/", (ROOT / "site/sitemap.xml").read_text())
+
 
 class HudAuthoringPublication(unittest.TestCase):
     def test_the_public_schema_and_examples_are_staged_by_pages(self):
@@ -454,8 +463,8 @@ class HostToolTests(unittest.TestCase):
 
 
 class MacosSimulatorGate(unittest.TestCase):
-    """`simulators.yml` runs `macos` on every push to main/release and workflow_dispatch, and on
-    pull requests only when a path in `ci/macos-paths.txt` changed."""
+    """`simulators.yml` runs `macos` on every push to release/v* and workflow_dispatch, and on
+    pull requests and pushes to `main` only when a path in `ci/macos-paths.txt` changed."""
 
     @staticmethod
     def macos_patterns():
@@ -471,6 +480,21 @@ class MacosSimulatorGate(unittest.TestCase):
         self.assertIn("ci/ci_paths.py --patterns ci/macos-paths.txt", body)
         self.assertRegex(body, r"(?m)^          gated=true$")
         self.assertIn("--paginate", body)
+        # Pushes to `main` are also filtered by `ci/macos-paths.txt` via compare API (fail-closed
+        # on missing/zero base SHA, non-ahead status, or 300-file compare truncation), while
+        # `release/v*` and `workflow_dispatch` fall through with `gated=true`.
+        self.assertIn('[ "$EVENT" = push ] && [ "$REF_NAME" = main ]', body)
+        self.assertIn("repos/$REPO/compare/${BEFORE}...${SHA}", body)
+        self.assertIn('[ "$count" -lt 300 ]', body)
+        self.assertIn('[ "$(jq -r \'.status\' compare.json)" = ahead ]', body)
+
+    def test_push_runs_do_not_cancel_in_flight_macos_gated_pushes(self):
+        sim = code("simulators.yml")
+        self.assertIn(
+            "group: simulator-ci-${{ github.event_name == 'push' && github.run_id || github.ref }}",
+            sim,
+        )
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'push' }}", sim)
 
     def test_only_macos_job_is_gated_by_macos_changes(self):
         macos = job_body("simulators.yml", "macos")
@@ -870,13 +894,19 @@ class ToolchainPin(unittest.TestCase):
 class BuildBenchWorkflow(unittest.TestCase):
     """The daily build-time measurement (build-bench.yml): a schedule that can only ever run main's tip.
 
-    It runs a macOS runner for tens of minutes a day and its second job holds a token that can push to
-    a branch, so the shape that keeps both bounded is pinned: no trigger a pull request can pull, the
-    repository and default-branch guards, an empty workflow-level grant, the write permission on the
-    publish job alone, bounded timeouts.
+    It runs on Linux runners (`ubuntu-latest`) for tens of minutes a day and its publish job holds a
+    token that can push to a branch, so the shape that keeps both bounded is pinned: no trigger a pull
+    request can pull, the repository and default-branch guards, an empty workflow-level grant, the
+    write permission on the publish job alone, bounded timeouts, and no macOS runner contention.
     """
 
     NAME = "build-bench.yml"
+
+    def test_measure_and_gate_run_on_linux_runners(self):
+        for job in ("measure", "gate", "publish"):
+            self.assertIn("runs-on: ubuntu-latest", job_body(self.NAME, job), job)
+        self.assertNotIn("macos-", code(self.NAME),
+                         "build-bench has no macOS-specific step and must stay on Linux runners")
 
     def test_the_only_triggers_are_the_schedule_and_a_manual_dispatch(self):
         body = code(self.NAME)

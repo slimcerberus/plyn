@@ -168,7 +168,7 @@ fn decoded_segment() -> HlsSegmentOutput {
     HlsSegmentOutput {
         aus: Vec::new(),
         transfer: SegmentTransfer { bytes: 0, active_us: 1, total_us: 1, audio_expected: false },
-        video_width: 1920, video_height: 1080, video_tail_ns: 0, audio_tail_ns: None,
+        video_width: 1920, video_height: 1080, audio_rate_hz: 0, video_tail_ns: 0, audio_tail_ns: None,
         video_pts_dropped: 0,
     }
 }
@@ -755,6 +755,7 @@ fn hls_feed_segment_publishes_first_audio_pts_once_after_audioless_cuts() {
     struct NoSubs;
     impl DemuxSubtitle for NoSubs {
         fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+        fn plan_carried(&mut self, _: &TrackInfo, _: i32, _: i64) -> Vec<DecodeKind> { Vec::new() }
         fn max_header_bytes(&self) -> usize { 0 }
         fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
         fn record_tracks(&self) {}
@@ -823,15 +824,15 @@ fn hls_feed_segment_publishes_first_audio_pts_once_after_audioless_cuts() {
     let mut first_audio_published = false;
 
     let mut seg0 = decoded_segment();
-    seg0.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 0, key: 1, es: 1 }];
+    seg0.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 0, dur_ns: -1, key: 1, es: 1 }];
     hls_feed_segment(&seg0, &mut *aq, &mut *aqa, &mut session, &mut first_audio_published).unwrap();
     assert!(!first_audio_published);
     assert!(session.media.first_audio_pts.is_empty());
 
     let mut seg5 = decoded_segment();
     seg5.aus = vec![
-        HlsAu { data: vec![0; 16], pts_ns: 4_928_000_000, key: 1, es: 2 },
-        HlsAu { data: vec![0; 16], pts_ns: 4_949_000_000, key: 1, es: 2 },
+        HlsAu { data: vec![0; 16], pts_ns: 4_928_000_000, dur_ns: -1, key: 1, es: 2 },
+        HlsAu { data: vec![0; 16], pts_ns: 4_949_000_000, dur_ns: -1, key: 1, es: 2 },
     ];
     hls_feed_segment(&seg5, &mut *aq, &mut *aqa, &mut session, &mut first_audio_published).unwrap();
     assert!(first_audio_published);
@@ -842,7 +843,7 @@ fn hls_feed_segment_publishes_first_audio_pts_once_after_audioless_cuts() {
     );
 
     let mut seg6 = decoded_segment();
-    seg6.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 6_000_000_000, key: 1, es: 2 }];
+    seg6.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 6_000_000_000, dur_ns: -1, key: 1, es: 2 }];
     hls_feed_segment(&seg6, &mut *aq, &mut *aqa, &mut session, &mut first_audio_published).unwrap();
     assert_eq!(session.media.first_audio_pts, [4_928_000_000], "FirstAudioPts publishes only once");
 
@@ -1127,6 +1128,7 @@ mod hls_feed_segment_failure_tests {
     struct NoSubs;
     impl DemuxSubtitle for NoSubs {
         fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+        fn plan_carried(&mut self, _: &TrackInfo, _: i32, _: i64) -> Vec<DecodeKind> { Vec::new() }
         fn max_header_bytes(&self) -> usize { 0 }
         fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
         fn record_tracks(&self) {}
@@ -1139,12 +1141,16 @@ mod hls_feed_segment_failure_tests {
     struct RecordingMedia {
         inner: Box<dyn DemuxSession>,
         io_failed: bool,
+        audio_rates: Vec<i32>,
     }
 
     impl DemuxMedia for RecordingMedia {
         fn publish(&mut self, effect: DemuxEffect) {
             if matches!(effect, DemuxEffect::IoFailed) {
                 self.io_failed = true;
+            }
+            if let DemuxEffect::NativeAudioRate { hz } = effect {
+                self.audio_rates.push(hz);
             }
             self.inner.media().publish(effect);
         }
@@ -1187,7 +1193,7 @@ mod hls_feed_segment_failure_tests {
             |_| NoSubs,
         );
         RecordingSession {
-            media: RecordingMedia { inner, io_failed: false },
+            media: RecordingMedia { inner, io_failed: false, audio_rates: Vec::new() },
         }
     }
 
@@ -1199,7 +1205,7 @@ mod hls_feed_segment_failure_tests {
         let mut aqa = crate::aq::aq_new(1024);
         let mut first_audio_published = false;
         let mut seg = decoded_segment();
-        seg.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 0, key: 1, es: 1 }];
+        seg.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 0, dur_ns: -1, key: 1, es: 1 }];
 
         // A null queue causes `aq_push` to return -1 while `aq_is_aborted` is false,
         // modeling an allocation/non-abort failure deterministically.
@@ -1231,7 +1237,7 @@ mod hls_feed_segment_failure_tests {
         crate::aq::aq_abort(&mut *aq);
         let mut first_audio_published = false;
         let mut seg = decoded_segment();
-        seg.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 0, key: 1, es: 1 }];
+        seg.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 0, dur_ns: -1, key: 1, es: 1 }];
 
         let err = hls_feed_segment(
             &seg,
@@ -1247,5 +1253,89 @@ mod hls_feed_segment_failure_tests {
 
         crate::aq::aq_destroy(&mut *aq);
         crate::aq::aq_destroy(&mut *aqa);
+    }
+
+    #[test]
+    fn hls_feed_segment_publishes_native_audio_rate_once_for_first_queued_audio_au() {
+        let _serial = plx_base::testlock::serial();
+        let _reset = ResetSession;
+        let mut session = test_session(3);
+        let mut aq = crate::aq::aq_new(1024);
+        let mut aqa = crate::aq::aq_new(1024);
+        let mut first_audio_published = false;
+        let mut seg = decoded_segment();
+        seg.audio_rate_hz = 96_000;
+        seg.aus = vec![
+            HlsAu { data: vec![0; 16], pts_ns: 0, dur_ns: -1, key: 1, es: 1 },
+            HlsAu { data: vec![0; 8], pts_ns: 0, dur_ns: -1, key: 1, es: 2 },
+            HlsAu { data: vec![0; 8], pts_ns: 21_333_333, dur_ns: -1, key: 1, es: 2 },
+        ];
+
+        hls_feed_segment(
+            &seg,
+            &mut *aq,
+            &mut *aqa,
+            &mut session,
+            &mut first_audio_published,
+        )
+        .expect("segment feeds cleanly");
+        assert_eq!(session.media.audio_rates, [96_000]);
+        assert_eq!(crate::shared::FEED_SHARED.dg_native_audio_rate.load(Ordering::Acquire), 96_000);
+
+        crate::aq::aq_destroy(&mut *aq);
+        crate::aq::aq_destroy(&mut *aqa);
+    }
+
+    #[test]
+    fn hls_feed_segment_with_no_audio_au_publishes_no_native_audio_rate() {
+        let _serial = plx_base::testlock::serial();
+        let _reset = ResetSession;
+        let mut session = test_session(4);
+        let mut aq = crate::aq::aq_new(1024);
+        let mut aqa = crate::aq::aq_new(1024);
+        let mut first_audio_published = false;
+        let mut seg = decoded_segment();
+        seg.audio_rate_hz = 96_000;
+        seg.aus = vec![HlsAu { data: vec![0; 16], pts_ns: 0, dur_ns: -1, key: 1, es: 1 }];
+
+        hls_feed_segment(
+            &seg,
+            &mut *aq,
+            &mut *aqa,
+            &mut session,
+            &mut first_audio_published,
+        )
+        .expect("video-only segment feeds cleanly");
+        assert!(session.media.audio_rates.is_empty());
+        assert_eq!(crate::shared::FEED_SHARED.dg_native_audio_rate.load(Ordering::Acquire), 0);
+
+        crate::aq::aq_destroy(&mut *aq);
+        crate::aq::aq_destroy(&mut *aqa);
+    }
+
+    #[test]
+    fn hls_feed_segment_failed_audio_push_publishes_no_native_audio_rate() {
+        let _serial = plx_base::testlock::serial();
+        let _reset = ResetSession;
+        let mut session = test_session(5);
+        let mut aq = crate::aq::aq_new(1024);
+        let mut first_audio_published = false;
+        let mut seg = decoded_segment();
+        seg.audio_rate_hz = 96_000;
+        seg.aus = vec![HlsAu { data: vec![0; 8], pts_ns: 0, dur_ns: -1, key: 1, es: 2 }];
+
+        let err = hls_feed_segment(
+            &seg,
+            &mut *aq,
+            std::ptr::null_mut(),
+            &mut session,
+            &mut first_audio_published,
+        )
+        .expect_err("null audio queue must fail push");
+        assert!(matches!(err, HlsExit::Failed(_)));
+        assert!(session.media.audio_rates.is_empty());
+        assert_eq!(crate::shared::FEED_SHARED.dg_native_audio_rate.load(Ordering::Acquire), 0);
+
+        crate::aq::aq_destroy(&mut *aq);
     }
 }

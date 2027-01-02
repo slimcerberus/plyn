@@ -725,6 +725,19 @@ fn pipeline_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::
     if plx_media::route::stream_immersive(ps) {
         audio.push_str(" · Dolby Atmos");
     }
+    #[cfg(feature = "play-feed")]
+    let rate_bad = if feed && d.load_a != 0 {
+        let hz = d.observed.native_audio_rate_hz;
+        audio.push_str(&rate_suffix(hz));
+        hz.is_some_and(|r| {
+            r > plx_os::devcaps::AUDIO_RATE_CEILING as i32
+                && plx_os::devcaps::audio_rate_bounded(&plx_media::route::stream_acodec(ps))
+        })
+    } else {
+        false
+    };
+    #[cfg(not(feature = "play-feed"))]
+    let rate_bad = false;
     // Issue #266: only when the server DEMONSTRABLY applied the DSP — `Unverified`/`Refused`/`Off`
     // say nothing was provably added to this stream, so the row must not claim it.
     let applied = plx_media::route::applied_audio_enhancements(ps);
@@ -753,7 +766,7 @@ fn pipeline_rows(ps: &plx_media::route::PlaybackSession, d: &plx_media::player::
     audio.push_str(&speed);
     v.push(
         Field::new(plx_os::i18n::msg::browse_diagnostics_field_audio(), audio)
-            .fault((d.load_a == 0 && d.load_v != 0) || speed_bad),
+            .fault((d.load_a == 0 && d.load_v != 0) || speed_bad || rate_bad),
     );
     if !feed {
         // Source/route declarations above are known. Feed and sink measurements are not.
@@ -962,19 +975,19 @@ fn plane_line(d: &plx_media::player::Diag) -> (String, bool) {
     // The firmware family is dropped from the two healthy labels — `vp_mode_str`'s
     // "(webOS 4)" / "(webOS 5+)" restates what the header's own `webOS 4.10.2` already says, and
     // it is 11 characters this row does not have. The FAULT arm keeps its full sentence.
-    let mode = match d.vp_mode {
-        plx_os::tv::sink::VP_EXPORTED => plx_os::i18n::msg::browse_diagnostics_exported_window(),
-        plx_os::tv::sink::VP_ACB => "ACB",
+    let mode = match d.display.mode_tag {
+        "exported" => plx_os::i18n::msg::browse_diagnostics_exported_window(),
+        "acb" => "ACB",
         _ => plx_os::i18n::msg::browse_diagnostics_no_video_path(),
     };
-    match d.vp_mode {
-        plx_os::tv::sink::VP_EXPORTED => {
+    match d.display.mode_tag {
+        "exported" => {
             // The identifier itself is not useful evidence and is the only unbounded string in a
             // field row.  The state we need is whether the compositor gave us one at all.
-            let win = if d.window_id.is_empty() {
-                plx_os::i18n::msg::browse_diagnostics_no_window()
-            } else {
+            let win = if d.display.window_id_present {
                 plx_os::i18n::msg::browse_diagnostics_window_ready()
+            } else {
+                plx_os::i18n::msg::browse_diagnostics_no_window()
             };
             // `rv == 0` is "the seam had no window or no symbol", NOT "SDL refused" — worded so a
             // reader is not sent looking for a rejection that never happened.
@@ -985,10 +998,10 @@ fn plane_line(d: &plx_media::player::Diag) -> (String, bool) {
             };
             (
                 format!("{mode} · {win} · {placed}"),
-                d.window_id.is_empty() || d.place_rv == i32::MIN || d.place_rv == 0,
+                !d.display.window_id_present || d.place_rv == i32::MIN || d.place_rv == 0,
             )
         }
-        plx_os::tv::sink::VP_ACB => (
+        "acb" => (
             format!(
                 "{mode} · {}",
                 match (d.acb_ok, d.stage) {
@@ -1000,9 +1013,9 @@ fn plane_line(d: &plx_media::player::Diag) -> (String, bool) {
             ),
             !d.acb_ok,
         ),
-        // `VP_NONE` and anything unrecognised: there is no video path at all, which is always a
+        // "none" and anything unrecognised: there is no video path at all, which is always a
         // fault and is the first row a reader should reach on a set that shows no picture.
-        plx_os::tv::sink::VP_NONE | _ => (mode.to_string(), true),
+        _ => (mode.to_string(), true),
     }
 }
 
@@ -1020,6 +1033,22 @@ const STALL_MS: u32 = 8_000;
 
 /// The frame count with its clock. `frames` is SEEK-scoped, so "0" has three meanings and the
 /// panel has to say which.
+/// The Audio row's measured native sample-rate suffix (compressed audio handed to the TV's own
+/// decoder; `None` for PCM, speed, DTS core, passthrough and URI). Kept in a helper like
+/// [`speed_suffix`] so the unit literal stays out of direct UI calls (`check-localization.py`).
+#[cfg(any(feature = "play-feed", test))]
+fn rate_suffix(hz: Option<i32>) -> String {
+    let Some(hz) = hz.filter(|&r| r > 0) else {
+        return String::new();
+    };
+    if hz % 1000 == 0 {
+        format!(" · {} kHz", hz / 1000)
+    } else {
+        let tenths = (hz + 50) / 100;
+        format!(" · {}.{} kHz", tenths / 10, tenths % 10)
+    }
+}
+
 /// The Audio row's playback-speed suffix: nothing at 1x on a set that takes speed; the speed, PCM
 /// and the pipeline's verdict on it during a speed session; and a note once the safety net has
 /// turned speed off on this television.
@@ -2060,6 +2089,54 @@ mod tests {
         assert_eq!(speed_suffix(1000, None, true), " · speed off (PCM refused)");
     }
 
+    #[test]
+    fn rate_suffix_formats_positive_rates_and_hides_missing_ones() {
+        assert_eq!(rate_suffix(None), "");
+        assert_eq!(rate_suffix(Some(0)), "");
+        assert_eq!(rate_suffix(Some(-1)), "");
+        assert_eq!(rate_suffix(Some(44_100)), " · 44.1 kHz");
+        assert_eq!(rate_suffix(Some(48_000)), " · 48 kHz");
+        assert_eq!(rate_suffix(Some(96_000)), " · 96 kHz");
+    }
+
+    #[cfg(feature = "play-feed")]
+    #[test]
+    fn audio_row_flags_a_bounded_native_rate_above_the_ceiling() {
+        let _g = plx_base::testlock::serial();
+        let row_for = |codec: &str, load_a: u8, hz: i32| {
+            let mut s = EnhTestSession::new(EnhTestFixture::default());
+            plx_media::route::set_stream_acodec(&mut s.ps, codec);
+            let d = plx_media::player::Diag {
+                load_a,
+                observed: plx_media::player::attempt_view::AttemptFacts {
+                    native_audio_rate_hz: Some(hz),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            pipeline_rows(&s, &d, (0, 0, 0), 0, None)
+                .into_iter()
+                .find(|f| f.key == plx_os::i18n::msg::browse_diagnostics_field_audio())
+                .expect("an Audio row is always drawn")
+        };
+
+        let high_aac = row_for("aac", 3, 96_000);
+        assert!(high_aac.val.as_deref().unwrap_or("").contains(" · 96 kHz"));
+        assert_eq!(high_aac.tone, plx_ui::widgets::Tone::Fault);
+
+        let ok_aac = row_for("aac", 3, 48_000);
+        assert!(ok_aac.val.as_deref().unwrap_or("").contains(" · 48 kHz"));
+        assert_ne!(ok_aac.tone, plx_ui::widgets::Tone::Fault);
+
+        let high_dts = row_for("dts", 3, 96_000);
+        assert!(high_dts.val.as_deref().unwrap_or("").contains(" · 96 kHz"));
+        assert_ne!(high_dts.tone, plx_ui::widgets::Tone::Fault, "dts is not held to the AAC/AC3/EAC3 rate ceiling");
+
+        let no_audio = row_for("aac", 0, 96_000);
+        assert!(!no_audio.val.as_deref().unwrap_or("").contains("kHz"));
+        assert_ne!(no_audio.tone, plx_ui::widgets::Tone::Fault);
+    }
+
     /// `enhancement_test_session` registers a synthetic server AND a playback session; every
     /// caller must undo both in the same order, and the five call sites below once repeated that
     /// two-line teardown by hand. This wraps the pair as an RAII scope instead: `Deref` lets a
@@ -2341,10 +2418,22 @@ mod tests {
         // Every video-plane shape and every Auto shape: the exported path states more about the
         // plane than ACB does, and Auto trades the FFmpeg row for its five model rows — neither
         // may change the budget.
-        for vp in [
-            plx_os::tv::sink::VP_ACB,
-            plx_os::tv::sink::VP_EXPORTED,
-            plx_os::tv::sink::VP_NONE,
+        let acb_display = plx_playback_contract::feed::DisplayFacts {
+            lacks_video_path: false,
+            mode_tag: "acb",
+            diag_label: "ACB (webOS 4)",
+            window_id_present: false,
+        };
+        let exported_display = plx_playback_contract::feed::DisplayFacts {
+            lacks_video_path: false,
+            mode_tag: "exported",
+            diag_label: "exported window (webOS 5+)",
+            window_id_present: true,
+        };
+        for display in [
+            acb_display,
+            exported_display,
+            plx_playback_contract::feed::DisplayFacts::NONE,
         ] {
             for abr_mode in [
                 0,
@@ -2352,13 +2441,13 @@ mod tests {
                 plx_playback_contract::readout::ABR_MODE_HLS,
             ] {
                 let d = plx_media::player::Diag {
-                    vp_mode: vp,
+                    display,
                     abr_mode,
                     ..Default::default()
                 };
                 let [left, right] = columns(&ps, &d, (0, 0, 0), 1_000, None);
-                assert_eq!(left.len(), LEFT_ROWS, "vp={vp} abr={abr_mode}: left");
-                assert_eq!(right.len(), RIGHT_ROWS, "vp={vp} abr={abr_mode}: right");
+                assert_eq!(left.len(), LEFT_ROWS, "mode={} abr={abr_mode}: left", display.mode_tag);
+                assert_eq!(right.len(), RIGHT_ROWS, "mode={} abr={abr_mode}: right", display.mode_tag);
             }
         }
     }
@@ -2481,7 +2570,12 @@ mod tests {
         // The widest realistic values: a three-stage codec chain, a 4K raster with a position and
         // a skew, and the full model line with every optional part present.
         let d = plx_media::player::Diag {
-            vp_mode: plx_os::tv::sink::VP_EXPORTED,
+            display: plx_playback_contract::feed::DisplayFacts {
+                lacks_video_path: false,
+                mode_tag: "exported",
+                diag_label: "exported window (webOS 5+)",
+                window_id_present: true,
+            },
             abr_mode: plx_playback_contract::readout::ABR_MODE_HLS,
             video_w: 3_840,
             video_h: 2_160,
@@ -2510,7 +2604,6 @@ mod tests {
             pushed_any: true,
             fed_v: 5_000,
             fed_a: 4_800,
-            window_id: "_Window_Id_0".to_string(),
             place_rv: 1,
             placed_w: 3_840,
             placed_h: 2_160,
@@ -2796,10 +2889,22 @@ mod tests {
     #[test]
     fn the_chart_keeps_its_band_whatever_the_rows_do() {
         let ps = plx_media::route::PlaybackSession::IDLE;
-        for vp in [
-            plx_os::tv::sink::VP_ACB,
-            plx_os::tv::sink::VP_EXPORTED,
-            plx_os::tv::sink::VP_NONE,
+        let acb_display = plx_playback_contract::feed::DisplayFacts {
+            lacks_video_path: false,
+            mode_tag: "acb",
+            diag_label: "ACB (webOS 4)",
+            window_id_present: false,
+        };
+        let exported_display = plx_playback_contract::feed::DisplayFacts {
+            lacks_video_path: false,
+            mode_tag: "exported",
+            diag_label: "exported window (webOS 5+)",
+            window_id_present: true,
+        };
+        for display in [
+            acb_display,
+            exported_display,
+            plx_playback_contract::feed::DisplayFacts::NONE,
         ] {
             for abr_mode in [
                 0,
@@ -2807,7 +2912,7 @@ mod tests {
                 plx_playback_contract::readout::ABR_MODE_HLS,
             ] {
                 let d = plx_media::player::Diag {
-                    vp_mode: vp,
+                    display,
                     abr_mode,
                     ..Default::default()
                 };
@@ -2818,7 +2923,8 @@ mod tests {
                 let band = h - PAD - HEAD_H - FieldList::height(rl);
                 assert!(
                     band >= 60.0,
-                    "vp={vp} abr={abr_mode}: chart band is {band}px, it would not draw"
+                    "mode={} abr={abr_mode}: chart band is {band}px, it would not draw",
+                    display.mode_tag
                 );
             }
         }

@@ -2,8 +2,9 @@
 //! production `Bridge` owns one [`SearchStore`]; no free selector can connect two Bridges.
 //!
 //! The store starts no worker. Its pump emits each source's fetch as a
-//! [`StoreJob::Search`](super::StoreJob::Search) and a recents edit emits its write as a
-//! [`StoreJob::SaveRecents`](super::StoreJob::SaveRecents), both on [`SearchStore::take_jobs`]; the
+//! [`StoreJob::Search`](super::StoreJob::Search) and the settled query's catalog read as a
+//! [`StoreJob::SearchCatalog`](super::StoreJob::SearchCatalog), and a recents edit emits its write
+//! as a [`StoreJob::SaveRecents`](super::StoreJob::SaveRecents), all on [`SearchStore::take_jobs`]; the
 //! `Bridge` takes them in the same call and the application's runner starts them
 //! (`docs/sans-io.md`, "The Search lane").
 
@@ -72,6 +73,14 @@ impl SearchStore {
         self.state.ledger = ledger.clone();
     }
 
+    /// `SearchCmd::Reset`: retire the adapter every request made so far captured (a catalog job
+    /// answering into it stops at its next check) and start a fresh one, which the reset's
+    /// supersede then moves to the new generation.
+    fn rotate_adapter(&mut self) {
+        self.adapter.retire();
+        self.adapter = Arc::new(Default::default());
+    }
+
     fn bump(&self) -> u32 {
         self.notice_dirty.store(true, Ordering::Relaxed);
         self.notice_gen.fetch_add(1, Ordering::Relaxed) + 1
@@ -89,6 +98,13 @@ impl SearchStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn snapshot(&self) -> SearchSnapshot {
         self.state.snapshot()
+    }
+
+    /// [`Self::snapshot`] as published for a profile with a plex.tv account, so the publication says
+    /// the catalog is searched (`SearchView::catalog_searched`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn snapshot_with_account_for_test(&self) -> SearchSnapshot {
+        self.state.snapshot_with_account_for_test()
     }
 
     /// `household`: the signed-in profile's household member ids, read by the application's
@@ -134,7 +150,7 @@ impl SearchStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn run(&mut self, cmd: SearchCmd) -> bool {
         if matches!(&cmd, SearchCmd::Reset) {
-            self.adapter = Arc::new(Default::default());
+            self.rotate_adapter();
         }
         let view_edit = matches!(&cmd, SearchCmd::ApplyView { .. });
         let answer = self.state.run(&self.adapter, cmd);
@@ -154,7 +170,7 @@ impl SearchStore {
         input: &crate::search::SearchInput<'_>,
     ) -> bool {
         if matches!(&cmd, SearchCmd::Reset) {
-            self.adapter = Arc::new(Default::default());
+            self.rotate_adapter();
         }
         let view_edit = matches!(&cmd, SearchCmd::ApplyView { .. });
         let answer = self.state.run_with_directory_and_input(&self.adapter, cmd, directory, input);
@@ -184,7 +200,7 @@ impl SearchStore {
     }
 
     pub(crate) fn run_local(&mut self, cmd: SearchCmd) -> bool {
-        if matches!(&cmd, SearchCmd::Reset) { self.adapter = Arc::new(Default::default()); }
+        if matches!(&cmd, SearchCmd::Reset) { self.rotate_adapter(); }
         let view_edit = matches!(&cmd, SearchCmd::ApplyView { .. });
         let changed = self.state.run_local(&self.adapter, cmd);
         if changed || !view_edit { self.bump(); }
@@ -233,6 +249,14 @@ impl SearchStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn publish_shelves_for_test(&mut self, shelves: Vec<crate::search::Shelf>) {
         self.state.publish_shelves_for_test(shelves);
+        self.bump();
+    }
+
+    /// Land a catalog shelf for the query on screen ([`crate::search::SearchState::publish_catalog_for_test`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn publish_catalog_for_test(&mut self, hits: Vec<crate::search::catalog::CatalogHit>,
+        art: Option<plx_plex::plex::ServerId>) {
+        self.state.publish_catalog_for_test(hits, art);
         self.bump();
     }
 

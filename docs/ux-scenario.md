@@ -169,15 +169,16 @@ promoted items. The dots beside Info show the position.
 Those are the only three, in that order (the bookmark disc is absent for a row with no catalog id), and none of the circles carries a name, focused or not. The hero is paged by **RIGHT past the info disc** or
 **LEFT off the Play pill**, and it also advances itself every **8 s** while the row sits idle.
 
-**Above it**, the top tab strip: **Home**, then **one pill per library section the server reports**
-(here *Movies* and *TV Shows*), then the **Search** pill — drawn as a magnifier mark, not a word.
-The strip is uncapped and scrolls once it outgrows the bar, so every discovered section is
-focusable. At the left margin, outside the group, sits the **profile chip** (§5.7).
+**Above it**, the top tab strip: **Home**, then **one pill per library type that has a favourite
+library** (here *Movies* and *TV Shows*; a Plex "Other Videos" library has its own *Videos* pill after them,
+on by default like the others and hidden in Favorite libraries), **Live TV** when available and pinned, then the Watchlist bookmark and the **Search** pill — drawn as marks, not words.
+The strip scrolls once it outgrows the bar. At the left margin, outside the group, sits the
+**profile chip** (§5.7).
 
 **UP from the hero reaches the bar**, landing on the Home pill (UP from any page that wears the bar
 lands on that page's own pill); LEFT and RIGHT then walk the whole band — **chip → (in a Watch Party
 room, the room button) → Home → Movies →
-TV Shows → … → Search**. DOWN leaves the bar: back to the hero action row from the chip, or into the
+TV Shows → Videos → Live TV → Watchlist → Search** (a type with no favourite library has no stop). DOWN leaves the bar: back to the hero action row from the chip, or into the
 shelves from a pill. The bar is worn by Home, the Library family (the grid, its Collections page and
 its Recommended page), the Watchlist and Search, and by nothing else — the detail, person, player and
 onboarding screens have none, which is why moving to or from them fades the whole screen rather than
@@ -189,7 +190,7 @@ just the page.
 
 DOWN from the hero enters the shelves; DOWN again steps between them; LEFT/RIGHT walks the cards.
 The focused card grows, and what Settings → Libraries → Under posters asks for appears
-beneath it (a title line when its Title switch is On; a line the setting turns on is never left empty, so a season, which has no length, says *"Season 6"* under its show's name, and a film the server told us nothing about says *"Movie"*; the setting is the same under every poster in the app: Search results, a person's filmography, a title's Related and collection shelves and a collection's members, though not under a landscape still or a cast headshot) — a Continue Watching card on Home always shows its status, under every Details setting, Nothing included, as one line below the still, here *"S3 E4 · 8m left"* (*"8m left"* for a film) with a bar on the right, which is the resume state. A watched item carries a check mark in its corner. In a library whose grid is sorted by something that has a value (Settings → Libraries → Under posters → Sort value, on by default), every card of its movies, shows, seasons or episodes shows that value on one line instead, in place of the title and details line: a score beside its provider's mark, a length, a count of plays, a date as *"Today"*, *"Yesterday"*, *"27 Oct"* or *"Oct 2024"*; the Episodes view's wide cards say the same thing under each still (sorted by Audience score, *"TMDB 84%"*). A sort with no value to show, such as the Show order Seasons and Episodes default to, keeps the usual captions.
+beneath it (a title line when its Title switch is On; a line the setting turns on is never left empty, so a season, which has no length, says *"Season 6"* under its show's name, and a film the server told us nothing about says *"Movie"*; the setting is the same under every poster in the app: Search results, a person's filmography, a title's Related and collection shelves and a collection's members, though not under a landscape still or a cast headshot) — on Home a Continue Watching card ignores the Details setting (Nothing included) and shows its status as one line below the still, here *"S3 E4 · 8m left"* (*"8m left"* for a film) with a bar on the right, which is the resume state, on the hero page and while Continue Watching holds focus, fading the line out in place once the page is in the shelves and focus moves to another row or the top bar. A watched item carries a check mark in its corner. In a library whose grid is sorted by something that has a value (Settings → Libraries → Under posters → Sort value, on by default), every card of its movies, shows, seasons or episodes shows that value on one line instead, in place of the title and details line: a score beside its provider's mark, a length, a count of plays, a date as *"Today"*, *"Yesterday"*, *"27 Oct"* or *"Oct 2024"*; the Episodes view's wide cards say the same thing under each still (sorted by Audience score, *"TMDB 84%"*). A sort with no value to show, such as the Show order Seasons and Episodes default to, keeps the usual captions.
 
 **OK on a card in *Continue Watching* opens its page by default** (Settings → Playback →
 Continue Watching: *Open details*); set to *Play*, OK plays it directly and the white play glyph that opens at the leading edge of the focused card's footer line
@@ -326,9 +327,11 @@ result count beside each heading. UP/DOWN moves between the zones and between sh
 walks a shelf, OK opens the item's detail page. ▲ from the field reaches the top strip; ◀ off the
 first pill reaches the profile chip, or the room button in a Watch Party room. **BACK returns to Home** — Search is a peer, not a page (§2.2).
 
-The line beside the field names the **scope** — which server or servers are being searched. Search
-covers the user's own servers and any shared with the account; Plex Discover / Watchlist catalog
-results are deliberately out of scope, by decision rather than by omission.
+The line beside the field names the **scope** — which server or servers are being searched, and,
+for a profile signed in with a Plex account, Plex's catalog too ("Searching Demo Library and Plex").
+Search covers the user's own servers and any shared with the account; for such a profile it also
+asks Plex's catalog and shows the titles no server holds as the last row, **Plex Catalog**
+(`docs/search.md`, "The Plex Catalog row"). The empty field reads *Search movies & shows*.
 
 *The figure searches the demo library's mock server, so its scope line names that server,
 "Demo Library".*

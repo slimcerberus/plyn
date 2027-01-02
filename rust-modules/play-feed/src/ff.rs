@@ -19,10 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 pub use plx_media_codecs::ffi::*;
 
-#[path = "receiver.rs"]
-pub(crate) mod receiver;
-#[path = "receiver_carrier.rs"]
-pub(crate) mod receiver_carrier;
+pub(crate) use plx_media_codecs::iec61937 as receiver;
 
 fn audio_declaration_mismatch(declared: u8, actual: u8, hbr_carrier: bool) -> bool {
     // HBR receiver passthrough intentionally declares `"AC3 PLUS"` (code 2) as the timing carrier
@@ -36,7 +33,7 @@ fn audio_declaration_mismatch(declared: u8, actual: u8, hbr_carrier: bool) -> bo
 #[test]
 fn pcm_output_does_not_mismatch_the_compressed_source() {
     for codec in ["ac3", "eac3", "aac", "dts"] {
-        let actual = crate::audio_payload_codec(codec).unwrap().1;
+        let actual = crate::audio_diag_code(codec).unwrap();
         assert!(!audio_declaration_mismatch(5, actual, false), "{codec} is decoded before PCM is fed");
         assert!(!audio_declaration_mismatch(actual, actual, false));
     }
@@ -52,11 +49,68 @@ fn pcm_output_does_not_mismatch_the_compressed_source() {
 pub struct DemuxTransport {
     range: Arc<dyn RangeFactory>,
     credential_gate: plx_net::stream::redirect::CredentialGate,
+    pub bitstream: plx_playback_contract::packet_sink::BitstreamPrefs,
+    pub pcm_s16le_only: bool,
+    /// What this stream was asked to carry; `None` when it was asked for no subtitle.
+    carried_subtitle: Option<CarriedAsk>,
+    fel: crate::shared::FelMode,
 }
+
+/// A stream whose request asked the server to carry a subtitle track, both numbered in the film (0-based).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarriedAsk {
+    /// The track the request named: what a lone text track in the stream is.
+    pub asked: i32,
+    /// The track the viewer had selected when the stream was opened, -1 for none. It differs from
+    /// `asked` when a newer pick was made while the stream was being built.
+    pub wanted: i32,
+}
+
 impl DemuxTransport {
+    pub(crate) fn with_fel(mut self, fel: crate::shared::FelMode) -> Self {
+        self.fel = fel;
+        self
+    }
+
     pub fn new(range: Arc<dyn RangeFactory>,
         credential_gate: plx_net::stream::redirect::CredentialGate) -> Self {
-        Self { range, credential_gate }
+        Self {
+            range,
+            credential_gate,
+            bitstream: plx_playback_contract::packet_sink::BitstreamPrefs {
+                h264: plx_playback_contract::packet_sink::BitstreamFormat::AnnexB {
+                    in_band_params: true,
+                },
+                hevc: plx_playback_contract::packet_sink::BitstreamFormat::AnnexB {
+                    in_band_params: true,
+                },
+                av1: plx_playback_contract::packet_sink::BitstreamFormat::LengthPrefixed {
+                    needs_codec_data: false,
+                },
+                aac_adts: true,
+            },
+            pcm_s16le_only: false,
+            carried_subtitle: None,
+            fel: crate::shared::FelMode::Convert,
+        }
+    }
+
+    pub fn with_bitstream(
+        mut self,
+        bitstream: plx_playback_contract::packet_sink::BitstreamPrefs,
+    ) -> Self {
+        self.bitstream = bitstream;
+        self
+    }
+
+    pub fn with_carried_subtitle(mut self, ask: Option<CarriedAsk>) -> Self {
+        self.carried_subtitle = ask;
+        self
+    }
+
+    pub fn with_pcm_s16le_only(mut self, pcm_s16le_only: bool) -> Self {
+        self.pcm_s16le_only = pcm_s16le_only;
+        self
     }
 }
 
@@ -786,7 +840,7 @@ pub mod subs;
 #[path = "ff_native_audio.rs"]
 pub mod native_audio;
 use plx_playback_contract::subtitle as subside;
-use subs::SubTracks;
+use subs::{carried_track, SubTracks};
 use acquisition::{AcquisitionRuntime, Phase, SegmentAcquisition};
 
 /// A rollback-reserve deadline is monotone in one direction: a floor downshift that reaches an
@@ -2493,6 +2547,16 @@ pub enum VideoFraming {
     Vp9,
 }
 
+fn hold_before_keyframe(wait: &mut Option<u32>, is_key: bool) -> bool {
+    let Some(count) = wait else { return false };
+    if is_key {
+        *wait = None;
+        return false;
+    }
+    *count += 1;
+    true
+}
+
 impl VideoFraming {
     pub(crate) fn of_codec_id(id: c_int) -> Option<Self> {
         match id {
@@ -2502,6 +2566,12 @@ impl VideoFraming {
             AV_CODEC_ID_VP9 => Some(Self::Vp9),
             _ => None,
         }
+    }
+
+    // A length-prefixed H.264 file can start mid-GOP too. The decoder needs the
+    // parameter sets we send with the first keyframe before it can use other pictures.
+    fn initial_keyframe_wait(self) -> Option<u32> {
+        matches!(self, Self::AnnexB { hevc: false }).then_some(0)
     }
 
     /// The Load declaration this framing belongs with. The Load is sent before the demuxer opens the
@@ -2563,6 +2633,16 @@ pub fn rebase_ts(t: i64, by: i64) -> i64 {
         t
     } else {
         t.saturating_sub(by)
+    }
+}
+
+unsafe fn pkt_duration_ns(pkt: *const AVPacket, st: *mut AVStream) -> i64 {
+    let dur = (*pkt).duration;
+    if dur > 0 {
+        let ns = av_rescale_q(dur, stream_time_base(st), NS_TB);
+        if ns > 0 { ns } else { -1 }
+    } else {
+        -1
     }
 }
 
@@ -3986,6 +4066,16 @@ pub fn adts_framed(raw: &[u8], params: Option<(u8, u8)>) -> Option<std::borrow::
     Some(std::borrow::Cow::Owned(framed))
 }
 
+/// Strip a 7-byte (or 9-byte CRC-present) ADTS header when feeding raw AAC to sinks whose
+/// `BitstreamPrefs::aac_adts` is `false`.
+pub fn strip_adts_header(raw: &[u8]) -> &[u8] {
+    if !packet_has_adts(raw) {
+        return raw;
+    }
+    let header_len = if raw[1] & 0x01 == 0 { 9 } else { 7 };
+    raw.get(header_len..).unwrap_or(raw)
+}
+
 pub fn packet_has_adts(data: &[u8]) -> bool {
     data.len() >= 7 && data[0] == 0xff && data[1] & 0xf6 == 0xf0
 }
@@ -4628,6 +4718,26 @@ impl Drop for HlsInput {
 /// is also why the stream index is written `#0` rather than the discovered one: it is the video
 /// stream, and every consumer of that field treats it that way.
 static HLS_LAST_VIDEO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static HLS_LAST_AUDIO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+unsafe fn log_hls_audio_change(acp: *const AVCodecParameters, adts: Option<(u8, u8)>) {
+    let (id, hz) = ((*acp).codec_id, (*acp).sample_rate);
+    let (fi, ch) = match adts {
+        Some((fi, ch)) => (i32::from(fi), i32::from(ch)),
+        None => (-1, (*acp).ch_layout.nb_channels),
+    };
+    let key = ((id as u64 & 0xffff) << 48)
+        | ((hz as u64 & 0xff_ffff) << 24)
+        | (((fi as u8) as u64) << 16)
+        | (ch as u64 & 0xffff);
+    if HLS_LAST_AUDIO.swap(key, Ordering::Relaxed) == key {
+        return;
+    }
+    let cname = std::ffi::CStr::from_ptr(avcodec_get_name(id)).to_string_lossy();
+    plx_base::eventlog::log(&format!(
+        "ff: hls audio codec={cname} rate={hz} freq_idx={fi} ch={ch}"
+    ));
+}
 
 unsafe fn log_hls_video_change(fmt: *mut AVFormatContext, duration_ns: i64) {
     let streams = (*fmt).streams;
@@ -4785,6 +4895,7 @@ pub struct SegmentTransfer {
 pub struct HlsAu {
     pub data: Vec<u8>,
     pub pts_ns: i64,
+    pub dur_ns: i64,
     pub key: c_int,
     pub es: c_int,
 }
@@ -4881,6 +4992,7 @@ pub struct HlsSegmentOutput {
     pub transfer: SegmentTransfer,
     pub video_width: i32,
     pub video_height: i32,
+    pub audio_rate_hz: i32,
     pub video_tail_ns: i64,
     pub audio_tail_ns: Option<i64>,
     pub video_pts_dropped: usize,
@@ -4913,6 +5025,19 @@ pub unsafe fn hls_demux_segment(
     net: &mut HlsNet,
     acodec: &str,
     acquisition: SegmentAcquisition,
+) -> Result<HlsSegmentOutput, HlsExit> {
+    hls_demux_segment_with_aac(segment, auth, clock, aq, net, acodec, acquisition, true)
+}
+
+unsafe fn hls_demux_segment_with_aac(
+    segment: &crate::hls::Segment,
+    auth: &crate::hls::InheritedAuth,
+    clock: &mut crate::hls::SegmentClock,
+    aq: *mut AuQueue,
+    net: &mut HlsNet,
+    acodec: &str,
+    acquisition: SegmentAcquisition,
+    aac_adts_wanted: bool,
 ) -> Result<HlsSegmentOutput, HlsExit> {
     // The ONE runtime for this fetch: the open and the `NotReady` wait below consult it as their
     // checkpoint, then it moves into the AVIO for the probe and body reads — never re-armed.
@@ -5088,15 +5213,19 @@ pub unsafe fn hls_demux_segment(
     if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, None) {
         return Err(HlsExit::Failed("HLS segment video is not H.264"));
     }
-    let aac_adts = if ai >= 0 {
+    let (aac_adts, aac_dur_params, audio_rate_hz) = if ai >= 0 {
         let acp = stream_codecpar(*streams.add(ai as usize));
         let acodec = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id)).to_string_lossy();
         if !plx_playback_contract::demux::hls_accepts_codecs(&vcodec, Some(&acodec)) {
             return Err(HlsExit::Failed("HLS segment audio is not AAC"));
         }
-        adts_params(acp)
+        let adts_p = adts_params(acp);
+        if aac_adts_wanted {
+            log_hls_audio_change(acp, adts_p);
+        }
+        (aac_adts_wanted.then_some(adts_p).flatten(), adts_p, (*acp).sample_rate)
     } else {
-        None
+        (None, None, 0)
     };
 
     let (mut video_width, mut video_height) = ((*vcp).width, (*vcp).height);
@@ -5180,9 +5309,11 @@ pub unsafe fn hls_demux_segment(
                 av_packet_unref(input.pkt);
                 return Err(HlsExit::Failed(HLS_MISSING_IDR));
             }
+            let dur_ns = pkt_duration_ns(input.pkt, vst);
             aus.push(HlsAu {
                 data: aubuf.clone(),
                 pts_ns: pts,
+                dur_ns,
                 key: if is_key { 1 } else { 0 },
                 es: 1,
             });
@@ -5197,7 +5328,7 @@ pub unsafe fn hls_demux_segment(
             let packet_duration = ((*input.pkt).duration > 0)
                 .then(|| av_rescale_q((*input.pkt).duration, stream_time_base(ast), NS_TB))
                 .filter(|duration| *duration > 0);
-            let aac_duration = aac_adts.and_then(|(freq_idx, _)| {
+            let aac_duration = aac_dur_params.and_then(|(freq_idx, _)| {
                 const RATES: [i64; 13] = [
                     96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000,
                     11_025, 8_000, 7_350,
@@ -5222,14 +5353,20 @@ pub unsafe fn hls_demux_segment(
             let duration_ns = packet_duration
                 .or_else(|| adts_duration_ns(raw))
                 .or(aac_duration);
-            let Some(data) = adts_framed(raw, aac_adts).map(std::borrow::Cow::into_owned) else {
-                av_packet_unref(input.pkt);
-                return Err(HlsExit::Failed("AAC packet is neither ADTS nor reframable"));
+            let data = if aac_adts_wanted {
+                let Some(framed) = adts_framed(raw, aac_adts).map(std::borrow::Cow::into_owned) else {
+                    av_packet_unref(input.pkt);
+                    return Err(HlsExit::Failed("AAC packet is neither ADTS nor reframable"));
+                };
+                framed
+            } else {
+                strip_adts_header(raw).to_vec()
             };
             let au = aus.len();
             aus.push(HlsAu {
                 data,
                 pts_ns: 0,
+                dur_ns: duration_ns.unwrap_or(-1),
                 key: 1,
                 es: 2,
             });
@@ -5338,6 +5475,7 @@ pub unsafe fn hls_demux_segment(
         transfer,
         video_width,
         video_height,
+        audio_rate_hz,
         video_tail_ns,
         audio_tail_ns,
         video_pts_dropped,
@@ -5367,6 +5505,7 @@ fn hls_feed_segment(
     // first video AU is accepted by the active queue; a rejected candidate and a failed first push
     // must remain invisible to the video-plane actuator.
     let mut raster_published = false;
+    let mut audio_rate_published = false;
     let mut parked = false;
     for au in &output.aus {
         let queue = if au.es == 1 { aq } else { aqa };
@@ -5377,11 +5516,12 @@ fn hls_feed_segment(
             session.media().publish(DemuxEffect::FirstAudioPts(au.pts_ns));
             *first_audio_published = true;
         }
-        if crate::aq::aq_push(
+        if crate::aq::aq_push_dur(
             queue,
             au.data.as_ptr(),
             au.data.len() as c_int,
             au.pts_ns,
+            au.dur_ns,
             au.key,
             au.es,
         ) != 0
@@ -5402,6 +5542,10 @@ fn hls_feed_segment(
             PUSHED_ANY.store(true, Ordering::Relaxed);
             session.media().publish(DemuxEffect::VideoTailNs(au.pts_ns));
         } else {
+            if !audio_rate_published && output.audio_rate_hz > 0 {
+                session.media().publish(DemuxEffect::NativeAudioRate { hz: output.audio_rate_hz });
+                audio_rate_published = true;
+            }
             session.media().publish(DemuxEffect::AudioTailNs(au.pts_ns));
         }
     }
@@ -5811,6 +5955,7 @@ struct HlsRoundPort<'a> {
     publication_gate: AqPublicationPort,
     net: &'a mut HlsNet,
     acodec: &'a str,
+    aac_adts_wanted: bool,
     current: Option<ActiveMedia>,
     reserve: Option<ReserveDeadlineState>,
     source: Option<(SourceKey, String)>,
@@ -5988,9 +6133,9 @@ impl HlsRoundPort<'_> {
                 trial, failure: FeedFailure::TimelineOverflow,
             },
         };
-        let output = match unsafe { hls_demux_segment(
+        let output = match unsafe { hls_demux_segment_with_aac(
             segment, &candidate.auth, &mut clock, self.aq, self.net, self.acodec,
-            SegmentAcquisition::candidate(deadline),
+            SegmentAcquisition::candidate(deadline), self.aac_adts_wanted,
         ) } {
             Ok(output) => output,
             Err(error) => {
@@ -6604,6 +6749,7 @@ pub fn hls_stall_abort_outcome(
             transfer,
             video_width: 0,
             video_height: 0,
+            audio_rate_hz: 0,
             video_tail_ns: -1,
             audio_tail_ns: None,
             video_pts_dropped: 0,
@@ -6709,6 +6855,27 @@ unsafe fn hls_prefetch_same_encoder(
     )>,
     HlsExit,
 > {
+    hls_prefetch_same_encoder_aac(cursor, aq, net, acodec, true, timeline, n_clock, at_floor)
+}
+
+unsafe fn hls_prefetch_same_encoder_aac(
+    cursor: &mut HlsCursor,
+    aq: *mut AuQueue,
+    net: &mut HlsNet,
+    acodec: &str,
+    aac_adts_wanted: bool,
+    timeline: crate::hls::SegmentTimeline,
+    n_clock: crate::hls::SegmentClock,
+    at_floor: Option<bool>,
+) -> Result<
+    Option<(
+        crate::hls::Segment,
+        HlsSegmentOutput,
+        crate::hls::SegmentClock,
+        bool,
+    )>,
+    HlsExit,
+> {
     let n1 = match hls_cursor_next(cursor, aq, net, None) {
         Ok(Some(segment)) => segment,
         Ok(None) => return Ok(None),
@@ -6720,7 +6887,7 @@ unsafe fn hls_prefetch_same_encoder(
         // SAFETY: this closure is only ever invoked (synchronously, within this call) by
         // `hls_prefetch_same_encoder_with` above, under the same `unsafe` obligations the caller
         // of this whole function already carries (a live `aq`/`net` for the duration of the call).
-        unsafe { hls_demux_segment(segment, &auth, clock, aq, net, acodec, acquisition) }
+        unsafe { hls_demux_segment_with_aac(segment, &auth, clock, aq, net, acodec, acquisition, aac_adts_wanted) }
     })
 }
 
@@ -6736,11 +6903,11 @@ type ActiveMedia = (
 fn hls_read_active(
     cursor: &mut HlsCursor, net: &mut HlsNet, timeline: &mut crate::hls::SegmentTimeline,
     prefetched: &mut Option<ActiveMedia>, aq: *mut AuQueue, acodec: &str,
-    at_floor: Option<bool>,
+    aac_adts_wanted: bool, at_floor: Option<bool>,
 ) -> Result<Option<ActiveMedia>, HlsExit> {
     hls_read_active_with(cursor, net, timeline, prefetched, aq, at_floor,
         |segment, auth, clock, net, acquisition| unsafe {
-            hls_demux_segment(segment, auth, clock, aq, net, acodec, acquisition)
+            hls_demux_segment_with_aac(segment, auth, clock, aq, net, acodec, acquisition, aac_adts_wanted)
         })
 }
 
@@ -6839,7 +7006,7 @@ impl HlsRoundPort<'_> {
                 }
                 let Some(media) = hls_read_active(
                     self.cursor, self.net, self.timeline, self.prefetched,
-                    self.aq, self.acodec, at_floor,
+                    self.aq, self.acodec, self.aac_adts_wanted, at_floor,
                 )? else { return Ok(ActiveObservation::Ended { round }); };
                 let acquisition = hls_acquisition(&media.1, media.0.duration, self.cursor.declared_bps);
                 let delivered = !media.1.aus.is_empty();
@@ -6892,8 +7059,8 @@ impl HlsRoundPort<'_> {
                 let Some((_, _, clock, _)) = self.current.as_ref() else {
                     return Err(HlsExit::Failed("adaptive active prefetch without read"));
                 };
-                *self.prefetched = unsafe { hls_prefetch_same_encoder(
-                    self.cursor, self.aq, self.net, self.acodec, *self.timeline, *clock, at_floor,
+                *self.prefetched = unsafe { hls_prefetch_same_encoder_aac(
+                    self.cursor, self.aq, self.net, self.acodec, self.aac_adts_wanted, *self.timeline, *clock, at_floor,
                 )? };
                 Ok(ActiveObservation::Prefetched { round })
             }
@@ -6929,11 +7096,13 @@ fn hls_demux(
     // otherwise log nothing at all. Cleared here rather than on teardown: this is the one place
     // that runs exactly once per HLS demux, whatever ended the previous one.
     HLS_LAST_VIDEO.store(u64::MAX, Ordering::Relaxed);
+    HLS_LAST_AUDIO.store(u64::MAX, Ordering::Relaxed);
     if let Some(start) = abr.as_ref() {
         session.media().publish(DemuxEffect::AbrHlsStart {
             kbps: i64::from(start.initial_kbps()),
         });
     }
+    let bitstream = transport.bitstream;
     let mut net = HlsNet { hs, curl: None, range: transport.range, credential_gate: transport.credential_gate, observer: session.observer(), carry: None };
     let mut cursor = hls_cursor_open(origin, path, aq, &mut net, true, None)?;
     if abr.is_some() {
@@ -6949,12 +7118,44 @@ fn hls_demux(
     session.clock_mut().begin_pause_lane(PauseLane::Hls);
     let mut prefetched: Option<ActiveMedia> = None;
     let mut first_audio_published = false;
+    let mut stream_facts_published = false;
 
     loop {
         let Some(adaptive_session) = adaptive.as_mut() else {
             let Some((segment, output, clock, fetch_abandoned)) = hls_read_active(
-                &mut cursor, &mut net, &mut timeline, &mut prefetched, aq, acodec, None,
+                &mut cursor, &mut net, &mut timeline, &mut prefetched, aq, acodec, bitstream.aac_adts, None,
             )? else { break; };
+            if !stream_facts_published && output.video_width > 0 && output.video_height > 0 {
+                stream_facts_published = true;
+                session.media().publish(DemuxEffect::StreamFacts(
+                    plx_playback_contract::packet_sink::StreamConfig {
+                        video: Some(plx_playback_contract::packet_sink::VideoConfig {
+                            codec: "h264".into(),
+                            codec_data: None,
+                            bitstream: bitstream.h264,
+                            coded_size: plx_playback_contract::packet_sink::Size {
+                                w: output.video_width.max(0) as u32,
+                                h: output.video_height.max(0) as u32,
+                            },
+                            fps_num: 0,
+                            fps_den: 1,
+                            bit_depth: 8,
+                            color: None,
+                        }),
+                        audio: (output.audio_rate_hz > 0).then(|| {
+                            plx_playback_contract::packet_sink::AudioConfig {
+                                kind: plx_playback_contract::packet_sink::RouteAudioKind::Codec(
+                                    "aac".into(),
+                                ),
+                                sample_rate: output.audio_rate_hz.max(0) as u32,
+                                channels: 2,
+                                bitrate: 0,
+                                codec_data: None,
+                            }
+                        }),
+                    },
+                ));
+            }
             let delivered = !output.aus.is_empty();
             if delivered {
                 if cursor.live {
@@ -6974,11 +7175,12 @@ fn hls_demux(
             }
             if hls_should_prefetch_after_abr(delivered, fetch_abandoned, true) {
                 prefetched = unsafe {
-                    hls_prefetch_same_encoder(
+                    hls_prefetch_same_encoder_aac(
                         &mut cursor,
                         aq,
                         &mut net,
                         acodec,
+                        bitstream.aac_adts,
                         timeline,
                         clock,
                         None,
@@ -6993,7 +7195,8 @@ fn hls_demux(
             prefetched: &mut prefetched, session,
             first_audio_published: &mut first_audio_published,
             aq, aqa, publication_gate: AqPublicationPort(aq),
-            net: &mut net, acodec, current: None, reserve: None,
+            net: &mut net, acodec, aac_adts_wanted: bitstream.aac_adts,
+            current: None, reserve: None,
             source: None, candidate: None, segment: None,
             candidate_timeline: None, clock: None, output: None, staged: Vec::new(),
         };
@@ -7142,7 +7345,7 @@ const LEAD_IN_MARGIN_NS: i64 = 500_000_000;
 /// first audio AU pushed since the open or seek. `released` latches once the grant has been given
 /// back, whichever way. Every field restarts on a seek ([`restart`](Self::restart)).
 #[derive(Default, Debug)]
-struct PreAudioHeadroom {
+pub(crate) struct PreAudioHeadroom {
     granted: bool,
     released: bool,
     first_audio_ns: Option<i64>,
@@ -7155,7 +7358,7 @@ struct PreAudioHeadroom {
 
 /// The admission rule for an audio push past the audio lane's soft cap: see
 /// [`AUDIO_AHEAD_HEADROOM`]. `video_reach_ns` is [`PreAudioHeadroom::video_reach_ns`].
-fn audio_push_gate(video_lane: *mut AuQueue, video_reach_ns: i64) -> crate::aq::PushGate {
+pub(crate) fn audio_push_gate(video_lane: *mut AuQueue, video_reach_ns: i64) -> crate::aq::PushGate {
     crate::aq::PushGate {
         other: video_lane,
         starved_below_ns: crate::feed_state::MAX_FEED_AHEAD_NS,
@@ -7253,6 +7456,175 @@ struct AudioStep {
     first: bool,
     /// The audio lead-in is in: release the headroom now.
     release: bool,
+}
+
+/// Borrow `pkt`'s payload bytes safely (`&[]` when `data` is null or `size <= 0`).
+unsafe fn packet_bytes<'a>(pkt: *const AVPacket) -> &'a [u8] {
+    if (*pkt).data.is_null() || (*pkt).size <= 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts((*pkt).data, (*pkt).size as usize)
+    }
+}
+
+/// Push one emitted progressive audio AU to `aqa_p` and keep `FirstAudioPts`, `PreAudioHeadroom`,
+/// and `AudioTailNs` bound strictly to what actually reaches the queue.
+///
+/// - `FirstAudioPts(au_pts)` is published BEFORE the queue push (only while
+///   `headroom.first_audio_ns` is still `None`), so the consumer popping this AU already sees the
+///   exact timestamp it carries (`native_executor::feed_audio_lane` matches `pts == first_pts` to
+///   set `audio_start_fp` and admit `lead_in`).
+/// - `headroom.after_audio(au_pts)` and `AudioTailNs(au_pts)` run ONLY after the push succeeds,
+///   so suppressed or buffered packets (pre-major-sync TrueHD AUs, partial HBR carrier chunks,
+///   partial PCM batches, skipped/empty decodes) never poison `first_audio_pts`,
+///   `PreAudioHeadroom`, or `AudioTailNs`.
+pub(crate) fn push_progressive_audio_au(
+    aq_p: *mut AuQueue,
+    aqa_p: *mut AuQueue,
+    data: &[u8],
+    au_pts: i64,
+    dur_ns: i64,
+    gate: crate::aq::PushGate,
+    headroom: &mut PreAudioHeadroom,
+    media: &mut dyn plx_playback_contract::demux::DemuxMedia,
+    drain: impl FnMut() -> bool,
+) -> c_int {
+    let first = headroom.first_audio_ns.is_none();
+    if first {
+        // Before the push, so the feed thread that pops this AU sees it: the
+        // audio lane feeds a late-starting track's first AU on this mark.
+        media.publish(DemuxEffect::FirstAudioPts(au_pts));
+    }
+    let rv = crate::aq::aq_push_gated_dur(
+        aqa_p,
+        data.as_ptr(),
+        data.len() as c_int,
+        au_pts,
+        dur_ns,
+        1,
+        2,
+        gate,
+        drain,
+    );
+    if rv != 0 {
+        if first {
+            // The AU never entered `aqa_p`, so roll back the unpublished mark.
+            media.publish(DemuxEffect::FirstAudioPts(i64::MIN));
+        }
+        return rv;
+    }
+    let step = headroom.after_audio(au_pts);
+    if step.first && headroom.granted {
+        // The late audio arrived: say how far ahead video had to run.
+        media.record(&format!(
+            "ff: first audio at {}ms after {} bytes of video queued ahead of it",
+            au_pts / 1_000_000,
+            crate::aq::aq_bytes(aq_p)
+        ));
+    }
+    if step.release {
+        // The engine's lead-in is on the audio lane: from here the video lane
+        // falls back to its base cap as the consumer drains it, never under what
+        // it holds (see `PRE_AUDIO_VIDEO_HEADROOM`).
+        crate::aq::aq_release_headroom(aq_p);
+        media.record(&format!(
+            "ff: audio lead-in pushed ({}ms past the first); video headroom released with {} bytes queued",
+            (au_pts - headroom.first_audio_ns.unwrap_or(au_pts)) / 1_000_000,
+            crate::aq::aq_bytes(aq_p)
+        ));
+    }
+    media.publish(DemuxEffect::AudioTailNs(au_pts));
+    0
+}
+
+/// Push zero or more emitted `(au_pts, bytes)` progressive audio chunks through
+/// [`push_progressive_audio_au`], stopping on the first non-zero push return code.
+pub(crate) fn push_progressive_audio_chunks(
+    aq_p: *mut AuQueue,
+    aqa_p: *mut AuQueue,
+    chunks: impl IntoIterator<Item = (i64, Vec<u8>)>,
+    dur_ns: i64,
+    gate: crate::aq::PushGate,
+    headroom: &mut PreAudioHeadroom,
+    media: &mut dyn plx_playback_contract::demux::DemuxMedia,
+    mut drain: impl FnMut() -> bool,
+) -> c_int {
+    for (chunk_pts, chunk) in chunks {
+        let rv = push_progressive_audio_au(
+            aq_p,
+            aqa_p,
+            &chunk,
+            chunk_pts,
+            dur_ns,
+            gate,
+            headroom,
+            media,
+            &mut drain,
+        );
+        if rv != 0 {
+            return rv;
+        }
+    }
+    0
+}
+
+/// Flush any trailing buffered PCM batch or HBR carrier chunks at clean EOF. Returns `true` if
+/// every trailing AU was accepted (clean EOF preserved) or `false` if a push was aborted or failed
+/// (publishing the matching failure effects when neither queue was aborted).
+fn flush_progressive_audio_eof(
+    aq_p: *mut AuQueue,
+    aqa_p: *mut AuQueue,
+    pcm_batch: Option<&mut crate::ff_pcm::AuBatcher>,
+    hbr_dts_packer: Option<&mut receiver::DtsHd>,
+    hbr_truehd_packer: Option<&mut receiver::Mat>,
+    headroom: &mut PreAudioHeadroom,
+    media: &mut dyn plx_playback_contract::demux::DemuxMedia,
+    mut drain: impl FnMut() -> bool,
+) -> bool {
+    let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
+    let mut rv = 0;
+    if let Some((au_pts, au)) = pcm_batch.and_then(|b| b.take()) {
+        rv = push_progressive_audio_au(
+            aq_p,
+            aqa_p,
+            au,
+            au_pts,
+            -1,
+            gate,
+            headroom,
+            media,
+            &mut drain,
+        );
+    }
+    if rv == 0 {
+        let tail_chunks = if let Some(packer) = hbr_dts_packer {
+            packer.finish()
+        } else if let Some(packer) = hbr_truehd_packer {
+            packer.finish()
+        } else {
+            Vec::new()
+        };
+        rv = push_progressive_audio_chunks(
+            aq_p,
+            aqa_p,
+            tail_chunks,
+            receiver::FRAME_NS,
+            gate,
+            headroom,
+            media,
+            &mut drain,
+        );
+    }
+    if rv == 0 {
+        return true;
+    }
+    if rv == crate::aq::PUSH_CEILING {
+        media.publish(DemuxEffect::FailFault(DemuxFault::NoUsableVideo));
+        media.publish(DemuxEffect::IoFailed);
+    } else if unsafe { !crate::aq::aq_is_aborted(aq_p) && !crate::aq::aq_is_aborted(aqa_p) } {
+        media.publish(DemuxEffect::IoFailed);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -7552,6 +7924,7 @@ pub fn demux(
     aqa: SendPtr<AuQueue>,
     hs: SendPtr<HttpStream>,
 ) {
+    let carried_ask = transport.carried_subtitle;
     PUSHED_ANY.store(false, Ordering::Relaxed);
     session.media().publish(DemuxEffect::SideAnchor(None));
     // Refuse rather than read a struct whose shape we do not know (see `boot`). EOF must still be
@@ -7895,12 +8268,12 @@ pub fn demux(
                 let streams = (*fmt).streams;
                 let vst = *streams.add(vi as usize);
                 let vcp = stream_codecpar(vst);
-                // AAC needs ADTS framing for LG's decoder (mp4/mkv carry raw AAC). Precompute the
-                // per-frame ADTS fields (freq index + channel config) for the selected audio stream;
-                // None => not AAC (or a non-standard rate) => fed verbatim.
+                let bitstream = transport.bitstream;
+                // AAC needs ADTS framing for sinks where `bitstream.aac_adts` is true (e.g.
+                // Starfish); raw-AAC sinks (`aac_adts == false`) get raw frames instead.
                 let aac_adts: Option<(u8, u8)> = if ai >= 0 {
                     let acp = stream_codecpar(*streams.add(ai as usize));
-                    if (*acp).codec_id == AV_CODEC_ID_AAC {
+                    if (*acp).codec_id == AV_CODEC_ID_AAC && bitstream.aac_adts {
                         adts_params(acp)
                     } else {
                         None
@@ -7908,6 +8281,9 @@ pub fn demux(
                 } else {
                     None
                 };
+                let is_raw_aac = ai >= 0
+                    && (*stream_codecpar(*streams.add(ai as usize))).codec_id == AV_CODEC_ID_AAC
+                    && !bitstream.aac_adts;
                 // Playback speed: this session's Load declared PCM, so the audio must be decoded,
                 // stretched and fed as PCM. A stream with no bundled decoder cannot honour it — the
                 // engine refused the speed at Load (`player::session_rate`), so this is a guard.
@@ -7992,8 +8368,10 @@ pub fn demux(
                     FEED_AUDIO.load(Ordering::Relaxed) && speed_permille == crate::shared::RATE_NORMAL
                 }) {
                     let opened = match pcm_out() {
-                        Some(out) => crate::ff_pcm::PcmDecoder::open(
-                            stream_codecpar(*streams.add(ai as usize)), out,
+                        Some(out) => crate::ff_pcm::PcmDecoder::open_for_sink(
+                            stream_codecpar(*streams.add(ai as usize)),
+                            out,
+                            transport.pcm_s16le_only,
                         ),
                         None => Err(format!("the Load declared no PCM for a {name} track")),
                     };
@@ -8017,9 +8395,14 @@ pub fn demux(
                 // Decoded blocks shorter than 10 ms (TrueHD's 1/1200 s access units) go to the lane
                 // gathered into AUs of about that length (`ff_pcm::AuBatcher`).
                 let mut pcm_batch = pcm_dec.as_ref().map(|d| d.au_batcher());
+                let audio_rate_hz = if ai >= 0 {
+                    (*stream_codecpar(*streams.add(ai as usize))).sample_rate
+                } else {
+                    0
+                };
                 if let Some((fi, ch)) = aac_adts {
                     session.media().record(&format!(
-                        "ff: AAC → ADTS reframing on (freq_idx={fi} ch={ch})"
+                        "ff: AAC → ADTS reframing on (freq_idx={fi} ch={ch} rate={audio_rate_hz})"
                     ));
                 }
                 let mut speed_dec = if ai >= 0 && speed_permille != crate::shared::RATE_NORMAL {
@@ -8032,6 +8415,25 @@ pub fn demux(
                 } else {
                     None
                 };
+                if ai >= 0
+                    && native_rate_fed(
+                        FEED_AUDIO.load(Ordering::Relaxed),
+                        receiver_mode,
+                        dts_audio,
+                        pcm_dec.is_some(),
+                        speed_permille != crate::shared::RATE_NORMAL || speed_dec.is_some(),
+                    )
+                {
+                    session.media().publish(DemuxEffect::NativeAudioRate { hz: audio_rate_hz });
+                    if aac_adts.is_none() {
+                        let acp = stream_codecpar(*streams.add(ai as usize));
+                        let name = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id))
+                            .to_string_lossy();
+                        session.media().record(&format!(
+                            "ff: native audio codec={name} rate={audio_rate_hz}"
+                        ));
+                    }
+                }
                 let dur = fmt_duration(fmt);
                 if dur > 0 {
                     session.media().publish(DemuxEffect::DurationNs(dur.saturating_mul(1000)));
@@ -8233,7 +8635,22 @@ pub fn demux(
                 // from the original Part; this stream's own enumeration and ASS source would be
                 // replaced by it.
                 let side_owner = session.clock().side_subtitle_owner();
-                let mut sub_tracks = if side_owner {
+                // ... unless this remux was asked for that very track (`TranscodeSubtitles::Embedded`)
+                // and carries it: then this demuxer pushes it, and the reader, still waiting for the
+                // anchor below, never opens the Part.
+                let carried = carried_ask.and_then(|ask| {
+                    let infos = SubTracks::inspect(fmt, streams);
+                    carried_track(ask, &infos).map(|ordinal| (ordinal, infos))
+                });
+                session.media().publish(DemuxEffect::CarriedSubtitle(carried.as_ref().map(|(ordinal, _)| *ordinal)));
+                // A track the stream was asked for and does not draw (a newer pick) is nobody's: numbered
+                // by its place in this stream it would pass for the film's first one.
+                let side_owner = (side_owner || carried_ask.is_some()) && carried.is_none();
+                let mut sub_tracks = if let Some((ordinal, infos)) = carried {
+                    let base = session.clock().display_base_ns();
+                    let plan = session.subtitle().plan_carried(&infos[0], ordinal, base);
+                    SubTracks::open(streams, infos, plan)
+                } else if side_owner {
                     SubTracks::empty()
                 } else {
                     let infos = SubTracks::inspect(fmt, streams);
@@ -8263,7 +8680,7 @@ pub fn demux(
                 // rewrites the RPUs), so the pipeline is handed the single-layer stream the Load
                 // payload declares (`plx_data::metadata::Dovi::converts_to_p81`). Armed whether or
                 // not a node was sent: undeclared, what remains is the HDR10 base layer.
-                let dv_p7 = is_hevc && conf.is_some_and(|d| dovi_converts_to_p81(&d));
+                let dv_p7 = transport.fel.convert_packets(is_hevc && conf.is_some_and(|d| dovi_converts_to_p81(&d)));
                 if dv_p7 {
                     session.media().record(
                         "ff: Dolby Vision P7 -> P8.1 conversion armed (EL dropped, RPUs rewritten)",
@@ -8272,7 +8689,12 @@ pub fn demux(
                 // The picture the RPUs travel with: the raster the demuxer reports (the displayed
                 // one, not the coded one), and the check's per-stream latch, which
                 // `packet_to_annexb` reads and sets for each RPU.
-                let mut dv_area = DvActiveArea::new((*vcp).width, (*vcp).height);
+                let mut dv_area = if transport.fel == crate::shared::FelMode::Preserve {
+                    // Preserve the original RPU for the paired parser.
+                    DvActiveArea::new(0, 0)
+                } else {
+                    DvActiveArea::new((*vcp).width, (*vcp).height)
+                };
                 // Dolby Vision the container does not declare: RPUs in a stream with no record.
                 let is_av1 = framing == VideoFraming::Av1;
                 let is_vp9 = framing == VideoFraming::Vp9;
@@ -8307,11 +8729,141 @@ pub fn demux(
                         ));
                     }
                 }
-                // A VP9 stream's PQ is in the container only; hand it to the pump, which writes it into
-                // the sourceInfo envelope ACB is sent. Always replaced, so a previous stream's colour
-                // cannot outlive it.
-                session.media().publish(DemuxEffect::ContainerHdr(
-                    if is_vp9 { Some(container_hdr(vcp)) } else { None },
+                // Container colour metadata for VP9 (container-only HDR), plus HEVC/AV1 StreamConfig.
+                // `vp9_hdr` inside StarfishPacketSink::configure only rewrites sourceInfo when codec
+                // is VP9. Always replaced, so a previous stream's colour cannot outlive it.
+                let container_hdr_opt = if is_hevc || is_av1 || is_vp9 {
+                    Some(container_hdr(vcp))
+                } else {
+                    None
+                };
+                session.media().publish(DemuxEffect::ContainerHdr(container_hdr_opt));
+                let video_bitstream = if is_hevc {
+                    bitstream.hevc
+                } else if is_av1 {
+                    bitstream.av1
+                } else if is_vp9 {
+                    plx_playback_contract::packet_sink::BitstreamFormat::LengthPrefixed {
+                        needs_codec_data: !extradata.is_empty(),
+                    }
+                } else {
+                    bitstream.h264
+                };
+                let (fps_num, fps_den) = if (*vcp).framerate.num > 0 && (*vcp).framerate.den > 0 {
+                    ((*vcp).framerate.num as u32, (*vcp).framerate.den as u32)
+                } else {
+                    (0, 1)
+                };
+                let bit_depth = if (*vcp).bits_per_raw_sample > 0 {
+                    (*vcp).bits_per_raw_sample.clamp(0, 16) as u8
+                } else {
+                    0
+                };
+                let stream_video_cfg = plx_playback_contract::packet_sink::VideoConfig {
+                    codec: cname.to_string(),
+                    codec_data: (!extradata.is_empty()).then(|| extradata.to_vec()),
+                    bitstream: video_bitstream,
+                    coded_size: plx_playback_contract::packet_sink::Size {
+                        w: (*vcp).width.max(0) as u32,
+                        h: (*vcp).height.max(0) as u32,
+                    },
+                    fps_num,
+                    fps_den,
+                    bit_depth,
+                    color: container_hdr_opt,
+                };
+                let stream_audio_cfg = if ai >= 0 {
+                    let acp = stream_codecpar(*streams.add(ai as usize));
+                    let acname = std::ffi::CStr::from_ptr(avcodec_get_name((*acp).codec_id))
+                        .to_string_lossy()
+                        .into_owned();
+                    let a_extra = if (*acp).extradata.is_null() || (*acp).extradata_size <= 0 {
+                        None
+                    } else {
+                        Some(
+                            std::slice::from_raw_parts(
+                                (*acp).extradata,
+                                (*acp).extradata_size as usize,
+                            )
+                            .to_vec(),
+                        )
+                    };
+                    let kind = match receiver_mode {
+                        ReceiverMode::DtsCore => {
+                            plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(
+                                plx_playback_contract::feed::ReceiverAudioPlan::DtsCore {
+                                    output: String::new(),
+                                },
+                            )
+                        }
+                        ReceiverMode::HbrDts => {
+                            plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(
+                                plx_playback_contract::feed::ReceiverAudioPlan::HbrDts {
+                                    output: String::new(),
+                                },
+                            )
+                        }
+                        ReceiverMode::HbrTrueHd => {
+                            plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(
+                                plx_playback_contract::feed::ReceiverAudioPlan::HbrTrueHd {
+                                    output: String::new(),
+                                },
+                            )
+                        }
+                        ReceiverMode::Standard => {
+                            if let Some(p) = pcm_out() {
+                                plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(
+                                    crate::PcmFormat {
+                                        sample_rate: p.rate,
+                                        bits: p.bits,
+                                        channels: p.channels,
+                                        source_rate: p.source_rate,
+                                    },
+                                ))
+                            } else if speed_dec.is_some() {
+                                plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(
+                                    crate::PcmFormat {
+                                        sample_rate: 48_000,
+                                        bits: 16,
+                                        channels: 2,
+                                        source_rate: (*acp).sample_rate.max(0) as u32,
+                                    },
+                                ))
+                            } else {
+                                plx_playback_contract::packet_sink::RouteAudioKind::Codec(acname)
+                            }
+                        }
+                    };
+                    let (a_codec_data, a_bitrate) = match &kind {
+                        plx_playback_contract::packet_sink::RouteAudioKind::Pcm(Ok(p)) => {
+                            let pcm_bps = p
+                                .sample_rate
+                                .saturating_mul(p.channels)
+                                .saturating_mul(p.bits);
+                            let raw_bps =
+                                u32::try_from((*acp).bit_rate.max(0)).unwrap_or(u32::MAX);
+                            (None, if pcm_bps > 0 { pcm_bps } else { raw_bps })
+                        }
+                        _ => (
+                            a_extra,
+                            u32::try_from((*acp).bit_rate.max(0)).unwrap_or(u32::MAX),
+                        ),
+                    };
+                    Some(plx_playback_contract::packet_sink::AudioConfig {
+                        kind,
+                        sample_rate: (*acp).sample_rate.max(0) as u32,
+                        channels: (*acp).ch_layout.nb_channels.max(0) as u32,
+                        bitrate: a_bitrate,
+                        codec_data: a_codec_data,
+                    })
+                } else {
+                    None
+                };
+                session.media().publish(DemuxEffect::StreamFacts(
+                    plx_playback_contract::packet_sink::StreamConfig {
+                        video: Some(stream_video_cfg),
+                        audio: stream_audio_cfg,
+                    },
                 ));
                 session.media().record(&format!(
                     "ff: param_sets={} bytes nal_len={} is_hevc={} is_av1={} is_vp9={} av1_cfg={}B nal_input={:?}",
@@ -8327,12 +8879,7 @@ pub fn demux(
                 // A start-code stream's own parameter sets, cached from the units that carry them so
                 // a keyframe without its own can take them (`annexb_h264_access_unit`).
                 let mut annexb_params = H264ParamSets::default();
-                // Such a stream can open mid-GOP (a capture cut where it was): pictures that need
-                // parameter sets the pipeline has not been given are held back until the first
-                // keyframe, here and after every seek, where the file is not a length-prefixed one
-                // whose first packet is a keyframe by construction. `Some(n)`: still waiting, `n`
-                // pictures held back so far.
-                let mut annexb_wait_key = (nal_input == NalInput::StartCodes).then_some(0u32);
+                let mut annexb_wait_key = framing.initial_keyframe_wait();
                 let mut annexb_rejected = 0u32;
 
                 let pkt = av_packet_alloc();
@@ -8425,37 +8972,17 @@ pub fn demux(
                         // `frame_read_failed`. NOT an app seek — that is serviced at the top of this
                         // loop and never surfaces as a read error.
                         reached_eof = !state.io_failed && !crate::aq::aq_is_aborted(aq_p);
-                        if let Some((au_pts, au)) = pcm_batch.as_mut().and_then(|b| b.take()) {
-                            crate::aq::aq_push_gated(
-                                aqa_p, au.as_ptr(), au.len() as c_int, au_pts, 1, 2, audio_push_gate(aq_p, headroom.video_reach_ns()),
+                        if reached_eof {
+                            reached_eof = flush_progressive_audio_eof(
+                                aq_p,
+                                aqa_p,
+                                pcm_batch.as_mut(),
+                                hbr_dts_packer.as_mut(),
+                                hbr_truehd_packer.as_mut(),
+                                &mut headroom,
+                                session.media(),
                                 || state.drain_wire(),
                             );
-                        }
-                        if reached_eof {
-                            let tail_chunks = if let Some(packer) = hbr_dts_packer.as_mut() {
-                                packer.finish()
-                            } else if let Some(packer) = hbr_truehd_packer.as_mut() {
-                                packer.finish()
-                            } else {
-                                Vec::new()
-                            };
-                            let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
-                            for (chunk_pts, chunk) in tail_chunks {
-                                if crate::aq::aq_push_gated(
-                                    aqa_p,
-                                    chunk.as_ptr(),
-                                    chunk.len() as c_int,
-                                    chunk_pts,
-                                    1,
-                                    2,
-                                    gate,
-                                    || state.drain_wire(),
-                                ) != 0
-                                {
-                                    break;
-                                }
-                                session.media().publish(DemuxEffect::AudioTailNs(chunk_pts));
-                            }
                         }
                         break;
                     }
@@ -8544,29 +9071,19 @@ pub fn demux(
                         };
                         let is_key = kf.is_key();
                         let pts = pts_ns(pkt, vst);
-                        if nal_input == NalInput::StartCodes {
-                            // Neither a packet the framing refused (`aubuf` is empty) nor a picture
-                            // ahead of the first keyframe reaches the lane. A skipped packet also
-                            // skips this iteration's Auto Original bookkeeping below, which the next
-                            // packet runs; the run is bounded by a GOP, or by the audio lane's ceiling
-                            // (`NoUsableVideo`) for a stream with no keyframe at all.
-                            if aubuf.is_empty() {
-                                av_packet_unref(pkt);
-                                continue;
-                            }
-                            if let Some(held_back) = annexb_wait_key.as_mut() {
-                                if !is_key {
-                                    *held_back += 1;
-                                    av_packet_unref(pkt);
-                                    continue;
-                                }
-                                if *held_back > 0 {
-                                    session.media().record(&format!(
-                                        "ff: start-code stream: first keyframe after {held_back} video packets that needed parameter sets not yet seen"
-                                    ));
-                                }
-                                annexb_wait_key = None;
-                            }
+                        // Don't let a rejected packet open the gate. The audio queue ceiling
+                        // still bounds the wait if no usable video arrives (NoUsableVideo).
+                        let held_back = annexb_wait_key.unwrap_or(0);
+                        if (aubuf.is_empty() && (nal_input == NalInput::StartCodes || annexb_wait_key.is_some()))
+                            || hold_before_keyframe(&mut annexb_wait_key, is_key)
+                        {
+                            av_packet_unref(pkt);
+                            continue;
+                        }
+                        if held_back > 0 {
+                            session.media().record(&format!(
+                                "ff: H.264: skipped {held_back} video packets before the first keyframe"
+                            ));
                         }
                         if DIAG_FIRST.swap(false, Ordering::Relaxed) {
                             let n = aubuf.len().min(40);
@@ -8618,11 +9135,13 @@ pub fn demux(
                                 break;
                             }
                         }
-                        let pushed = crate::aq::aq_push_with_drain(
+                        let dur_ns = pkt_duration_ns(pkt, vst);
+                        let pushed = crate::aq::aq_push_with_drain_dur(
                             aq_p,
                             aubuf.as_ptr(),
                             aubuf.len() as c_int,
                             pts,
+                            dur_ns,
                             kf.au_key(),
                             1,
                             || state.drain_wire(),
@@ -8640,39 +9159,37 @@ pub fn demux(
                     } else if si == ai && FEED_AUDIO.load(Ordering::Relaxed) {
                         let ast = *streams.add(ai as usize);
                         let pts = pts_ns(pkt, ast);
-                        if headroom.first_audio_ns.is_none() {
-                            // Before the push, so the feed thread that pops this AU sees it: the
-                            // audio lane feeds a late-starting track's first AU on this mark.
-                            session.media().publish(DemuxEffect::FirstAudioPts(pts));
-                        }
+                        let dur_ns = pkt_duration_ns(pkt, ast);
                         // The audio lane runs past its soft cap while the video lane is starved
                         // ([`AUDIO_AHEAD_HEADROOM`]); the gate is what makes that decision, here.
                         let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
                         let pushed = if let Some(dec) = speed_dec.as_mut() {
-                            let mut rv = 0;
-                            for (au_pts, pcm) in dec.decode(pkt, pts) {
-                                rv = crate::aq::aq_push_gated(
-                                    aqa_p, pcm.as_ptr(), pcm.len() as c_int, au_pts, 1, 2, gate,
-                                    || state.drain_wire(),
-                                );
-                                if rv != 0 {
-                                    break;
-                                }
-                            }
-                            rv
-                        } else if aac_adts.is_some() {
-                            // one 7-byte ADTS header so LG's decoder can frame the AAC: added to the raw
-                            // frames of Matroska/MP4, not stacked on a transport stream's own (#1084)
-                            let raw = std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize);
-                            let framed = adts_framed(raw, aac_adts).unwrap_or(std::borrow::Cow::Borrowed(raw));
-                            crate::aq::aq_push_gated(
+                            push_progressive_audio_chunks(
+                                aq_p,
                                 aqa_p,
-                                framed.as_ptr(),
-                                framed.len() as c_int,
-                                pts,
-                                1,
-                                2,
+                                dec.decode(pkt, pts),
+                                -1,
                                 gate,
+                                &mut headroom,
+                                session.media(),
+                                || state.drain_wire(),
+                            )
+                        } else if aac_adts.is_some() || is_raw_aac {
+                            let raw = packet_bytes(pkt);
+                            let framed = if aac_adts.is_some() {
+                                adts_framed(raw, aac_adts).unwrap_or(std::borrow::Cow::Borrowed(raw))
+                            } else {
+                                std::borrow::Cow::Borrowed(strip_adts_header(raw))
+                            };
+                            push_progressive_audio_au(
+                                aq_p,
+                                aqa_p,
+                                &framed,
+                                pts,
+                                dur_ns,
+                                gate,
+                                &mut headroom,
+                                session.media(),
                                 || state.drain_wire(),
                             )
                         } else if let Some(dec) = pcm_dec.as_mut() {
@@ -8691,13 +9208,20 @@ pub fn demux(
                             };
                             match pcm_batch.as_mut().and_then(|b| b.push(pcm_pts, pcm)) {
                                 None => 0,
-                                Some((au_pts, au)) => crate::aq::aq_push_gated(
-                                    aqa_p, au.as_ptr(), au.len() as c_int, au_pts, 1, 2, gate,
+                                Some((au_pts, au)) => push_progressive_audio_au(
+                                    aq_p,
+                                    aqa_p,
+                                    au,
+                                    au_pts,
+                                    -1,
+                                    gate,
+                                    &mut headroom,
+                                    session.media(),
                                     || state.drain_wire(),
                                 ),
                             }
                         } else if receiver_mode == ReceiverMode::DtsCore {
-                            let raw = std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize);
+                            let raw = packet_bytes(pkt);
                             #[cfg(feature = "devtriggers")]
                             let forced_refusal = plx_base::devtrig::flag("receiverpackrefuse");
                             #[cfg(not(feature = "devtriggers"))]
@@ -8712,12 +9236,19 @@ pub fn demux(
                                     break;
                                 }
                             };
-                            crate::aq::aq_push_gated(
-                                aqa_p, burst.as_ptr(), burst.len() as c_int, pts, 1, 2, gate,
+                            push_progressive_audio_au(
+                                aq_p,
+                                aqa_p,
+                                &burst,
+                                pts,
+                                dur_ns,
+                                gate,
+                                &mut headroom,
+                                session.media(),
                                 || state.drain_wire(),
                             )
                         } else if receiver_mode == ReceiverMode::HbrDts {
-                            let raw = std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize);
+                            let raw = packet_bytes(pkt);
                             #[cfg(feature = "devtriggers")]
                             let forced_refusal = plx_base::devtrig::flag("receiverpackrefuse");
                             #[cfg(not(feature = "devtriggers"))]
@@ -8738,19 +9269,18 @@ pub fn demux(
                                     break;
                                 }
                             };
-                            let mut push_rc = 0;
-                            for (chunk_pts, chunk) in chunks {
-                                push_rc = crate::aq::aq_push_gated(
-                                    aqa_p, chunk.as_ptr(), chunk.len() as c_int, chunk_pts, 1, 2, gate,
-                                    || state.drain_wire(),
-                                );
-                                if push_rc != 0 {
-                                    break;
-                                }
-                            }
-                            push_rc
+                            push_progressive_audio_chunks(
+                                aq_p,
+                                aqa_p,
+                                chunks,
+                                receiver::FRAME_NS,
+                                gate,
+                                &mut headroom,
+                                session.media(),
+                                || state.drain_wire(),
+                            )
                         } else if receiver_mode == ReceiverMode::HbrTrueHd {
-                            let raw = std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize);
+                            let raw = packet_bytes(pkt);
                             #[cfg(feature = "devtriggers")]
                             let forced_refusal = plx_base::devtrig::flag("receiverpackrefuse");
                             #[cfg(not(feature = "devtriggers"))]
@@ -8770,19 +9300,18 @@ pub fn demux(
                                     break;
                                 }
                             };
-                            let mut push_rc = 0;
-                            for (chunk_pts, chunk) in chunks {
-                                push_rc = crate::aq::aq_push_gated(
-                                    aqa_p, chunk.as_ptr(), chunk.len() as c_int, chunk_pts, 1, 2, gate,
-                                    || state.drain_wire(),
-                                );
-                                if push_rc != 0 {
-                                    break;
-                                }
-                            }
-                            push_rc
+                            push_progressive_audio_chunks(
+                                aq_p,
+                                aqa_p,
+                                chunks,
+                                receiver::FRAME_NS,
+                                gate,
+                                &mut headroom,
+                                session.media(),
+                                || state.drain_wire(),
+                            )
                         } else if dts_audio {
-                            let raw = std::slice::from_raw_parts((*pkt).data, (*pkt).size.max(0) as usize);
+                            let raw = packet_bytes(pkt);
                             let Some(core) = dts_core_packet(raw) else {
                                 session.media().record("ff: DTS packet has no complete supported core; refusing audio feed");
                                 session.media().publish(DemuxEffect::FailFault(DemuxFault::DtsCoreMissing));
@@ -8790,19 +9319,28 @@ pub fn demux(
                                 av_packet_unref(pkt);
                                 break;
                             };
-                            crate::aq::aq_push_gated(
-                                aqa_p, core.as_ptr(), core.len() as c_int, pts, 1, 2, gate,
+                            push_progressive_audio_au(
+                                aq_p,
+                                aqa_p,
+                                &core,
+                                pts,
+                                dur_ns,
+                                gate,
+                                &mut headroom,
+                                session.media(),
                                 || state.drain_wire(),
                             )
                         } else {
-                            crate::aq::aq_push_gated(
+                            let raw = packet_bytes(pkt);
+                            push_progressive_audio_au(
+                                aq_p,
                                 aqa_p,
-                                (*pkt).data,
-                                (*pkt).size,
+                                raw,
                                 pts,
-                                1,
-                                2,
+                                dur_ns,
                                 gate,
+                                &mut headroom,
+                                session.media(),
                                 || state.drain_wire(),
                             )
                             // AUDIO lane
@@ -8830,27 +9368,6 @@ pub fn demux(
                             }
                             break;
                         }
-                        let step = headroom.after_audio(pts);
-                        if step.first && headroom.granted {
-                            // The late audio arrived: say how far ahead video had to run.
-                            session.media().record(&format!(
-                                "ff: first audio at {}ms after {} bytes of video queued ahead of it",
-                                pts / 1_000_000,
-                                crate::aq::aq_bytes(aq_p)
-                            ));
-                        }
-                        if step.release {
-                            // The engine's lead-in is on the audio lane: from here the video lane
-                            // falls back to its base cap as the consumer drains it, never under what
-                            // it holds (see `PRE_AUDIO_VIDEO_HEADROOM`).
-                            crate::aq::aq_release_headroom(aq_p);
-                            session.media().record(&format!(
-                                "ff: audio lead-in pushed ({}ms past the first); video headroom released with {} bytes queued",
-                                (pts - headroom.first_audio_ns.unwrap_or(pts)) / 1_000_000,
-                                crate::aq::aq_bytes(aq_p)
-                            ));
-                        }
-                        session.media().publish(DemuxEffect::AudioTailNs(pts));
                     } else if let Some(sub_pos) = sub_tracks.position(si) {
                         // Subtitle packet: a cue for EVERY text track (not just the selected one), a
                         // decode of every image track while subtitles are on, and while they are Off
@@ -8990,6 +9507,7 @@ mod progressive_demux_exit_tests {
     struct NoSubs;
     impl DemuxSubtitle for NoSubs {
         fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+        fn plan_carried(&mut self, _: &TrackInfo, _: i32, _: i64) -> Vec<DecodeKind> { Vec::new() }
         fn max_header_bytes(&self) -> usize { 0 }
         fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
         fn record_tracks(&self) {}
@@ -9126,6 +9644,378 @@ mod progressive_demux_exit_tests {
     }
 }
 
+#[cfg(test)]
+mod progressive_audio_push_tests {
+    use super::*;
+    use plx_playback_contract::demux::DemuxMedia;
+
+    #[derive(Default)]
+    struct AudioEffects {
+        first_audio_pts: Vec<i64>,
+        audio_tails: Vec<i64>,
+    }
+
+    impl DemuxMedia for AudioEffects {
+        fn publish(&mut self, effect: DemuxEffect) {
+            match effect {
+                DemuxEffect::FirstAudioPts(pts) => self.first_audio_pts.push(pts),
+                DemuxEffect::AudioTailNs(pts) => self.audio_tails.push(pts),
+                _ => {}
+            }
+        }
+        fn record(&self, _line: &str) {}
+    }
+
+    fn drain_audio_pts_and_dur(q: *mut AuQueue) -> Vec<(i64, i64, usize)> {
+        let mut out = Vec::new();
+        loop {
+            let mut eof: c_int = 0;
+            let n = crate::aq::aq_pop(q, &mut eof);
+            if n.is_null() {
+                break;
+            }
+            let (_es, _key, pts, len, _data) = unsafe { crate::aq::au_fields(n) };
+            let dur = unsafe { crate::aq::au_duration_ns(n) };
+            out.push((pts, dur, len as usize));
+            unsafe { libc::free(n as *mut c_void) };
+        }
+        out
+    }
+
+    #[test]
+    fn hbr_truehd_pre_major_sync_skips_first_audio_pts_headroom_and_tail() {
+        let mut aq = crate::aq::aq_new(1024);
+        let mut aqa = crate::aq::aq_new(2 * 1024 * 1024);
+        let aq_p: *mut AuQueue = &mut *aq;
+        let aqa_p: *mut AuQueue = &mut *aqa;
+        let mut headroom = PreAudioHeadroom::default();
+        let mut media = AudioEffects::default();
+        let mut packer = receiver::Mat::default();
+        let gate = audio_push_gate(aq_p, headroom.video_reach_ns());
+
+        // Video fills its base cap while only pre-major-sync TrueHD packets arrive.
+        assert_eq!(
+            headroom.before_video(true, true, 0),
+            VideoStep::Grant(PRE_AUDIO_VIDEO_HEADROOM)
+        );
+        let non_sync = [0x00, 0x05, 0x00, 0x28, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let t0 = 30_000_000_000_i64;
+        for i in 0..16_i64 {
+            let chunks =
+                pack_receiver_hbr_truehd_packet(&mut packer, &non_sync, t0 + i * 833_333, false)
+                    .expect("pre-major-sync packet within budget");
+            assert!(chunks.is_empty());
+            let rv = push_progressive_audio_chunks(
+                aq_p, aqa_p, chunks, receiver::FRAME_NS, gate, &mut headroom, &mut media, || false,
+            );
+            assert_eq!(rv, 0);
+        }
+        assert!(media.first_audio_pts.is_empty(), "pre-sync AUs must not publish FirstAudioPts");
+        assert!(media.audio_tails.is_empty(), "pre-sync AUs must not publish AudioTailNs");
+        assert_eq!(headroom.first_audio_ns, None);
+        assert_eq!(
+            headroom.before_video(true, true, 0),
+            VideoStep::Fail,
+            "NoAudioAu protection must remain armed while no audio chunk has been pushed"
+        );
+
+        // First major sync arrives at T_1 > T_0: chunks anchor to T_1 and FirstAudioPts(T_1) is
+        // published once when the first carrier chunk is actually pushed.
+        let t1 = 30_100_000_000_i64;
+        let mut input =
+            include_bytes!("../../../tests/fixtures/receiver-truehd-silence.thd").as_slice();
+        let mut pts = t1;
+        let mut first_emitted = false;
+        while !input.is_empty() {
+            let size = usize::from(u16::from_be_bytes([input[0], input[1]]) & 0xfff) * 2;
+            let (packet, rest) = input.split_at(size);
+            input = rest;
+            let chunks = pack_receiver_hbr_truehd_packet(&mut packer, packet, pts, false)
+                .expect("valid TrueHD packet");
+            if !first_emitted && chunks.is_empty() {
+                assert!(
+                    media.first_audio_pts.is_empty(),
+                    "buffering before first carrier chunk must not publish FirstAudioPts"
+                );
+            } else if !chunks.is_empty() {
+                first_emitted = true;
+            }
+            let rv = push_progressive_audio_chunks(
+                aq_p, aqa_p, chunks, receiver::FRAME_NS, gate, &mut headroom, &mut media, || false,
+            );
+            assert_eq!(rv, 0);
+            pts += 833_333;
+        }
+        assert_eq!(media.first_audio_pts, [t1], "FirstAudioPts must be T_1 once, never T_0");
+        assert_eq!(headroom.first_audio_ns, Some(t1));
+        assert_eq!(
+            media.audio_tails,
+            [t1, t1 + receiver::FRAME_NS, t1 + 2 * receiver::FRAME_NS]
+        );
+        let pushed = drain_audio_pts_and_dur(aqa_p);
+        assert_eq!(
+            pushed,
+            [
+                (t1, receiver::FRAME_NS, receiver::CARRIER_BYTES),
+                (t1 + receiver::FRAME_NS, receiver::FRAME_NS, receiver::CARRIER_BYTES),
+                (t1 + 2 * receiver::FRAME_NS, receiver::FRAME_NS, receiver::CARRIER_BYTES),
+            ]
+        );
+
+        // Corrupt TrueHD stream with no major sync errors out as ReceiverPackRefused without
+        // ever publishing FirstAudioPts.
+        let mut corrupt = receiver::Mat::default();
+        let mut corrupt_headroom = PreAudioHeadroom::default();
+        let mut corrupt_media = AudioEffects::default();
+        for i in 0..receiver::MAT_MAX_PRE_SYNC_AUS {
+            let chunks =
+                pack_receiver_hbr_truehd_packet(&mut corrupt, &non_sync, i as i64 * 833_333, false)
+                    .unwrap();
+            assert!(chunks.is_empty());
+            assert_eq!(
+                push_progressive_audio_chunks(
+                    aq_p,
+                    aqa_p,
+                    chunks,
+                    receiver::FRAME_NS,
+                    gate,
+                    &mut corrupt_headroom,
+                    &mut corrupt_media,
+                    || false,
+                ),
+                0
+            );
+        }
+        assert!(
+            pack_receiver_hbr_truehd_packet(
+                &mut corrupt,
+                &non_sync,
+                receiver::MAT_MAX_PRE_SYNC_AUS as i64 * 833_333,
+                false,
+            )
+            .is_err()
+        );
+        assert!(corrupt_media.first_audio_pts.is_empty());
+        assert_eq!(corrupt_headroom.first_audio_ns, None);
+
+        // Short TrueHD clip flushed only at EOF via Mat::finish() still publishes FirstAudioPts.
+        let raw = include_bytes!("../../../tests/fixtures/receiver-truehd-silence.thd");
+        let au_len = usize::from(u16::from_be_bytes([raw[0], raw[1]]) & 0xfff) * 2;
+        let mut short_mat = receiver::Mat::default();
+        let mut short_headroom = PreAudioHeadroom::default();
+        let mut short_media = AudioEffects::default();
+        let pre = pack_receiver_hbr_truehd_packet(&mut short_mat, &raw[..au_len], 500_000_000, false)
+            .unwrap();
+        assert!(pre.is_empty());
+        let rv = push_progressive_audio_chunks(
+            aq_p,
+            aqa_p,
+            short_mat.finish(),
+            receiver::FRAME_NS,
+            gate,
+            &mut short_headroom,
+            &mut short_media,
+            || false,
+        );
+        assert_eq!(rv, 0);
+        assert_eq!(short_media.first_audio_pts, [500_000_000]);
+        assert_eq!(short_media.audio_tails, [500_000_000]);
+        assert_eq!(short_headroom.first_audio_ns, Some(500_000_000));
+        let _ = drain_audio_pts_and_dur(aqa_p);
+        crate::aq::aq_destroy(aq_p);
+        crate::aq::aq_destroy(aqa_p);
+    }
+
+    #[test]
+    fn hbr_dts_and_pcm_batch_publish_first_audio_pts_only_for_emitted_aus() {
+        let mut aq = crate::aq::aq_new(1024);
+        let mut aqa = crate::aq::aq_new(2 * 1024 * 1024);
+        let aq_p: *mut AuQueue = &mut *aq;
+        let aqa_p: *mut AuQueue = &mut *aqa;
+        let gate = audio_push_gate(aq_p, 0);
+
+        // HBR DTS-HD: first 2 bursts buffer inside CarrierChunks; FirstAudioPts and AudioTailNs
+        // publish only when the 3rd packet emits the first 98 304-byte carrier chunk.
+        let core = include_bytes!("../../../tests/fixtures/dts-core-frame.dts");
+        let mut hd = core.to_vec();
+        hd.extend_from_slice(&receiver::EXSS_SYNC);
+        hd.extend_from_slice(&[0x42; 64]);
+        let mut dts_packer = receiver::DtsHd::default();
+        let mut exss_verified = false;
+        let mut dts_headroom = PreAudioHeadroom::default();
+        let mut dts_media = AudioEffects::default();
+        for (idx, pts) in [1_000_000_000_i64, 1_010_666_667, 1_021_333_333].into_iter().enumerate() {
+            let chunks = pack_receiver_hbr_dts_packet(
+                &mut dts_packer,
+                &mut exss_verified,
+                &hd,
+                pts,
+                false,
+            )
+            .unwrap();
+            let rv = push_progressive_audio_chunks(
+                aq_p,
+                aqa_p,
+                chunks,
+                receiver::FRAME_NS,
+                gate,
+                &mut dts_headroom,
+                &mut dts_media,
+                || false,
+            );
+            assert_eq!(rv, 0);
+            if idx < 2 {
+                assert!(dts_media.first_audio_pts.is_empty());
+                assert!(dts_media.audio_tails.is_empty());
+                assert_eq!(dts_headroom.first_audio_ns, None);
+            }
+        }
+        assert_eq!(dts_media.first_audio_pts, [1_000_000_000]);
+        assert_eq!(dts_media.audio_tails, [1_000_000_000]);
+        assert_eq!(dts_headroom.first_audio_ns, Some(1_000_000_000));
+        let _ = drain_audio_pts_and_dur(aqa_p);
+
+        // PCM AuBatcher: empty packet at T_0 (e.g. Vorbis/skipped lossy decode) and partial <10ms
+        // block at T_1 publish nothing; once 10ms gathers, FirstAudioPts(T_1) publishes once.
+        let mut batch = crate::ff_pcm::AuBatcher::new(crate::ff_pcm::PcmOut::exact(48_000, 16, 2));
+        let mut pcm_headroom = PreAudioHeadroom::default();
+        let mut pcm_media = AudioEffects::default();
+        let t0 = 5_000_000_000_i64;
+        let t1 = 5_020_000_000_i64;
+        assert!(batch.push(t0, &[]).is_none());
+        let half_block = vec![0u8; 48_000 * 4 * 5 / 1000]; // 5 ms < MIN_AU_MS (10 ms)
+        assert!(batch.push(t1, &half_block).is_none());
+        assert!(pcm_media.first_audio_pts.is_empty());
+        assert_eq!(pcm_headroom.first_audio_ns, None);
+
+        let (au_pts, au) = batch.push(t1 + 5_000_000, &half_block).expect("10ms AU ready");
+        assert_eq!(au_pts, t1);
+        let rv = push_progressive_audio_au(
+            aq_p, aqa_p, au, au_pts, -1, gate, &mut pcm_headroom, &mut pcm_media, || false,
+        );
+        assert_eq!(rv, 0);
+        assert_eq!(pcm_media.first_audio_pts, [t1], "FirstAudioPts must be T_1, not empty T_0");
+        assert_eq!(pcm_media.audio_tails, [t1]);
+        assert_eq!(pcm_headroom.first_audio_ns, Some(t1));
+
+        // EOF flush of a single short <10ms PCM batch still publishes FirstAudioPts and AudioTailNs.
+        let mut short_batch =
+            crate::ff_pcm::AuBatcher::new(crate::ff_pcm::PcmOut::exact(48_000, 16, 2));
+        let mut eof_headroom = PreAudioHeadroom::default();
+        let mut eof_media = AudioEffects::default();
+        assert!(short_batch.push(7_000_000_000, &half_block).is_none());
+        let (eof_pts, eof_au) = short_batch.take().expect("trailing PCM batch at EOF");
+        let rv = push_progressive_audio_au(
+            aq_p, aqa_p, eof_au, eof_pts, -1, gate, &mut eof_headroom, &mut eof_media, || false,
+        );
+        assert_eq!(rv, 0);
+        assert_eq!(eof_media.first_audio_pts, [7_000_000_000]);
+        assert_eq!(eof_media.audio_tails, [7_000_000_000]);
+        assert_eq!(eof_headroom.first_audio_ns, Some(7_000_000_000));
+        let _ = drain_audio_pts_and_dur(aqa_p);
+
+        // Headroom releases only once emitted chunks reach AUDIO_LEAD_IN_NS + LEAD_IN_MARGIN_NS
+        // past T_1 (never counted from skipped pre-major-sync T_0).
+        let lead_in_span = crate::feed_state::AUDIO_LEAD_IN_NS + LEAD_IN_MARGIN_NS;
+        let mut lead_aq = crate::aq::aq_new(1024);
+        let mut lead_aqa = crate::aq::aq_new(2 * 1024 * 1024);
+        let lead_aq_p: *mut AuQueue = &mut *lead_aq;
+        let lead_aqa_p: *mut AuQueue = &mut *lead_aqa;
+        let mut lead_headroom = PreAudioHeadroom::default();
+        let mut lead_media = AudioEffects::default();
+        let lead_gate = audio_push_gate(lead_aq_p, 0);
+        assert_eq!(
+            lead_headroom.before_video(true, true, 0),
+            VideoStep::Grant(PRE_AUDIO_VIDEO_HEADROOM)
+        );
+        crate::aq::aq_set_headroom(lead_aq_p, PRE_AUDIO_VIDEO_HEADROOM);
+        assert_eq!(
+            push_progressive_audio_au(
+                lead_aq_p, lead_aqa_p, &half_block, t1, -1, lead_gate, &mut lead_headroom,
+                &mut lead_media, || false,
+            ),
+            0
+        );
+        assert!(!lead_headroom.released, "first emitted AU must not release headroom yet");
+        assert_eq!(
+            push_progressive_audio_au(
+                lead_aq_p,
+                lead_aqa_p,
+                &half_block,
+                t1 + lead_in_span - 1,
+                -1,
+                lead_gate,
+                &mut lead_headroom,
+                &mut lead_media,
+                || false,
+            ),
+            0
+        );
+        assert!(!lead_headroom.released, "just under lead-in past T_1 must keep headroom granted");
+        assert_eq!(
+            push_progressive_audio_au(
+                lead_aq_p,
+                lead_aqa_p,
+                &half_block,
+                t1 + lead_in_span,
+                -1,
+                lead_gate,
+                &mut lead_headroom,
+                &mut lead_media,
+                || false,
+            ),
+            0
+        );
+        assert!(lead_headroom.released, "reaching lead-in past T_1 must release video headroom");
+        let _ = drain_audio_pts_and_dur(lead_aqa_p);
+        crate::aq::aq_destroy(lead_aq_p);
+        crate::aq::aq_destroy(lead_aqa_p);
+
+        // Failed first push (aborted queue) must roll back FirstAudioPts to i64::MIN and not
+        // update headroom or publish AudioTailNs.
+        let mut fail_headroom = PreAudioHeadroom::default();
+        let mut fail_media = AudioEffects::default();
+        crate::aq::aq_abort(aqa_p);
+        let rv = push_progressive_audio_au(
+            aq_p, aqa_p, &half_block, 9_000_000_000, -1, gate, &mut fail_headroom, &mut fail_media,
+            || false,
+        );
+        assert_ne!(rv, 0);
+        assert_eq!(
+            fail_media.first_audio_pts,
+            [9_000_000_000, i64::MIN],
+            "failed first audio push must roll back FirstAudioPts to i64::MIN"
+        );
+        assert_eq!(fail_headroom.first_audio_ns, None);
+        assert!(fail_media.audio_tails.is_empty());
+
+        // EOF flush on an aborted audio queue must return false so clean EOF is not signalled.
+        let mut aborted_batch =
+            crate::ff_pcm::AuBatcher::new(crate::ff_pcm::PcmOut::exact(48_000, 16, 2));
+        assert!(aborted_batch.push(8_000_000_000, &half_block).is_none());
+        let mut aborted_headroom = PreAudioHeadroom::default();
+        let mut aborted_media = AudioEffects::default();
+        assert!(
+            !flush_progressive_audio_eof(
+                aq_p,
+                aqa_p,
+                Some(&mut aborted_batch),
+                None,
+                None,
+                &mut aborted_headroom,
+                &mut aborted_media,
+                || false,
+            ),
+            "aborted EOF flush must clear reached_eof"
+        );
+        assert_eq!(aborted_media.first_audio_pts, [8_000_000_000, i64::MIN]);
+        assert!(aborted_media.audio_tails.is_empty());
+
+        crate::aq::aq_destroy(aq_p);
+        crate::aq::aq_destroy(aqa_p);
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[path = "ff_fixture_bytes.rs"]
 pub mod test_support;
@@ -9163,9 +10053,33 @@ fn native_audio_fed_for(
     native_audio::Kind::from_ffmpeg_name(codec_name)
 }
 
+/// Whether the progressive demuxer hands compressed audio to the TV's own decoder at the
+/// stream's native sample rate — the only case the #951/#1822 rate ceiling governs.
+fn native_rate_fed(
+    feed_audio: bool,
+    receiver_mode: ReceiverMode,
+    dts_audio: bool,
+    app_pcm: bool,
+    speed: bool,
+) -> bool {
+    feed_audio && receiver_mode == ReceiverMode::Standard && !dts_audio && !app_pcm && !speed
+}
+
 #[cfg(test)]
 mod native_audio_fed_tests {
-    use super::{native_audio, native_audio_fed_for, ReceiverMode};
+    use super::{native_audio, native_audio_fed_for, native_rate_fed, ReceiverMode};
+
+    #[test]
+    fn native_rate_fed_only_for_standard_unmodified_native_audio() {
+        assert!(native_rate_fed(true, ReceiverMode::Standard, false, false, false));
+        assert!(!native_rate_fed(false, ReceiverMode::Standard, false, false, false));
+        for mode in [ReceiverMode::DtsCore, ReceiverMode::HbrDts, ReceiverMode::HbrTrueHd] {
+            assert!(!native_rate_fed(true, mode, false, false, false), "{mode:?}");
+        }
+        assert!(!native_rate_fed(true, ReceiverMode::Standard, true, false, false));
+        assert!(!native_rate_fed(true, ReceiverMode::Standard, false, true, false));
+        assert!(!native_rate_fed(true, ReceiverMode::Standard, false, false, true));
+    }
 
     #[test]
     fn native_audio_fed_for_gates_on_pcm_rate_receiver_and_codec() {

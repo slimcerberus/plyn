@@ -91,7 +91,7 @@
   "browse.login.slow": "Cela prend plus de temps que d’habitude.",
   "browse.login.title": "Connexion à Plex",
   "browse.login.instructions": "Scannez le code avec l’appareil photo de votre téléphone, ou associez ce téléviseur manuellement avec l’adresse et le code affichés ici.",
-  "browse.search.placeholder": "Rechercher dans votre bibliothèque",
+  "browse.search.placeholder": "Rechercher films et séries",
   "browse.search.one_more": "un caractère de plus",
   "browse.search.recents": "RECHERCHES RÉCENTES",
   "browse.search.clear": "Effacer les recherches récentes",
@@ -101,6 +101,7 @@
   "browse.search.results": "RÉSULTATS DE RECHERCHE",
   "browse.search.your_server": "votre serveur",
   "browse.search.shared_server": "un serveur partagé",
+  "browse.search.catalog": "Catalogue Plex",
   "browse.home.loading": "Chargement de votre bibliothèque…",
   "browse.login.failed": "Connexion impossible",
   "browse.login.finding": "Recherche de votre serveur…",
@@ -322,6 +323,14 @@
     "many": "{count} chaînes",
     "other": "{count} chaînes"
   },
+  "browse.kind.other_videos": "Autres vidéos",
+  "browse.kind.videos": "Vidéos",
+  "browse.library.videos": {
+    "one": "{count} vidéo",
+    "many": "{count} vidéos",
+    "other": "{count} vidéos"
+  },
+  "browse.library.no_videos": "Aucune vidéo dans {library}",
   "browse.server_setup.title": "Connexion à votre serveur Plex",
   "browse.server_setup.instructions": "Recherchez un serveur sur votre réseau ou saisissez son adresse locale.",
   "browse.server_setup.address": "Adresse du serveur",

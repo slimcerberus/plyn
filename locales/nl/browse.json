@@ -92,7 +92,7 @@
   "browse.login.slow": "Dit duurt langer dan normaal.",
   "browse.login.title": "Inloggen bij Plex",
   "browse.login.instructions": "Scan de code met de camera van je telefoon, of koppel deze tv handmatig met het adres en de code die hier staan.",
-  "browse.search.placeholder": "Zoek in je bibliotheek",
+  "browse.search.placeholder": "Zoek films & series",
   "browse.search.one_more": "nog één teken",
   "browse.search.recents": "RECENTE ZOEKOPDRACHTEN",
   "browse.search.clear": "Recente zoekopdrachten wissen",
@@ -102,6 +102,7 @@
   "browse.search.results": "ZOEKRESULTATEN",
   "browse.search.your_server": "je server",
   "browse.search.shared_server": "een gedeelde server",
+  "browse.search.catalog": "Plex-catalogus",
   "browse.home.loading": "Je bibliotheek laden…",
   "browse.login.failed": "Kan niet inloggen",
   "browse.login.finding": "Je server zoeken…",
@@ -309,6 +310,13 @@
     "one": "{count} zender",
     "other": "{count} zenders"
   },
+  "browse.kind.other_videos": "Overige video's",
+  "browse.kind.videos": "Video's",
+  "browse.library.videos": {
+    "one": "{count} video",
+    "other": "{count} video's"
+  },
+  "browse.library.no_videos": "Geen video's in {library}",
   "browse.server_setup.title": "Verbind met je Plex-server",
   "browse.server_setup.instructions": "Zoek een server op je netwerk of voer het lokale adres in.",
   "browse.server_setup.address": "Serveradres",

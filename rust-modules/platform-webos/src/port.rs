@@ -7,21 +7,21 @@
 //! these tables: they are their own platform (`plx_platform_desktop`), a different crate that never names
 //! this one, so a desktop executable does not contain the television's code at all.
 use plxnative_modules::host::{
-    self, sdl_init, sdl_open, Exit, FrameProbe, FrameSeam, GlProfile, InitHooks, InitSteps, MainThread, OpenAsk, Placement,
+    self, sdl_init, sdl_open, Exit, FrameProbe, FrameSeam, GlProfile, InitHooks, InitSteps, MainThread, MediaBoot, OpenAsk, Placement,
     Platform, SdlFlavor, SdlQuit, Shell, Surface, WindowPlan,
 };
 use std::os::raw::{c_char, c_int, c_void};
 
 #[cfg(all(not(test), feature = "play-feed"))]
-const SINK: &dyn plx_os::tv::sink::VideoSink = &crate::webos::video_sink::StarfishSink;
-#[cfg(any(test, not(feature = "play-feed")))]
-const SINK: &dyn plx_os::tv::sink::VideoSink = &plx_os::tv::sink::NoSink;
+pub(crate) const SINK: &dyn plx_feed_starfish::seam::StarfishSeam = &crate::webos::video_sink::StarfishSink;
+#[cfg(all(test, feature = "play-feed"))]
+pub(crate) const SINK: &dyn plx_feed_starfish::seam::StarfishSeam = &plx_feed_starfish::seam::NoStarfish;
 
 // URI-only native builds retain the display vtable without the packet-feed vtable.
 #[cfg(not(test))]
-const DISPLAY: &dyn plx_os::tv::sink::DisplaySink = &crate::webos::video_sink::StarfishSink;
+pub(crate) const DISPLAY: &dyn plx_acb::sink::DisplaySink = &crate::webos::video_sink::StarfishSink;
 #[cfg(test)]
-const DISPLAY: &dyn plx_os::tv::sink::DisplaySink = SINK;
+pub(crate) const DISPLAY: &dyn plx_acb::sink::DisplaySink = &plx_acb::sink::NoSink;
 
 #[cfg(all(feature = "play-feed", target_arch = "arm", target_os = "linux", not(feature = "sim"), not(test)))]
 fn kadp_feed_available() -> bool {
@@ -53,6 +53,7 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
         #[cfg(feature = "hosted-entry")]
         repair_native_video: None,
         packet_probe: None,
+        caps_source: plx_os::tv::CapsSource::WebosTable,
         device_files: crate::webos::DEVICE_FILES,
         system_locale: crate::webos::system_locale,
         sound_output: crate::webos::sound_output,
@@ -93,23 +94,20 @@ static SERVICES: plx_os::tv::Services = plx_os::tv::Services {
     crash_capture: crate::crash_capture::HOOKS,
     #[cfg(not(all(target_arch = "arm", target_os = "linux", not(feature = "sim"))))]
     crash_capture: plx_os::tv::crash_capture::Hooks::NONE,
-    legacy_webos_media: plx_os::tv::LegacyWebosMedia {
-        sink: SINK,
-        display_sink: DISPLAY,
-        uri_media: crate::webos::URI_MEDIA,
+    sound: plx_os::tv::SoundHooks {
         #[cfg(not(feature = "hosted-entry"))]
-        start_sound_output_watch: crate::webos::sound_watch::start,
+        start_watch: crate::webos::sound_watch::start,
         #[cfg(feature = "hosted-entry")]
-        start_sound_output_watch: plx_os::tv::LegacyWebosMedia::NONE.start_sound_output_watch,
+        start_watch: plx_os::tv::SoundHooks::NONE.start_watch,
         #[cfg(not(feature = "hosted-entry"))]
-        stop_sound_output_watch: crate::webos::sound_watch::stop,
+        stop_watch: crate::webos::sound_watch::stop,
         #[cfg(feature = "hosted-entry")]
-        stop_sound_output_watch: plx_os::tv::LegacyWebosMedia::NONE.stop_sound_output_watch,
+        stop_watch: plx_os::tv::SoundHooks::NONE.stop_watch,
         #[cfg(not(feature = "hosted-entry"))]
-        poll_sound_output: crate::webos::sound_watch::poll,
+        poll_watch: crate::webos::sound_watch::poll,
         #[cfg(feature = "hosted-entry")]
-        poll_sound_output: plx_os::tv::LegacyWebosMedia::NONE.poll_sound_output,
-        kadp_feed_available,
+        poll_watch: plx_os::tv::SoundHooks::NONE.poll_watch,
+        hbr_carrier_available: kadp_feed_available,
     },
 };
 
@@ -285,15 +283,18 @@ impl FrameProbe for WebosProbe {
 }
 
 /// The webOS platform: what `plex_main` hands `host::run`, which installs its services for the lower
-/// layers and keeps it for the loop. Its media boot is the television's: the plane owner's boot, and the
-/// Feed plus the product URI driver. The bodies are the application's `adapters::backends`, handed over as
-/// the ready value `host::WEBOS_MEDIA`, until the webOS platform owns that file (W11a): the dev surface and
-/// the tests name the URI product there, and nothing outside this crate may name `port`.
+/// layers and keeps it for the loop. Its media boot is the television's (`crate::media`): the plane
+/// owner's boot, `StarfishPacketSink` (`plx_feed_starfish`), and the product URI driver (`plx_play_uri`).
+pub const MEDIA: MediaBoot = MediaBoot {
+    early_init: crate::media::acb_init,
+    compose: crate::media::compose_native,
+};
+
 static PLATFORM: Platform = Platform::new(
     &SERVICES,
     &WebosShell,
     &WebosProbe,
-    host::WEBOS_MEDIA,
+    MEDIA,
 );
 
 /// The C shim's entry (`src/main.c`). The `-> c_int` is only the C signature: `plex_main` never
@@ -436,6 +437,7 @@ mod tests {
     fn the_webos_table_states_the_storage_helper_as_the_authority() {
         assert_eq!(SERVICES.storage.authority, Authority::Helper);
         assert_eq!(SERVICES.secure.mode, plx_os::tv::secure::StoreMode::Durable);
+        assert!(matches!(SERVICES.identity.caps_source, plx_os::tv::CapsSource::WebosTable));
     }
 
     /// **The webOS library names and install fallback, pinned element for element.** The lists are what the

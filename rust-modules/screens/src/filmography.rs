@@ -47,6 +47,18 @@ const PV_SETTLE: f32 = 0.180;
 const STRIP_INSET: f32 = 20.0;
 const TAB_GAP: f32 = widgets::STRIP_GAP_WIDE;
 
+/// The preview's poster, rendered by the person's server, or by `images` for a person opened from
+/// a catalog title's cast, which names no server (`UNSET`; its posters are absolute URLs a server's
+/// photo transcoder fetches, [`PersonLike::art_server`]). With neither, the frame draws without a
+/// poster: nothing is ever asked of `UNSET`.
+fn preview_art(sid: ServerId, thumb: &str, images: Option<ServerId>) -> widgets::Art<'_> {
+    let res = (PV.w as c_int, PV.h as c_int);
+    match Some(sid).filter(|s| s.is_set()).or(images) {
+        Some(sid) => widgets::Art::Thumb { sid: sid.raw(), key: thumb, res },
+        None => widgets::Art::Thumb { sid: sid.raw(), key: "", res },
+    }
+}
+
 const TAB_GROUP: GroupId = GroupId(0);
 const LIST_GROUP: GroupId = GroupId(1);
 const FIRST_ELEM: u32 = 0x1000;
@@ -668,6 +680,9 @@ impl FilmographyScreen {
             self.pick_tab(i, fx);
             return;
         }
+        // A credit a server holds opens that server's Detail; one no server holds opens its catalog
+        // page, the same Detail over the Plex catalog (discussion #1659), so browsing goes on from
+        // a title to its cast and back to another title.
         if let Some((sid, rk)) = self.focused_target(focus) {
             fx.push(plx_machine::machine::Fx::App(AppFx::Content(
                 ContentReq::Push(ContentArg::Detail {
@@ -675,6 +690,8 @@ impl FilmographyScreen {
                     rk: rk.to_string(),
                 }),
             )));
+        } else if let Some(hex) = self.watchlist_hex(focus) {
+            fx.push(plx_machine::machine::Fx::App(AppFx::Content(ContentReq::Push(ContentArg::Catalog { hex }))));
         }
     }
 
@@ -686,7 +703,7 @@ impl FilmographyScreen {
         self.table.draw_page(p, frame, measure);
     }
 
-    fn draw_content<H: ContentLike>(&mut self, f: &mut DrawFrame<'_, '_, H>) {
+    fn draw_content<H: ContentLike + PersonLike>(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         let p = f
             .painter
             .translate((1.0 - f.page_alpha) * SCR_W, 0.0)
@@ -752,11 +769,7 @@ impl FilmographyScreen {
             widgets::card(
                 p.alpha(self.pv_fade.alpha()),
                 preview,
-                widgets::Art::Thumb {
-                    sid: self.sid.raw(),
-                    key: thumb,
-                    res: (PV.w as c_int, PV.h as c_int),
-                },
+                preview_art(self.sid, thumb, H::art_server(f.cx)),
                 theme::CARD_RING_RAD,
                 false,
                 1.0,
@@ -954,8 +967,9 @@ impl<H: ContentLike + PersonLike> Focusable<H> for FilmographyScreen {
     }
 
     /// `filmography.tab.<i>` (a department's pill, by its position) and `filmography.row.<i>` (a
-    /// credit of the open department, by its position). A credit's subject is the ratingKey of the
-    /// copy a server holds, when it has one.
+    /// credit of the open department, by its position). A credit's subject is the title its OK opens:
+    /// the ratingKey of the copy a server holds, else its Plex catalog id (the catalog page's, whose
+    /// ratingKey on plex.tv it is). A credit with neither opens nothing and names nothing.
     fn a11y(&self, key: &u32, _cx: &Cx<'_, H>) -> Option<A11y<'_>> {
         match self.locate(*key)? {
             Located::Tab(i) => {
@@ -965,8 +979,12 @@ impl<H: ContentLike + PersonLike> Focusable<H> for FilmographyScreen {
             Located::Row(i) => {
                 let credit = self.rows().get(i)?;
                 let a = A11y::new(A11yPath::new().name("row").index(i), A11yRole::Row).with_label(credit.title.as_str());
-                Some(match &credit.local {
-                    Some((_, rk)) => a.with_subject(rk.as_str()),
+                let subject = match &credit.local {
+                    Some((_, rk)) => Some(rk.as_str()),
+                    None => plx_data::watchlist::decode_hex(&credit.catalog_id).map(|_| credit.catalog_id.as_str()),
+                };
+                Some(match subject {
+                    Some(subject) => a.with_subject(subject),
                     None => a,
                 })
             }
@@ -1160,6 +1178,7 @@ pub(crate) mod tests {
     }
     impl PersonLike for FilmographyHost {
         fn person<'a>(cx: &Cx<'a, Self>) -> plx_data::person::PersonView<'a> { cx.views }
+        fn art_server(_: &Cx<'_, Self>) -> Option<ServerId> { crate::registry::art_spy::ART_SERVER.with(|a| a.get()) }
     }
 
     fn dept(title: &str, rows: Vec<Credit>) -> Department {
@@ -1212,6 +1231,45 @@ pub(crate) mod tests {
         s.sync_keys();
         s.sync_rows(0, false);
         s
+    }
+
+    /// **The preview poster of a person opened from a catalog title's cast goes through the art
+    /// server** (#1952 review), as the Person page's headshot does: the page names no server
+    /// (`UNSET`) and the poster is an absolute URL. With none reachable the frame asks for no poster;
+    /// a person opened from a server's credit keeps its own. Nothing is ever asked of `UNSET`.
+    #[test]
+    fn a_catalog_persons_preview_poster_is_fetched_through_the_art_server() {
+        use crate::registry::art_spy::{ArtSpy, ART_SERVER, PROBED};
+        let _serial = plx_base::testlock::serial();
+        plx_ui::tex::install(&ArtSpy);
+        plx_ui::tex::reset_for_test(64 << 20);
+        const POSTER: &str = "https://image.example/poster.jpg";
+        let (art, own) = (ServerId::from_raw(3), ServerId::from_raw(5));
+        for (origin, server, expect) in [
+            (ServerId::UNSET, Some(art), Some(art)),
+            (ServerId::UNSET, None, None),
+            (own, Some(art), Some(own)),
+        ] {
+            ART_SERVER.with(|a| a.set(server));
+            PROBED.with(|p| p.borrow_mut().clear());
+            let mut s = screen(9, &_serial);
+            s.sid = origin;
+            s.model[0].rows[0].thumb = POSTER.into();
+            s.preview = Some(("Actor".to_string(), "catalog-Film 0".to_string()));
+            let measure = FixtureMeasure;
+            let context = cx(&measure, None);
+            let mut frame = plx_ui::screen::DrawFrame::new(&context, plx_ui::Painter::root());
+            plx_gfx::gfx::without_frame_clear(|| Screen::<FilmographyHost>::draw(&mut s, &mut frame));
+            let poster: Vec<u16> = PROBED.with(|p| p.borrow().iter().filter(|(_, path)| path == POSTER).map(|(srv, _)| *srv).collect());
+            match expect {
+                Some(sid) => assert!(!poster.is_empty() && poster.iter().all(|&srv| srv == sid.raw()),
+                    "{origin:?} / {server:?}: the poster is asked of {sid:?}, got {poster:?}"),
+                None => assert!(poster.is_empty(), "{server:?}: no server, no poster asked for, got {poster:?}"),
+            }
+            assert!(PROBED.with(|p| p.borrow().iter().all(|(srv, path)| *srv != ServerId::UNSET.raw() || path.is_empty())),
+                "an image asked of UNSET: {:?}", PROBED.with(|p| p.borrow().clone()));
+        }
+        ART_SERVER.with(|a| a.set(None));
     }
 
     #[test]
@@ -1689,11 +1747,16 @@ pub(crate) mod tests {
         assert!(has_content(&out, |r| matches!(r, ContentReq::Back)));
     }
 
+    /// A credit a server holds opens its server Detail, even when it also has a catalog id (the
+    /// owner's rule, discussion #1659: a title you have never opens its catalog page); one no server
+    /// holds opens its catalog page; one with no catalog id either has nothing to open.
     #[test]
-    fn joined_row_commit_pushes_detail_and_external_row_does_nothing() {
+    fn a_joined_row_opens_its_detail_and_a_catalog_row_opens_its_catalog_page() {
         let _serial = plx_base::testlock::serial();
         let mut s = screen(10, &_serial);
         select(&mut s, "Writer");
+        s.model[1].rows[0].catalog_id = "abababababababababababab".into();
+        s.sync_keys();
         let held = focus(&s, Located::Row(0));
         let (_, out, _) = step_screen(&mut s, &ScreenEvent::PressCommit(PressId(1)), Some(held));
         assert!(has_content(&out, |r| matches!(
@@ -1701,15 +1764,21 @@ pub(crate) mod tests {
             ContentReq::Push(ContentArg::Detail { sid, rk })
                 if *sid == ServerId::UNSET && rk == "77"
         )));
+        assert!(!has_content(&out, |r| matches!(r, ContentReq::Push(ContentArg::Catalog { .. }))));
 
         select(&mut s, "Actor");
+        s.model[0].rows[0].catalog_id = "cdcdcdcdcdcdcdcdcdcdcdcd".into();
+        s.sync_keys();
         let external = focus(&s, Located::Row(0));
-        let (_, out, _) = step_screen(
-            &mut s,
-            &ScreenEvent::PressCommit(PressId(2)),
-            Some(external),
-        );
-        assert!(!has_content(&out, |_| true));
+        let (_, out, _) = step_screen(&mut s, &ScreenEvent::PressCommit(PressId(2)), Some(external));
+        assert!(has_content(&out, |r| matches!(
+            r,
+            ContentReq::Push(ContentArg::Catalog { hex }) if *hex == [0xcd; 12]
+        )), "a title no server holds opens its catalog page");
+
+        let unknown = focus(&s, Located::Row(1));
+        let (_, out, _) = step_screen(&mut s, &ScreenEvent::PressCommit(PressId(3)), Some(unknown));
+        assert!(!has_content(&out, |_| true), "no server and no catalog id: nothing to open");
     }
 
     #[test]
@@ -1888,8 +1957,8 @@ pub(crate) mod tests {
 
     /// **The accessibility ids:** the screen answers its own namespace (`filmography`, not the
     /// `person` word it shares), the department pills `tab.<i>` and the open department's credits
-    /// `row.<i>`; a credit a server holds carries that copy's ratingKey as its subject, and the
-    /// view conforms.
+    /// `row.<i>`; a credit a server holds carries that copy's ratingKey as its subject, one no server
+    /// holds its catalog id (the page its OK opens), one with neither nothing, and the view conforms.
     #[test]
     fn tabs_and_rows_answer_their_ids_and_conform() {
         assert!(!filmography_conforms().is_empty());
@@ -1914,18 +1983,23 @@ pub(crate) mod tests {
         assert_eq!(find("tab.2"), None, "two departments");
         assert_eq!(find("row.39"), s.elem_for_row(39));
         assert_eq!(find("row.40"), None, "forty credits in Actor");
-        let row = Focusable::<FilmographyHost>::a11y(&s, &find("row.3").unwrap(), &c).unwrap();
+        let row3 = find("row.3").unwrap();
+        let row = Focusable::<FilmographyHost>::a11y(&s, &row3, &c).unwrap();
         assert_eq!(row.role, Role::Row);
         assert_eq!(row.label.as_deref(), Some("Film 3"));
-        assert_eq!(row.subject, None, "no copy on a server");
+        assert_eq!(row.subject, None, "no copy on a server and no catalog id: nothing to open");
+        s.model[0].rows[3].catalog_id = "cdcdcdcdcdcdcdcdcdcdcdcd".into();
+        let row = Focusable::<FilmographyHost>::a11y(&s, &row3, &c).unwrap();
+        assert_eq!(row.subject.as_deref(), Some("cdcdcdcdcdcdcdcdcdcdcdcd"), "the catalog page its OK opens");
 
         s.department = "Writer".to_string();
         s.sync_keys(); // re-indexes the open department's credits
         s.sync_rows(0, false);
         namespaces.push(conform::<FilmographyHost, _>(&s, &c));
         let first = Focusable::<FilmographyHost>::a11y_find(&s, &A11yPath::parse_relative("row.0").unwrap(), &c).unwrap();
+        s.model[1].rows[0].catalog_id = "abababababababababababab".into();
         let written = Focusable::<FilmographyHost>::a11y(&s, &first, &c).unwrap();
-        assert_eq!(written.subject.as_deref(), Some("77"), "the held copy's ratingKey");
+        assert_eq!(written.subject.as_deref(), Some("77"), "the held copy's ratingKey, over its catalog id");
     
         namespaces
     }

@@ -16,6 +16,11 @@
 //! `/library/sections/watchlist/released`; `userState` answers an ARRAY on discover and an OBJECT
 //! on metadata.provider; add/remove are `PUT /actions/addToWatchlist?ratingKey=<hex>` /
 //! `removeFromWatchlist`. Discover ratingKeys are 24-char hex, NOT PMS ratingKeys.
+//!
+//! The catalog search ([`AccountClient::catalog_search`], discussion #1659) is a read of the same
+//! provider through the same transport, so its consent path (the dev-build read gate, the approved
+//! origins, the account headers) is the Watchlist's.
+use super::client::QueryBuilder;
 use super::paging::{paged_path, PageReq};
 use super::account::{
     discover, discover_read_allowed, endpoint_shape, note_response_contact, stand_in_armed, AccountClient,
@@ -87,6 +92,40 @@ pub struct CatalogItem {
     /// picture), an ABSOLUTE https URL the PMS photo transcoder renders. `None` when the answer has
     /// no usable one; the catalog page does not read it.
     pub cover_art: Option<String>,
+    /// What the Detail page of a title no server holds draws beyond the list row (discussion #1659),
+    /// all from the same answer: [`CatalogPage`].
+    pub page: CatalogPage,
+}
+
+/// **The rest of the discover record the Detail page draws**: the art, the clearLogo, the credits,
+/// the review scores and the copy lines. Every image is an ABSOLUTE https URL (image.tmdb.org,
+/// metadata-static.plex.tv) a reachable server's photo transcoder renders; a field the answer drifted
+/// on is empty, never a failure (the title and the id are the only things a read fails on).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CatalogPage {
+    /// `art`, else the `background` entry of `Image[]`.
+    pub art: Option<String>,
+    /// The `clearLogo` entry of `Image[]`.
+    pub logo: Option<String>,
+    pub tagline: Option<String>,
+    pub studio: Option<String>,
+    /// `Role[]` in the service's order (it is billing order), each with its character.
+    pub cast: Vec<CatalogCredit>,
+    pub directors: Vec<CatalogCredit>,
+    pub writers: Vec<CatalogCredit>,
+    /// `Rating[]` as the service sent it: `(image, value, type)`, e.g.
+    /// `("rottentomatoes://image.rating.ripe", 9.2, "critic")`.
+    pub ratings: Vec<(String, f64, String)>,
+}
+
+/// One credit of a discover record: the person's name, the character or job (`role`), the
+/// headshot (an absolute URL, empty when none) and the person's discover id (24 hex digits).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CatalogCredit {
+    pub name: String,
+    pub role: String,
+    pub thumb: String,
+    pub id: String,
 }
 
 /// Why a watchlist call did not produce its answer. HTTP statuses map to the named variants.
@@ -296,6 +335,53 @@ fn cover_art_of(entry: &Value) -> Option<String> {
         .find(|url| url.starts_with("https://") || url.starts_with("http://"))
 }
 
+/// The absolute image of `Image[]` of type `kind`, if the answer carries one.
+fn image_of(entry: &Value, kind: &str) -> Option<String> {
+    entry.get("Image")?.as_array()?.iter()
+        .filter(|image| image.get("type").and_then(Value::as_str) == Some(kind))
+        .filter_map(|image| text(image, "url"))
+        .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+}
+
+/// An absolute image URL, or nothing: the page renders only what a server's photo transcoder can
+/// fetch by URL.
+fn absolute(url: Option<String>) -> Option<String> {
+    url.filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+}
+
+/// The credits of array `key` (`Role`, `Director`, `Writer`) in the service's order, without the
+/// nameless rows.
+fn credits_of(entry: &Value, key: &str) -> Vec<CatalogCredit> {
+    entry.get(key).and_then(Value::as_array).map(|rows| rows.iter().filter_map(|row| {
+        let name = text(row, "tag")?;
+        let id = text(row, "id").filter(|id| is_hex_id(id)).unwrap_or_default();
+        Some(CatalogCredit {
+            name,
+            role: text(row, "role").unwrap_or_default(),
+            thumb: absolute(text(row, "thumb")).unwrap_or_default(),
+            id,
+        })
+    }).collect()).unwrap_or_default()
+}
+
+/// The page half of a discover record ([`CatalogPage`]). Shape drift costs the field.
+fn page_of(entry: &Value) -> CatalogPage {
+    let ratings = entry.get("Rating").and_then(Value::as_array).map(|rows| rows.iter().filter_map(|row| {
+        let value = row.get("value").and_then(Value::as_f64)?;
+        Some((text(row, "image")?, value, text(row, "type").unwrap_or_default()))
+    }).collect()).unwrap_or_default();
+    CatalogPage {
+        art: absolute(text(entry, "art")).or_else(|| image_of(entry, "background")),
+        logo: image_of(entry, "clearLogo"),
+        tagline: text(entry, "tagline"),
+        studio: text(entry, "studio"),
+        cast: credits_of(entry, "Role"),
+        directors: credits_of(entry, "Director"),
+        writers: credits_of(entry, "Writer"),
+        ratings,
+    }
+}
+
 /// One `Metadata` entry as a [`WatchItem`]. Shape drift costs the field; an entry whose id cannot
 /// be recovered (no usable `ratingKey`, no `plex://` guid to take it from) is skipped because
 /// nothing could act on it. `fallback_hex` is the id the caller asked for.
@@ -340,6 +426,31 @@ fn list_from(response: &WatchResponse, start: u32) -> Result<(WatchPage, usize),
     let total = int(c, "totalSize").and_then(|t| u32::try_from(t).ok());
     let raw = u32::try_from(entries.len()).unwrap_or(u32::MAX);
     Ok((WatchPage { items, total, start, raw, etag: response.etag.clone() }, entries.len()))
+}
+
+/// A catalog search body: every group's `SearchResult[*].Metadata`, flattened in wire order (Plex's
+/// relevance order, fuzzy foreign-language matches included), as [`WatchItem`]s. Only movies and
+/// shows are kept (a person, an episode or any other kind is dropped, as is an entry with no usable
+/// id), and a title met twice keeps its first place. `Metadata` is an object on the wire; an array
+/// there is read entry by entry, so shape drift costs nothing. A body with no `MediaContainer` is
+/// [`WatchlistError::Unreadable`]; one with no `SearchResults` is an answer with no hits.
+fn search_from(response: &WatchResponse) -> Result<Vec<WatchItem>, WatchlistError> {
+    let body = parse(response)?;
+    let groups: &[Value] = container(&body)?.get("SearchResults").and_then(Value::as_array).map_or(&[], Vec::as_slice);
+    let entries = groups.iter()
+        .filter_map(|group| group.get("SearchResult").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|result| result.get("Metadata"))
+        .flat_map(|metadata| match metadata {
+            Value::Array(list) => list.iter().collect::<Vec<_>>(),
+            other => vec![other],
+        });
+    let mut seen = std::collections::HashSet::new();
+    Ok(entries
+        .filter_map(|entry| item_from(entry, None))
+        .filter(|item| matches!(item.kind, Some(WatchKind::Movie | WatchKind::Show)))
+        .filter(|item| seen.insert(item.hex.clone()))
+        .collect())
 }
 
 impl AccountClient {
@@ -456,7 +567,26 @@ impl AccountClient {
             content_rating: text(entry, "contentRating"),
             duration_ms: int(entry, "duration"),
             cover_art: cover_art_of(entry),
+            page: page_of(entry),
         })
+    }
+
+    /// Plex's own catalog (Discover) for `query`, movies and shows: `GET /library/search` with
+    /// `searchProviders=discover`, read through `req` (production passes
+    /// [`AccountClient::watchlist_transport`], the Watchlist's gated transport). Measured live on
+    /// 2026-12-28: one `SearchResults` group ("More Ways To Watch") in relevance order; `limit`
+    /// counts in total with a floor of 10; the service does not page (`X-Plex-Container-Start` and
+    /// `-Size` are ignored), so `limit` is the whole answer. The token is not required by the
+    /// service, and the request carries it anyway, as every call of this transport does. Logs name
+    /// the endpoint shape only, never the query. See [`search_from`] for what is kept.
+    pub fn catalog_search(&self, query: &str, limit: u32, req: WatchTransport) -> Result<Vec<WatchItem>, WatchlistError> {
+        let path = QueryBuilder::new("/library/search")
+            .str("query", query)
+            .str("searchTypes", "movies,tv")
+            .str("searchProviders", "discover")
+            .int("limit", i64::from(limit))
+            .build();
+        search_from(&call(req, "GET", format!("{}{path}", discover()))?)
     }
 
     /// `PUT /actions/addToWatchlist?ratingKey=<hex>`.
@@ -762,6 +892,40 @@ mod tests {
             "title":"A","contentRating":"PG","duration":5400000,"Genre":[{{"tag":"Drama"}}]{extra}}}]}}}}"#)
     }
 
+    /// **The page half of a discover record** (discussion #1659): the art, the clearLogo, the
+    /// credits in billing order with their characters and discover ids, the review scores and the
+    /// copy lines. A relative or nameless entry is dropped; nothing here fails the read.
+    #[test]
+    fn catalog_item_reads_the_page_the_detail_draws() {
+        let person = "0123456789abcdef0123abcd";
+        let extra = format!(r#","art":"https://image.example/art.jpg","tagline":"T","studio":"S",
+            "Image":[{{"type":"clearLogo","url":"https://image.example/logo.png"}}],
+            "Role":[{{"tag":"Lead","role":"Hero","thumb":"https://image.example/a.jpg","id":"{person}"}},
+                    {{"tag":"Second","role":"Sidekick","thumb":"/library/relative.jpg","id":"7"}},{{"role":"No name"}}],
+            "Director":[{{"tag":"Dee","thumb":"https://image.example/d.jpg","id":"{person}"}}],
+            "Writer":[{{"tag":"Dee"}},{{"tag":"Wren"}}],
+            "Rating":[{{"image":"rottentomatoes://image.rating.ripe","value":9.2,"type":"critic"}},{{"image":"x"}}]"#);
+        let (out, _) = run(vec![ok(&catalog_body(&extra))], |c, t| c.catalog_item(HEX, t));
+        let page = out.unwrap().page;
+        assert_eq!(page.art.as_deref(), Some("https://image.example/art.jpg"));
+        assert_eq!(page.logo.as_deref(), Some("https://image.example/logo.png"));
+        assert_eq!((page.tagline.as_deref(), page.studio.as_deref()), (Some("T"), Some("S")));
+        assert_eq!(page.cast.iter().map(|c| (c.name.as_str(), c.role.as_str())).collect::<Vec<_>>(),
+            [("Lead", "Hero"), ("Second", "Sidekick")], "billing order, the nameless row dropped");
+        assert_eq!(page.cast[0].id, person, "a discover person id is kept");
+        assert_eq!(page.cast[1].id, "", "a numeric id is no discover person id");
+        assert_eq!(page.cast[1].thumb, "", "a relative headshot is no URL a server can fetch");
+        assert_eq!(page.directors[0].name, "Dee");
+        assert_eq!(page.writers.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["Dee", "Wren"]);
+        assert_eq!(page.ratings, [("rottentomatoes://image.rating.ripe".to_owned(), 9.2, "critic".to_owned())]);
+
+        let (bare, _) = run(vec![ok(&catalog_body(""))], |c, t| c.catalog_item(HEX, t));
+        assert_eq!(bare.unwrap().page, Default::default(), "an answer with none of it is an empty page, not a failure");
+        let (fallback, _) = run(vec![ok(&catalog_body(r#","Image":[{"type":"background","url":"https://image.example/bg.jpg"}]"#))],
+            |c, t| c.catalog_item(HEX, t));
+        assert_eq!(fallback.unwrap().page.art.as_deref(), Some("https://image.example/bg.jpg"), "no `art`: the background image");
+    }
+
     /// The cover is the `coverArt` entry of `Image[]` and nothing else: its neighbours (a poster,
     /// a square, the title-less background) are different pictures.
     #[test]
@@ -805,6 +969,85 @@ mod tests {
         let image = format!(r#","Image":[{{"type":"coverArt","url":""}},{{"type":"coverArt","url":"{COVER}"}}]"#);
         let got = run(vec![ok(&catalog_body(&image))], |c, t| c.catalog_item(HEX, t)).0.unwrap();
         assert_eq!(got.cover_art.as_deref(), Some(COVER));
+    }
+
+    const HEX3: &str = "5d776824999c4a001f9a1b2e";
+
+    /// A catalog search answer in the provider's shape (probed live 2026-12-28): one group, its
+    /// `SearchResult[]` of `{score, Metadata}` in relevance order.
+    fn search_body(results: &[String]) -> String {
+        format!(r#"{{"MediaContainer":{{"suggestedTerms":[],"identifier":"tv.plex.provider.discover","size":{n},
+            "SearchResults":[{{"id":"external","title":"More Ways To Watch","size":{n},"SearchResult":[{list}]}}]}}}}"#,
+            n = results.len(), list = results.join(","))
+    }
+
+    fn search_hit(kind: &str, rating_key: &str, guid: &str, title: &str) -> String {
+        format!(r#"{{"score":0.91,"Metadata":{{"ratingKey":"{rating_key}","guid":"{guid}","key":"/library/metadata/{rating_key}",
+            "type":"{kind}","title":"{title}","year":2004,"thumb":"https://image.tmdb.org/t/p/original/poster.jpg",
+            "art":"https://metadata-static.plex.tv/a/art.jpg","duration":5400000,"originallyAvailableAt":"2004-05-14",
+            "Genre":[{{"tag":"Drama"}}],"addedAt":1100000000,"slug":"s","source":"provider://tv.plex.provider.metadata"}}}}"#)
+    }
+
+    /// The flattening rule: movies and shows in the wire's order, a fuzzy foreign-language match
+    /// kept where Plex ranked it, an id recovered from the guid's tail, every other kind dropped,
+    /// and a title met twice kept at its first place.
+    #[test]
+    fn a_catalog_search_keeps_movies_and_shows_in_wire_order_once_each() {
+        let body = search_body(&[
+            search_hit("movie", HEX, &format!("plex://movie/{HEX}"), "Mord in den Dünen"),
+            search_hit("show", "", &format!("plex://show/{HEX2}"), "Shawn Walks"),
+            search_hit("person", "5d776824999c4a001f9a1b2f", "plex://person/5d776824999c4a001f9a1b2f", "Wallace Shawn"),
+            search_hit("episode", "5d776824999c4a001f9a1b30", "plex://episode/5d776824999c4a001f9a1b30", "Pilot"),
+            search_hit("movie", HEX, &format!("plex://movie/{HEX}"), "Mord in den Dünen"),
+            search_hit("movie", HEX3, &format!("plex://movie/{HEX3}"), "Wallace"),
+        ]);
+        let (out, seen) = run(vec![ok(&body)], |c, t| c.catalog_search("wallace", 20, t));
+        let items = out.unwrap();
+        assert_eq!(seen.len(), 1, "one request: the service does not page");
+        assert_eq!(items.iter().map(|i| i.hex.as_str()).collect::<Vec<_>>(), [HEX, HEX2, HEX3]);
+        assert_eq!(items[0].title.as_deref(), Some("Mord in den Dünen"));
+        assert_eq!(items[0].kind, Some(WatchKind::Movie));
+        assert_eq!(items[0].year, Some(2004));
+        assert_eq!(items[0].thumb.as_deref(), Some("https://image.tmdb.org/t/p/original/poster.jpg"));
+        assert_eq!(items[1].kind, Some(WatchKind::Show));
+        assert_eq!(items[1].guid, format!("plex://show/{HEX2}"), "the id is the guid's tail");
+    }
+
+    #[test]
+    fn a_catalog_search_with_no_hits_is_an_empty_answer_and_a_drifted_body_is_unreadable() {
+        for body in [r#"{"MediaContainer":{"size":0}}"#, r#"{"MediaContainer":{"size":0,"SearchResults":[]}}"#,
+            r#"{"MediaContainer":{"SearchResults":[{"id":"external","size":0}]}}"#,
+            r#"{"MediaContainer":{"SearchResults":[{"SearchResult":[{"score":1},{"Metadata":7}]}]}}"#]
+        {
+            let (out, _) = run(vec![ok(body)], |c, t| c.catalog_search("wallace", 20, t));
+            assert_eq!(out, Ok(Vec::new()), "{body}");
+        }
+        for body in ["not json", "{}", r#"{"MediaContainer":[]}"#, r#"{"SearchResults":[]}"#] {
+            let (out, _) = run(vec![ok(body)], |c, t| c.catalog_search("wallace", 20, t));
+            assert_eq!(out, Err(WatchlistError::Unreadable), "{body}");
+        }
+        let (out, _) = run(vec![status(401)], |c, t| c.catalog_search("wallace", 20, t));
+        assert_eq!(out, Err(WatchlistError::Unauthorized));
+        let (out, _) = run(vec![Err(WatchlistError::Refused)], |c, t| c.catalog_search("wallace", 20, t));
+        assert_eq!(out, Err(WatchlistError::Refused), "the transport's read gate travels up");
+    }
+
+    /// The request: the discover base, the query percent-encoded, movies and shows from the
+    /// discover provider only, and the limit; no validator. The token is in neither the request a
+    /// transport sees nor the line a failure logs, and the query is not in that line either.
+    #[test]
+    fn a_catalog_search_asks_the_discover_provider_for_movies_and_shows() {
+        let (_, seen) = run(vec![ok(&search_body(&[]))], |c, t| c.catalog_search("Mord in den Dünen", 20, t));
+        assert_eq!(seen[0].method, "GET");
+        assert_eq!(seen[0].url, format!(
+            "{}/library/search?query=Mord%20in%20den%20D%C3%BCnen&searchTypes=movies%2Ctv&searchProviders=discover&limit=20",
+            discover()));
+        assert_eq!(seen[0].if_none_match, None);
+        let shown = format!("{:?}", seen[0]);
+        assert!(!shown.contains("TOKEN-SECRET-123"), "{shown}");
+        let line = failure_line("GET", &seen[0].url, Ok(401));
+        assert_eq!(line, "watchlist: GET discover.provider.plex.tv/library/search -> HTTP 401");
+        assert!(!line.contains("Mord") && !line.contains("TOKEN-SECRET-123"), "{line}");
     }
 
     #[test]
@@ -900,6 +1143,7 @@ mod tests {
                 ("catalog_item", run(vec![status(200)], |c, t| { let _ = c.catalog_item(HEX, t); }).1),
                 ("watchlist_add", run(vec![status(200)], |c, t| { let _ = c.watchlist_add(HEX, t); }).1),
                 ("watchlist_remove", run(vec![status(200)], |c, t| { let _ = c.watchlist_remove(HEX, t); }).1),
+                ("catalog_search", run(vec![status(200)], |c, t| { let _ = c.catalog_search("harbor", 20, t); }).1),
             ];
             for (site, seen) in sites {
                 assert!(!seen.is_empty(), "{site} made no request");

@@ -69,7 +69,8 @@ Profile 5 file on a set without Dolby Vision, an audio track only the app decode
 and a container Standard hands the server to remux (anything but .mkv/.mp4/.m4v) play exactly as in Standard.
 The gate is Standard's own verdicts for the video, Dolby Vision, audio and container, plus two checks of the
 TV's pipeline: an original Standard plays as Dolby Vision is declined where the TV's own demuxer would show
-only its base layer (`pipeline_carries_dolby_vision`: a Profile 7 Feed converts, or an MKV before webOS 10.3),
+only its base layer (`pipeline_carries_dolby_vision`: a Profile 7 Feed converts, unless on a webOS 10.3+ set whose demuxers may be patched, which
+`OriginalRequest::dolby_vision_expected` holds to the reported `hdrType`; or an MKV before webOS 10.3),
 and a DTS track is declined to Feed on webOS 8+ where `tv.model.edidType` lacks `"dts"` (`EdidDts::Unsupported`,
 which omits `platformSupportDTS` / `"dts-support"` on `GenericPipeline` demuxers) unless a `dts_restore` /
 `dts_restore_plus` patch is installed (`Caps::dts_restored`, `UriDecline::PipelineNoDts`; Feed decodes natively
@@ -77,7 +78,8 @@ or learns a stall). It is
 NOT the server's decision, which the URI offer is made before (no Media Decision Engine round trip), so a
 file that clears these checks but that the server would still convert is offered all the same. A converted PMS output (`qualify_pms`), a selected embedded subtitle (`SubtitleNotCarried`, since webOS
 does not certify embedded subtitle rendering yet), a burned subtitle (`SubtitleBurn`), and a selected
-external sidecar (`ClientSubtitle`) stay unqualified too, so those play on Feed; a URI failure keeps
+external picture sidecar (`ClientSubtitle`) stay unqualified too, so those play on Feed (an external TEXT
+sidecar qualifies: the app draws it, `OriginalRequest::drawable_sidecar`); a URI failure keeps
 the one handoff to Feed. For opted-in viewers, `ProductEvidence::opt_in_certifies` certifies
 `subtitle_off: true` (`ProductEvidence::CALLABLE.subtitle_off = true`), so files with embedded
 subtitle streams when subtitles are `Off` (`TrackChoice::Off`, using `option.subtitle.show = false`
@@ -139,15 +141,15 @@ and seeks by time via `av_seek_frame` (libavformat's own Cues index).
   handled BACK for 113-150 ms on every return (`teardown spans:` line, `sf_unload:`); the sched
   trace put the main thread in D state in `ioctl` (~31 ms), then in `futex` (~74 ms), inside that
   call. For a real stop or a Plex server termination, `teardown` moves the native phase to
-  `Releasing`, hands the Unload to an `sf-unload` worker with an `UnloadTicket`, and parks the
+  `Releasing`, hands the Unload to an `sf-unload` worker with a `ReleaseTicket`, and parks the
   worker on the adapter. The rest of the release — callback gate, epoch retire, ACB
   `setState(UNLOADED)`, D1 or quarantine, `destroy_window` — stays on the main thread and runs in
   `route_start::poll_release` (a pure machine, `release.rs`, decides): on the first frame after the Unload
   returns (`run.rs` → `poll_release_frame`). Nothing blocks on the worker: a start over a running
   Unload returns `BufferfeedStartOutcome::Deferred` (the player reads Connecting) and runs the frame
   the tail has run; `pa.mt()`/`pa.split()` hand out the token at once while the sink the composition handed the adapter
-  (`PlayerAdapter::display_sink`; the Feed's `plx_play_feed::sink_fence::SinkFence`) answers `RefusingSink` (every verb refused, the memoized
-  queries real) for the `Releasing` phase; `shutdown` waits via
+  (`StarfishPacketSink` on webOS, reached through `PhysicalSet::feed()`, whose `plx_feed_starfish::sink_fence::SinkFence` answers `plx_feed_starfish::seam::RefusingStarfish` — every verb refused, the memoized
+  queries real — while `native_releasing()` holds); `shutdown` waits via
   `exit_native`, bounded by `RELEASE_DEADLINE` (10 s), and skips `SDL_Quit` when a worker is still in
   firmware. Past the deadline a start is refused with `FailureKind::ReleaseTimeout` (Try Again), and the
   object is leaked, never destroyed under the worker, until the Unload returns. The foreground restore
@@ -209,13 +211,22 @@ and seeks by time via `av_seek_frame` (libavformat's own Cues index).
   the session reset the readout does not: the teardown records it as the terminal
   `AttemptFacts::load_abandoned`.
 
-**The main-thread rule is compiler-enforced.** The seam is the `VideoSink` trait in `plx_os::tv::sink` (`rust-modules/os/src/tv/sink.rs`)
-(Starfish-shaped: one method per verb, reached through `PlayerAdapter::display_sink`). `platform-webos/src/webos/video_sink.rs`'s `extern "C"`
-declarations are private to that module and only `StarfishSink` there implements the trait on the
-television; `HostSink` (`play-feed/src/ffi_host.rs`, `plx_play_feed::ffi_host`) is the simulator's. Every verb but `load` and `unload`
-takes a `task::MainThread` (the constant queries `feed_abi_is_cow`, `lacks_video_path`, `window_mode` and `window_id`
-take nothing); `unload` takes an `UnloadTicket`, which only a `&MainThread` can issue and which is
-`Send`, so the main thread decides when an Unload happens and a worker may carry it out.
+**The main-thread rule is compiler-enforced.** The physical Feed seam is the neutral `PacketSink` trait in
+`plx_playback_contract::packet_sink` (`rust-modules/playback-contract/src/packet_sink.rs`), implemented on webOS by
+`StarfishPacketSink` (`plx_feed_starfish::starfish`) over `StarfishSeam` (`plx_feed_starfish::seam`) + `DisplaySink`
+(`plx_acb::sink`), on desktop by `HostPacketSink` (`plx_play_feed::host_sink`, wrapped by `app::adapters::hostsim::HOST_SINK`),
+and on Tizen by `EsPlusSink` (`plx_platform_tizen::player::feed::run`). On webOS, `platform-webos/src/webos/video_sink.rs`'s
+`extern "C"` declarations are private to that module and only `StarfishSink` there implements `StarfishSeam` and `DisplaySink`
+on the television (while `plx_feed_starfish::ffi_host::HostSink` is the Starfish-only `StarfishSeam` test double). Every
+`PacketSink`/`StarfishSeam` verb takes a `task::MainThread` (including `PacketSink::open` and
+`PacketSink::reap_abandoned_open`), except:
+- `StarfishSeam::load` (off-main on the `media` load worker) and `StarfishSeam::unload(&ReleaseTicket)` /
+  `PacketSink::release(ReleaseTicket)` (which take a `ReleaseTicket` — only a `&MainThread` can issue one and it is
+  `Send`, so the main thread decides when a release/unload happens and a worker may carry it out);
+- constant/atomic queries and worker-join probes (`traits`, `phase`, `clock`, `display_facts`, `feed_abi_is_cow`,
+  `lacks_video_path`, `window_mode`, `window_id`, `open_worker_finished`, `open_completes_by_event`,
+  `ensure_demux_ready`, `join_open_worker`, `has_abandoned_open`, `release_pending`, `release_worker_finished`,
+  `join_release_worker`, `effective_seek_style`).
 `MainThread` is a `!Send` ZST the application mints once. Since phase 9 it mints exactly one
 and `boot` MOVES it into `player::adapter::PlayerAdapter` (`App.adapters.player`), which also owns
 the native session that was the `static mut ENGINE`: the seam is reached as `pa.mt()`, the session as `pa.engine()` / `pa.split()`, and a function that
@@ -267,8 +278,8 @@ something.
   `num=601 Resource Allocation Error`, while the identical envelope carrying `"H265"` played in the
   same session, and a 1920x1080 H.264 declaration loaded in 117 ms. The rule now is exactly that
   measurement and no more: HEVC keeps 4K60; H.264 declares 1920x1080@60 when the session's widest
-  raster (`route::sink_max_raster` — source for direct play, min(source, ceiling) for any fixed-quality delivery (HLS or progressive), the
-  catalog's widest feasible actuator for Auto, since a rung commit never re-Loads) fits FHD, and
+  raster (`route::sink_max_raster` — source for direct play, min(source, ceiling) for any fixed-quality delivery (HLS or progressive) and any Live TV `FixedHls` conversion (which has no ABR rung climbing), the
+  catalog's widest feasible actuator for VOD Auto, since a rung commit never re-Loads) fits FHD, and
   stays 4K60 otherwise; the device table's per-codec row (`devcaps::Caps::{h264_row,hevc_row}`,
   frame rate included) clamps it only when the table was actually read. The `load:` line carries
   `max=WxH@F`, the pipeline echoes what it was handed as `smp_cb type=5`, and the pipeline tier
@@ -539,9 +550,12 @@ something.
 - **Opus and DTS go to LG's own decoder natively only as far as the set is known to take them** (`ff_native_audio.rs`,
   `devcaps.rs`). What a set announces is layered, in this order and logged at boot as `devcaps: ...
   audio layers:`: the codec table, minus the codecs disabled by `/etc/gst/gstcool.conf`
-  (`apply_gst_decoders` keeps `aac`, `ac3` and `eac3` even if the file lists their decoders at rank 0.
-  For other codecs it needs an explicitly disabled hardware element and no enabled decoder.
-  DTS keeps the existing exception: it is dropped if the only listed decoder is `avdec_dca=0`),
+  (`apply_gst_decoders` keeps `aac`, `ac3` and `eac3` even if the file lists their decoders at rank 0;
+  for other codecs, including DTS, it needs an explicitly disabled hardware element `<codec>_audiodec<=0`
+  and no enabled decoder, because Realtek/MStar/2017 LX never list `*_audiodec` lines while keeping
+  `avdec_dca=0`, #1847) and `/etc/xdg/gstomx.conf` (`apply_gst_omx_decoders` drops DTS on unpatched
+  Realtek/MStar sets whose OMX decoder table lists other audio decoders such as `GstOMXAC3Dec`/`GstOMXAACDec`
+  without `GstOMXDTSDec`/`[omxdtsdec*]`, leaving 2016–2019/2024+ DTS sets and LX sets without `gstomx.conf` untouched),
   minus `devcaps::EXCLUSIONS` (rows per firmware codename, each carrying its
   evidence: the C1's `kisscurl-koli` limits Opus to stereo, and records that Vorbis is refused; a row
   may also declare the Dolby Vision splitter IDR-first (`jhericurl-jervisbay`, webOS 5.5.0-19), which
@@ -732,7 +746,8 @@ something.
   proof stays), while a second one is a foreign Load and drops the machine to `Opening`, the proof
   lost. A refusal the machine does not handle fails the Engine
   (`recover_failed_open`), never silence; in `Failed` that re-asserts the read-out once a frame
-  until the Engine is released, which a pre-picture Engine (`frames == 0`) never is
+  until the Engine is released, which an Engine that has shown no picture this session
+  (`frames == 0` and no `seen_frame`: a seek zeroes `frames` but not `seen_frame`) never is
   (`release_failed_engine`). **Who owns a refusal is who
   observes it:** the machine owns a
   refusal the pump sees AFTER a Load call returned (`type=18` once `route_start_status` read `Started`,
@@ -822,9 +837,9 @@ something.
   or with no exact match — the sidecar is drawn exactly as before, 0.6–2.2 s early on the remux's
   clock, and when the delta lands the position drops once, which `ass_source::Clock::sample` treats
   as a break and rewinds, so a cue already shown early can appear a second time. Which sidecar
-  starts is `sidecar::restore_selection`'s one answer: the server's selected one, else the one the
-  track memory chose for this episode (`Plan::memory_sidecar`, its key and codec read from the
-  playing item).
+  starts: in Forced only, the one the plan matched for this file or none (`Plan::memory_sidecar`,
+  `sidecar::restore_stream`); otherwise `sidecar::restore_selection`'s answer, the server's selected
+  one, else the remembered one. The key and codec are read from the playing item.
 - **A seek NEVER interrupts the demuxer.** The pump publishes the target in `FEED_SHARED.seek_to_ns` and the
   demux thread — the only thread that touches the `AVFormatContext` — `av_seek_frame`s on it
   between two reads. Do not reintroduce an interrupt: the pump used to `shutdown(2)` the socket to

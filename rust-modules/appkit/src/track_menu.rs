@@ -63,7 +63,7 @@
 //! the show's track memory at once, a pick that rides a server rebuild when its claim is accepted
 //! (and not when the server refuses it, #1522), and the next episode's plan reads it back. When the memory chose a subtitle for this play and the route can show none of it (a copy
 //! remux the app cannot draw), Off is on screen, so the first group closes with one inert
-//! reason ([`track_rows::SubtitleRoute::memory_note`], `route::cur_memory_note`), absent everywhere else.
+//! reason ([`track_rows::SubtitleRoute::withheld`], `route::cur_subtitle_withheld`), absent everywhere else.
 //!
 //! **Style is a drill-in, and the Subtitles tab is a page stack** (`docs/player-submenus.md`). The
 //! Style row is a [`RowKind::Nav`] onto [`TrackPage::Style`], whose field rows ([`StyleField::ALL`])
@@ -495,9 +495,11 @@ struct SubSig {
     presenter: plx_media::route::SubtitlePresenter,
     enhancement: Option<plx_media::route::EnhancementRoute>,
     effect: plx_media::route::SubtitleEffect,
-    /// the show's remembered subtitle was chosen for this play and the route shows none of it
-    /// ([`plx_media::route::cur_memory_note`]): the root says why
-    memory_note: bool,
+    /// A subtitle chosen ahead of playback (track memory or Detail pick) is not shown on this
+    /// copy remux ([`plx_media::route::cur_subtitle_withheld`]): the root says why.
+    withheld: Option<plx_media::route::SubtitleWithheld>,
+    /// Video transcoding is disabled on the playing item's server (`cur_video_remux_only`).
+    transcoding_off: bool,
     /// Forced only is the mode, with the language its row reads out
     /// ([`sub_layout::forced_only_readout`]); `None` off the mode. The row's check, the single
     /// checkmark and the read-out all follow it, and the language moves with the playing audio.
@@ -721,8 +723,8 @@ pub enum TrackCommit {
     /// (the drawn track's language, else the audio's, else the language the session fell back to).
     /// `changed` is false for OK on the row that is already the mode: the menu closes, the commit
     /// carries what is on screen unchanged (that stream, or `-1`/`0` for nothing) and nothing is
-    /// written. Always an embedded track, never a sidecar: a forced track the client cannot demux is
-    /// not matched.
+    /// written. `render_ordinal` is -1 for a forced track that is an external file, which the route
+    /// finds by its id.
     SubtitleForcedOnly { render_ordinal: c_int, stream_id: i64, lang: String, changed: bool },
     /// The caption's tone. Not a track at all, but it is picked in this panel and it is the
     /// loop that performs it (`player::set_subtitle_tone` saves through the one write door, `route::choose`),
@@ -1008,7 +1010,8 @@ impl TrackCore {
             presenter: plx_media::route::subtitle_presenter(ps),
             enhancement,
             effect,
-            memory_note: plx_media::route::cur_memory_note(ps),
+            withheld: plx_media::route::cur_subtitle_withheld(ps),
+            transcoding_off: plx_media::route::cur_video_remux_only(ps),
             forced_only,
             lang: active_sub.map(|s| (s.lang_code.clone(), s.lang.clone())),
         }
@@ -1567,7 +1570,12 @@ impl TrackCore {
         let show_timing = !plx_media::route::is_transcoding(ps)
             || presenter != plx_media::route::SubtitlePresenter::None;
         let model = self.sub_model(ps, meta, show_timing);
-        let route = SubtitleRoute { offset_ms: self.offset_ms, burn, memory_note: plx_media::route::cur_memory_note(ps) };
+        let route = SubtitleRoute {
+            offset_ms: self.offset_ms,
+            burn,
+            withheld: plx_media::route::cur_subtitle_withheld(ps),
+            transcoding_off: plx_media::route::cur_video_remux_only(ps),
+        };
         let mut page = track_rows::subtitles_page(&self.cx(forced), &model, Some(&route));
         if self.search.is_some() {
             // offered on direct play AND during a transcode: a downloaded sidecar is drawn by the
@@ -1697,6 +1705,16 @@ impl TrackMenuState {
     /// ([`plx_ui::menu::Menu`]), for the host to draw, to prewarm and to ask for focus.
     pub fn menu(&self) -> &Menu<TrackPage, TrackRow, ()> {
         &self.menu
+    }
+
+    /// Enable the shared morph animation from the player HUD button `opener`.
+    pub fn set_morph_opener(&mut self, opener: Rect, fill: Option<[f32; 4]>) {
+        self.menu.set_video_morph(opener, fill);
+    }
+
+    /// Track the live drawn rect of the HUD button this menu morphed from (`Screen::opener_rect`).
+    pub fn track_opener(&mut self, drawn: Rect) {
+        self.menu.track_opener(drawn);
     }
 
     /// The highlighted row, for the focus probe (`crate::focusprobe`) — a READ of the cursor the
@@ -1906,8 +1924,8 @@ impl TrackMenuState {
     ) -> TrackOk {
         let out = match ev {
             Event::Ok(key) if key != TITLE_KEY => return self.ok(key, ps, meta),
-            // a focus move asks for no page, so it needs no session
-            Event::Focused(_) => self.step_pages(ev),
+            // lifecycle / focus events ask for no page, so they need no session
+            Event::Opening | Event::Closing | Event::Focused(_) => self.step_pages(ev),
             ev => self.step_full(ps, meta, ev, RootCtx::default()),
         };
         match out {
@@ -2627,7 +2645,7 @@ mod tests {
             audio: None,
             sub: if active_sub < 0 { SubState::Off } else { SubState::Track(active_sub as usize) },
         };
-        let route = SubtitleRoute { offset_ms, burn: None, memory_note: false };
+        let route = SubtitleRoute { offset_ms, burn: None, withheld: None, transcoding_off: false };
         built.set(track_rows::subtitles_page(&cx, &model, Some(&route)).form, None);
         let ids = (0..built.table.n_rows() as usize).map(|i| built.id_at(i).copied()).collect();
         (std::mem::take(&mut built.table.sections), ids)
@@ -4337,6 +4355,33 @@ mod enhancement_menu_tests {
         assert!(!plx_media::route::audio_converted_by_server(&ps, &ac3.codec, ac3.channels, ac3.sampling_rate));
     }
 
+    /// Issue #1927: when Experimental is on and the TV's codec table carries a `TRUEHD` row, the
+    /// Audio tab (which reads `PlaybackSession::snapshot()`) must not mark TrueHD as
+    /// "converted by your server".
+    #[test]
+    fn experimental_truehd_audio_line_omits_converted_mark_across_snapshot() {
+        use plx_plex::plex::session::UriEngine;
+        let _g = plx_base::testlock::serial();
+        let truehd = metadata::Stream { codec: "truehd".into(), channels: 8, sampling_rate: 48_000, ..Default::default() };
+        let mut caps = plx_os::devcaps::Caps::assumed();
+        caps.audio_channels.insert("truehd".into(), 8);
+        caps.dts_restored = true;
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::begin_attempt_for_test(&mut ps, std::sync::Arc::new(caps));
+        plx_media::route::set_uri_offer_ready_for_test(&mut ps, true);
+        assert_eq!(
+            audio_sub_line(&ps.publication(), "Dolby TrueHD 7.1".into(), &truehd),
+            "Dolby TrueHD 7.1 \u{b7} converted by your server",
+            "Standard engine keeps the server-converted mark"
+        );
+        plx_media::route::set_uri_engine_for_test(&mut ps, UriEngine::On);
+        assert_eq!(
+            audio_sub_line(&ps.publication(), "Dolby TrueHD 7.1".into(), &truehd),
+            "Dolby TrueHD 7.1",
+            "Experimental with TRUEHD row omits the server-converted mark even across publication()"
+        );
+    }
+
     /// **A surround track the app decodes says it plays in stereo** (Auto's very last rung, which put DTS
     /// in force on a set whose pipeline refused it): the descriptor alone ("DTS 5.1") would promise a
     /// layout the downmix does not keep. Force Direct Play never takes a surround track down, so it says
@@ -4871,17 +4916,92 @@ mod enhancement_menu_tests {
     }
 
     /// The note says what is true in plain words in every shipped language: no engineering term a
-    /// viewer should not have to learn.
+    /// viewer should not have to learn. Existing keys keep the full ban list (including "transcode");
+    /// the new video-transcoding keys explicitly use Plex Settings' "video transcoding" terminology
+    /// while still banning `remux|burn|re-encode|reencode|sidecar`.
     #[test]
     fn the_remembered_note_never_uses_jargon() {
         use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
-            let note = plx_os::i18n::msg::widgets_tracks_sub_remembered_note().to_lowercase();
-            for word in ["remux", "transcode", "burn", "re-encode", "reencode", "sidecar"] {
-                assert!(!note.contains(word), "{language:?}: {note:?} uses the banned engineering term {word:?}");
+            for note in [
+                plx_os::i18n::msg::widgets_tracks_sub_remembered_note(),
+                plx_os::i18n::msg::widgets_tracks_sub_selected_note(),
+                plx_os::i18n::msg::widgets_player_refused_stream_limit(),
+                plx_os::i18n::msg::widgets_player_refused_subtitles(),
+                plx_os::i18n::msg::widgets_player_refused_audio(),
+                plx_os::i18n::msg::widgets_player_refused_quality(),
+                plx_os::i18n::msg::widgets_player_refused_change(),
+            ] {
+                let lower = note.to_lowercase();
+                for word in ["remux", "transcode", "burn", "re-encode", "reencode", "sidecar"] {
+                    assert!(!lower.contains(word), "{language:?}: {note:?} uses the banned engineering term {word:?}");
+                }
+            }
+            for note in [
+                plx_os::i18n::msg::widgets_player_refused_video_transcoding_off(),
+                plx_os::i18n::msg::widgets_player_refused_video_transcoding_limit(),
+                plx_os::i18n::msg::widgets_menu_quality_transcoding_off_note(),
+                plx_os::i18n::msg::widgets_tracks_sub_selected_transcoding_off_note(),
+                plx_os::i18n::msg::widgets_tracks_sub_remembered_transcoding_off_note(),
+                plx_os::i18n::msg::widgets_reason_stream_limit(),
+                plx_os::i18n::msg::widgets_reason_video_transcoding_limit(),
+                plx_os::i18n::msg::widgets_reason_video_transcoding_off(),
+                plx_os::i18n::msg::widgets_reason_video_transcoding_off_help(),
+            ] {
+                let lower = note.to_lowercase();
+                for word in ["remux", "burn", "re-encode", "reencode", "sidecar"] {
+                    assert!(!lower.contains(word), "{language:?}: {note:?} uses the banned engineering term {word:?}");
+                }
             }
         }
+    }
+
+    /// **Pre-selected Detail subtitle withheld on a copy remux**: distinct from the show-memory
+    /// note (`widgets_tracks_sub_remembered_note`), shown under the first group, and fits in every
+    /// shipped language with the TV's font advances — both ordinarily and when video transcoding
+    /// is disabled on the Plex server (preserving `"for this show"` attribution on `Remembered`).
+    #[test]
+    fn the_preselected_note_is_explained_and_fits_in_every_shipped_language() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let mut out = Vec::new();
+        for language in SHIPPED {
+            let _g = plx_base::testlock::serial();
+            let _guard = language_on_this_thread_for_test(language);
+            let cases = [
+                (
+                    EnhTestFixture { remux: Some(true), preselected_sub_note: true, ..Default::default() },
+                    plx_os::i18n::msg::widgets_tracks_sub_selected_note(),
+                ),
+                (
+                    EnhTestFixture {
+                        remux: Some(true),
+                        preselected_sub_note: true,
+                        video_remux_only: true,
+                        ..Default::default()
+                    },
+                    plx_os::i18n::msg::widgets_tracks_sub_selected_transcoding_off_note(),
+                ),
+                (
+                    EnhTestFixture {
+                        remux: Some(true),
+                        memory_note: true,
+                        video_remux_only: true,
+                        ..Default::default()
+                    },
+                    plx_os::i18n::msg::widgets_tracks_sub_remembered_transcoding_off_note(),
+                ),
+            ];
+            for (fixture, want) in cases {
+                let (menu, ps) = subtitles_tab(fixture);
+                assert_eq!(notes(&menu), vec![want], "{language:?}");
+                out.extend(menu.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+                out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+                out.extend(menu.menu.form().table.app_fit_failures_hugged(language.tag()));
+                teardown(&ps);
+            }
+        }
+        plx_ui::table::assert_no_fit_failures(&out);
     }
 
     /// **The Spanish locked-style note WRAPS instead of running off the panel**: the fit gate now
@@ -5141,6 +5261,21 @@ mod forced_only_tests {
             (2, 3, "spa".to_string(), true),
             "Spanish audio: the Spanish one"
         );
+        teardown(&ps);
+    }
+
+    /// A forced track that is an external file is committed by its id, on the choice and again on the
+    /// OK that dismisses the menu (which recommits what is on screen).
+    #[test]
+    fn ok_on_forced_only_commits_a_forced_sidecar() {
+        let _g = plx_base::testlock::serial();
+        let file = metadata::Stream { external: true, key: "/library/streams/2".into(), ..forced(2, 1, "English", "eng") };
+        let subs = vec![stream(1, 0, "English", "eng", ""), file];
+        let (mut menu, ps, store) = open(SubMode::Track, SubtitleEffect::None, vec![audio(10, "English", "eng")], subs);
+        for changed in [true, false] {
+            let ok = ok_on(&mut menu, &store, TrackRow::SubForcedOnly);
+            assert_eq!(forced_commit(ok), (-1, 2, "eng".into(), changed));
+        }
         teardown(&ps);
     }
 

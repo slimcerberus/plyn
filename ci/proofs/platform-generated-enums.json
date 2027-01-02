@@ -30,13 +30,15 @@
     }
   },
   "include": "include!(concat!(env!(\"OUT_DIR\"), \"/languages.rs\"));",
-  "lock": "c6c6c730d307624874504b29e877de4938cb50c4a68d29e4b314bc4e6eda6ea3",
+  "lock": "7d78f06739d59d08b32f137f28c2c18f428eb9d4ebba2948562e0eb0d529b232",
   "machine_newtype": "reviewed local newtype macro emits pub struct Name(pub u32); doc attributes only",
   "manifests": {
-    "Cargo.toml": "53aa5c30b019bbd5090b569cae5961230a191db7b99ca5c294824c6f203cc2d5",
+    "Cargo.toml": "2dd5e545999157e0df42cd785c91d5b398724f99ee4318084f08d23da3b3df77",
+    "acb/Cargo.toml": "50ed194d11dcbc1591c4cc657b27bce314231740a1902ce1c944015c7f7f2ec3",
     "appkit/Cargo.toml": "5cc1214cba7746fe0f2d4cfa5047b599e0d5124abe7bdaebe210381021b88c4a",
     "base/Cargo.toml": "70381756942ed7c9e61532bcb3bdab9a135ebcca5de2e343669b12f2d6086bc7",
     "data/Cargo.toml": "a593eb0dc89108bf0aeaa97ae81f357c45c935d55e288b9393db8f902db409dd",
+    "feed-starfish/Cargo.toml": "4b78e99db5d482b15c498130559a4d461de3bc8f82342e8c4517339b0cb0a8ee",
     "gfx/Cargo.toml": "a25b3c3d2ffa326949694ab36de52f4233ed3dd4372e69eb0af2b66bace3cb72",
     "machine/Cargo.toml": "ac864d90649890758fa1ea8bae030139c478af437d81efb4f0e707e6c3136095",
     "media-codecs/Cargo.toml": "503c8681289314b5c8a63195aad6796cbad93fcb3eedd8d7cba9e8ed0233783f",
@@ -44,11 +46,11 @@
     "net/Cargo.toml": "bfdb3a08200642eeeafc9762733718c407529f26dce8a7b90665bc77ac928171",
     "os/Cargo.toml": "5277cc70ba105d97dbea8bdbeac04a3f56674b7cf80419c49bf0d7e0f1874624",
     "owp/Cargo.toml": "2c1354bce16b34f0d006fc04cd4c8eb22ef91f00063b53a1113e32f475ecae33",
-    "platform-desktop/Cargo.toml": "5131fdcc08edfae5d543f28dffe3bfb88818c56f71b7b9b1167f7d0c6c2ac83c",
+    "platform-desktop/Cargo.toml": "3e564b14b4719833ab80d0e96086b87a6879a4fe58c55dbdccd75bebd895750a",
     "platform-tizen/Cargo.toml": "eef9b68d8467a4a798d627a78cb2da876d79503e56f174d2ce9af8f64593d897",
-    "platform-webos/Cargo.toml": "edba65d532be30b3f44ac4044cae457d73f3fb2b830fb144fb0bc3e52b2ff641",
-    "play-feed/Cargo.toml": "a80e0d36bdf010044624fd47a15d7ea07d9a52f30bbc553b77927f773ea93435",
-    "play-uri/Cargo.toml": "48528dd164a910a32f5396ab8f5bc4c6c13f6fd5f1136ee080f8424fe663280b",
+    "platform-webos/Cargo.toml": "b468deb4ab004db8e1f83a5396af08c13a352ca2daae428b24ea3b65ee5308a4",
+    "play-feed/Cargo.toml": "44ec85f73ec35063ebb2c8d5a0e4fad238fdb994fc6acec3ae0f799fe7f840a4",
+    "play-uri/Cargo.toml": "9c486d71015da665cc5adb7ebe9a738bef2921fde55c4f599991e94c19dbc66f",
     "playback-contract/Cargo.toml": "bde335ea645552d4f7481b007b80204ecb5bb592caaca22af58a8361cd050dcf",
     "plex/Cargo.toml": "88bb82ba5e65d48e865912d5a728361e3bb52dea9b3719098613050b5f3cab71",
     "screens/Cargo.toml": "cd42484a49fac394244ebc7b81f30f7e4f9a31cdf7bc1ace5c3fae21afd6d511",
@@ -72,7 +74,9 @@
     "PR1385: Canon byte-feed loops inlined (impl Canon and canon_tests only, FNV-1a byte stream unchanged); newtype macro and its ten u32 invocations unchanged",
     "UI FIFO on PR1385: AppCommandId(u64), AppCommandOutcome and generic AppCommand<F,R> appended after unchanged doc-only newtype producer and its ten u32 invocations; none certified as generated declarations",
     "Owned runtime: HoldHintRead/Event, ModalRead, PageImageRead, Cx/Fx projections, AppEffect partition and PresentationAuthority/Receipt added outside the unchanged doc-only newtype macro and ten u32 invocations; Arc-bearing receipts and effect contracts are not certified; canonical include namespace unchanged",
-    "Simplified Chinese: catalog rows and month-name tables, plus the HUD measure's CJK fallback; generated enum template and include namespace unchanged"
+    "Simplified Chinese: catalog rows and month-name tables, plus the HUD measure's CJK fallback; generated enum template and include namespace unchanged",
+    "Korean: catalog rows and month-name tables, plus the Kore script tag; generated enum template and include namespace unchanged",
+    "Czech: catalog row and month-name tables; generated enum template and include namespace unchanged"
   ],
   "schema": "plx.readonly.generated-unit-enums.v1",
   "sources": {
@@ -94,7 +98,7 @@
     ],
     "os/Cargo.toml": "5277cc70ba105d97dbea8bdbeac04a3f56674b7cf80419c49bf0d7e0f1874624",
     "os/build.rs": "8c76865b9de9942d8b308be5cd2d9d4754e059e698a928dfd64449208d7eea8b",
-    "os/build_support/catalog.rs": "35d304a7ffa67cd506412026acc70d0e69d3857232616065c515d5caae337153",
+    "os/build_support/catalog.rs": "1e941971398fd6501fcec6afdfa7aa48653730615451b62101ecd2d97a9b2393",
     "os/src/i18n/mod.rs": [
       "40a13d07a43c772b10587e510a69502684abfa1f582ce355b22fd935a8c46f45",
       "867bb41013e0016d186e699698c762685325aa02f01ebe92d39797c0a41a37e1",
@@ -103,7 +107,9 @@
       "3a51ceeb41a6027d177b205a5c66ac7c4b039291cc216a6ebb4a171afff25b83",
       "9cfedcf1aa68bc126966a701a2616e4c3e63c96a1bbc2558db0969b29325a52a",
       "e2bf6873ecd8f95814780d6aadded307565d2be6b158d458fb9f240df9e2e5f7",
-      "bfc9f05064533a745820ef658179be513a3f9366097fbbe3034f2aec9a76c31e"
+      "bfc9f05064533a745820ef658179be513a3f9366097fbbe3034f2aec9a76c31e",
+      "89293a2ece7b5d609e9e5fe603d0de9b4f3813ae886b2758e9c9eb4ec7efd03e",
+      "21a17df5ce1a0fb49259f2c94d21cefec06971660f22d3da370b3f8bf407ee86"
     ],
     "os/src/lib.rs": "7dcf2a22d549901d5d075a48edd8373a7867686a24404d05d61453bd9072392e"
   },

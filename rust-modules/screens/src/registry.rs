@@ -39,6 +39,8 @@ use plx_data::stores::{StoreCmd, StoreId, StoreWork};
 use plx_machine::machine::{
     Canon, Chrome, Cx, Effects, EntryId, Host, InstanceId, LogicalState, MachineId, ScreenId,
 };
+use plx_appkit::held_key::HeldKey;
+use plx_ui::consts::RawKey;
 use plx_ui::screen::{Mounter, ReturnState, Screen};
 
 /// The one conversion from a catalog row to the plain facts `ui` draws a tile from. It lives here
@@ -453,6 +455,11 @@ pub enum SearchReq {
     /// hit from a server that ignored `includeCollections`), `tag` its tag id; both are checked
     /// against the retained selection before the route is built from it.
     Collection { sid: plx_plex::plex::ServerId, rk: String, tag: i64 },
+    /// OK on a catalog title (the Plex catalog row, `search::catalog`): its catalog page. `hex` is the
+    /// title's catalog id, checked against the retained selection before the page is pushed.
+    Catalog { hex: [u8; 12] },
+    /// A hold on a catalog title: its Watchlist menu (`ItemMenuKind::Catalog`), checked the same way.
+    CatalogMenu { hex: [u8; 12] },
     Tab(HomeTab),
     Account,
 }
@@ -475,11 +482,83 @@ pub enum HomeTab {
     Home,
     Movies,
     Shows,
+    /// Plex's Other Videos library type, after TV Shows (issue #599).
+    Videos,
     /// The Watchlist mark, before Search (docs/watchlist-plan.md §2.4 W45).
     Watchlist,
     Search,
     /// The server's Live TV channels (`screens::livetv`), after the library type pills.
     LiveTv,
+}
+
+impl HomeTab {
+    /// Every destination, for a test that walks the strip.
+    pub const ALL: [HomeTab; 7] = [
+        HomeTab::Home,
+        HomeTab::Movies,
+        HomeTab::Shows,
+        HomeTab::Videos,
+        HomeTab::Watchlist,
+        HomeTab::Search,
+        HomeTab::LiveTv,
+    ];
+
+    #[cfg(test)]
+    fn ordinal(self) -> usize {
+        match self {
+            HomeTab::Home => 0,
+            HomeTab::Movies => 1,
+            HomeTab::Shows => 2,
+            HomeTab::Videos => 3,
+            HomeTab::Watchlist => 4,
+            HomeTab::Search => 5,
+            HomeTab::LiveTv => 6,
+        }
+    }
+
+    /// The strip control key this destination answers to (`plx_ui::widgets::TAB_KEY_*`): the ONE
+    /// map between a destination and its key, for every page that presses the strip. The profile
+    /// chip and Watch Party room button are not destinations and have no tab.
+    pub fn strip_key(self) -> u32 {
+        use plx_ui::widgets as keys;
+        match self {
+            HomeTab::Home => keys::TAB_KEY_HOME,
+            HomeTab::Movies => keys::TAB_KEY_MOVIES,
+            HomeTab::Shows => keys::TAB_KEY_SHOWS,
+            HomeTab::Videos => keys::TAB_KEY_VIDEOS,
+            HomeTab::Watchlist => keys::TAB_KEY_WATCHLIST,
+            HomeTab::Search => keys::TAB_KEY_SEARCH,
+            HomeTab::LiveTv => keys::TAB_KEY_LIVETV,
+        }
+    }
+
+    /// The destination a strip key names, or `None` for the profile chip, Watch Party room button,
+    /// or any key that is not on the strip. The inverse of [`strip_key`](Self::strip_key).
+    pub fn from_strip_key(key: u32) -> Option<HomeTab> {
+        Self::ALL.into_iter().find(|tab| tab.strip_key() == key)
+    }
+
+    /// The library type this destination opens, for the type pills; `None` for Home, Live TV, the
+    /// Watchlist mark and Search.
+    pub fn section(self) -> Option<plx_data::stores::browse::SecKind> {
+        use plx_data::stores::browse::SecKind;
+        match self {
+            HomeTab::Movies => Some(SecKind::Movie),
+            HomeTab::Shows => Some(SecKind::Show),
+            HomeTab::Videos => Some(SecKind::Video),
+            HomeTab::Home | HomeTab::LiveTv | HomeTab::Watchlist | HomeTab::Search => None,
+        }
+    }
+
+    /// The type pill of a library type. The inverse of [`section`](Self::section).
+    pub fn of_kind(kind: plx_data::stores::browse::SecKind) -> HomeTab {
+        use plx_data::stores::browse::SecKind;
+        match kind {
+            SecKind::Movie => HomeTab::Movies,
+            SecKind::Show => HomeTab::Shows,
+            SecKind::Video => HomeTab::Videos,
+        }
+    }
 }
 
 /// Addressed bootstrap/diagnostic intentions. They use the same owned step and focus engine as
@@ -697,6 +776,28 @@ pub struct HeroDelete {
 }
 
 pub use crate::detail::{hero_face, HeroCtl};
+/// What a press on a catalog title's Watchlist pill asks for (`AppFx::Catalog`), for the Detail
+/// page of a title no server holds; the catalog module's rule, reached through the registry because
+/// a screen may not name a sibling (`ci/check-deps.sh`'s `sibling` gate).
+pub fn catalog_press(m: plx_data::catalog::Membership, hex: [u8; 12]) -> crate::catalog::CatalogOut {
+    crate::catalog::press_out(m.into(), hex)
+}
+/// A catalog title's status, as the catalog module words it (reached through the registry for the
+/// Detail page: a screen may not name a sibling).
+pub use crate::catalog::Status as CatalogStatusWord;
+/// The icon of a catalog title's status clause on the Detail page's facts line.
+pub fn catalog_status_icon(status: CatalogStatusWord) -> Option<plx_ui::icons::Icon> {
+    crate::catalog::status_icon(status)
+}
+/// The words of a catalog title's status clause: *Coming 13 January*, *Not on your servers*, *Server offline*.
+pub fn catalog_status_text(status: CatalogStatusWord, release: Option<&str>) -> Option<String> {
+    crate::catalog::status_text(status, release)
+}
+/// *Try again* on the Detail page of a title whose catalog read settled with nothing.
+pub fn catalog_reread(hex: [u8; 12]) -> crate::catalog::CatalogOut {
+    crate::catalog::CatalogOut::Reread { hex }
+}
+pub use crate::catalog::CatalogOut;
 
 /// **Identity, not contents.** `PmsMovie` is a wire DTO with no `PartialEq` of its own, and one
 /// derived over its forty-odd fields would be the wrong question anyway: two menus are the same
@@ -1530,6 +1631,11 @@ pub enum ContentPanel {
     /// About sheet (`screens::about_panel`) reading the collection store's current collection; it
     /// carries nothing, for `Bio`'s reason.
     CollectionAbout,
+    /// A **catalog title's** synopsis, in full (discussion #1659) — the Detail page of a title no
+    /// server holds, behind its About card. The About sheet reading the catalog store's record:
+    /// `About` reads `metadata::current()`, which is some other title's or none on this page. It
+    /// carries nothing, for `Bio`'s reason.
+    CatalogAbout,
     /// **Number entry** (`screens::channel_entry_panel`): the Live TV page's channel-number panel, opened by a digit
     /// typed on the What's on page. `first` is that digit (0-9). It takes no subject: the lineup is the Live TV
     /// store's and nothing is playing under the page.
@@ -1619,6 +1725,7 @@ impl ContentPanel {
             Self::About => (Style::Alert, AppArg::AboutPanel),
             Self::Bio => (Style::Alert, AppArg::PersonBio),
             Self::CollectionAbout => (Style::Alert, AppArg::CollectionAbout),
+            Self::CatalogAbout => (Style::Alert, AppArg::CatalogAbout),
         })
     }
 }
@@ -1686,6 +1793,13 @@ impl<H: AppLike<Memory = PageMemory> + ScreenInputsLike> ContentLike for H {}
 /// A host publishing the Person model borrowed from its concrete store owner for this frame.
 pub trait PersonLike: AppLike + ScreenInputsLike + Sized {
     fn person<'a>(cx: &Cx<'a, Self>) -> plx_data::person::PersonView<'a>;
+    /// The reachable server whose photo transcoder renders the absolute image URLs of a person
+    /// opened from a catalog title's cast, which names no server (discussion #1659): the one the
+    /// catalog page's own images use (`CatalogView::art_server`). PROVIDED, defaulting to `None` like
+    /// [`MetadataLike::catalog`]: such a page then draws no photo, and never asks with `UNSET`.
+    fn art_server(_cx: &Cx<'_, Self>) -> Option<plx_plex::plex::ServerId> {
+        None
+    }
 }
 
 pub trait CollectionLike: AppLike + ScreenInputsLike + Sized {
@@ -1709,6 +1823,12 @@ pub trait MetadataLike: AppLike + Sized {
     /// that offers no search shows no Search row — so the many test hosts that only need metadata
     /// owe nothing; the production host overrides it with the store's view.
     fn subtitle_search<'a>(_cx: &Cx<'a, Self>) -> Option<plx_data::subsearch::SubSearchView<'a>> {
+        None
+    }
+    /// The catalog store's read for the Detail page of a title no server holds (discussion #1659).
+    /// PROVIDED, defaulting to `None` like [`Self::subtitle_search`]: a host that publishes no catalog
+    /// draws every catalog page as one whose read has not landed.
+    fn catalog<'a>(_cx: &Cx<'a, Self>) -> Option<plx_data::catalog::CatalogView<'a>> {
         None
     }
 }
@@ -1844,6 +1964,38 @@ pub enum DetailRefreshPhase {
     None,
     Deferred,
     Requested,
+}
+
+/// TEST ONLY: an image source that records what each request named, and the art server a test host
+/// answers [`PersonLike::art_server`] with. Shared by the Person page's and the Filmography's
+/// catalog-photo tests, which may not name each other (`ci/check-deps.sh`, sibling rule).
+#[cfg(test)]
+pub(crate) mod art_spy {
+    use plx_plex::plex::ServerId;
+
+    thread_local! {
+        /// The host's art server, as the catalog view would hand it (`PersonLike::art_server`); the Person
+        /// and Filmography test hosts read it.
+        pub(crate) static ART_SERVER: std::cell::Cell<Option<ServerId>> = const { std::cell::Cell::new(None) };
+        /// Every `(server, path)` an image request named, recorded by [`ArtSpy`].
+        pub(crate) static PROBED: std::cell::RefCell<Vec<(u16, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// An image source that answers nothing and records what each request named.
+    pub(crate) struct ArtSpy;
+    impl plx_ui::tex::Source for ArtSpy {
+        fn probe(&self, srv: u16, path: &str, _: i32, _: i32, _: bool, _: Option<plx_ui::art_fit::Derive>) -> Option<plx_machine::machine::PosterKey> {
+            PROBED.with(|p| p.borrow_mut().push((srv, path.into())));
+            None
+        }
+        fn warm(&self, _: u16, _: &str, _: i32, _: i32, _: bool, _: Option<plx_ui::art_fit::Derive>) -> plx_ui::tex::Warm {
+            plx_ui::tex::Warm::Known
+        }
+        fn logo(&self, _: u16, _: &str) -> Option<plx_machine::machine::PosterKey> { None }
+        fn logo_warm(&self, _: u16, _: &str) -> plx_ui::tex::Warm { plx_ui::tex::Warm::Known }
+        fn unresident(&self, _: plx_machine::machine::PosterKey, _: bool) {}
+        fn idle(&self) -> bool { true }
+    }
 }
 
 /// Explicit offline screen-host capture; the production machine has no registry fallback.
@@ -2077,6 +2229,9 @@ pub mod word {
     /// tool that greps for it are unchanged too.
     pub const ITEM_MENU: &str = "itemmenu";
     pub const PERSON: &str = "person";
+    /// The page of a title no server holds (`ContentArg::Catalog`): the Detail page, which keeps the
+    /// catalog page's heartbeat word so a scene and every reader of `route=` still tell the two apart.
+    pub const CATALOG: &str = "catalog";
     pub const COLLECTION: &str = "collection";
     pub const SETTINGS: &str = "settings";
     pub const PRIVACY: &str = "privacy";
@@ -2279,6 +2434,180 @@ pub const PANEL_REPEAT_MS: u32 = 110;
 /// [`PANEL_REPEAT_MS`] rather than inventing a second cadence; Settings, Consent and Legal
 /// stay on [`RepeatGate::STEP_MS`] (160 ms) because a row of text is not a glance.
 pub const CARD_REPEAT_MS: u32 = PANEL_REPEAT_MS;
+
+/// **A direction key held on a card page**, which steps the page on the frame's clock.
+///
+/// The press is a step, as ever. While the key stays down [`tick`](Self::tick) answers one more
+/// every [`Screen::held_step_ms`](plx_ui::screen::Screen::held_step_ms). The
+/// remote's repeat of a key already held only proves it is still down, so neither the repeats'
+/// ~50 ms grid nor the ~500 ms delay a driver bounce restarts paces the page. The bounce window and
+/// the lost-keyup net are [`HeldKey`]'s, the schedule is [`RepeatGate::paced`]'s.
+///
+/// Pure: `now` is threaded in, and a tick answers at most one step however late it is.
+pub struct HeldDirection {
+    /// The key being held; `None` when none is.
+    key: Option<RawKey>,
+    /// The hold began with a repeat, not a press: the key is long down, so its next repeat runs it.
+    picked_up: bool,
+    hold: HeldKey,
+    pace: RepeatGate,
+}
+
+impl HeldDirection {
+    /// How long a direction is down before it repeats: longer than a deliberate tap, shorter than
+    /// the remote's own ~500 ms.
+    pub const DELAY_MS: u32 = 380;
+    pub const IDLE: HeldDirection =
+        HeldDirection { key: None, picked_up: false, hold: HeldKey::IDLE, pace: RepeatGate::IDLE };
+
+    /// A fresh press of `key`. `true` when it is the held key coming back from a bounce, which is no
+    /// press at all: the page must not see it.
+    pub fn press(&mut self, now: u32, key: RawKey) -> bool {
+        if self.key == Some(key) && self.hold.bounce(now, true) {
+            return true;
+        }
+        self.key = Some(key);
+        self.picked_up = false;
+        self.hold.begin(now, true);
+        self.pace.rearm(now);
+        false
+    }
+
+    /// A hardware repeat: `key` is down. `true` when that is all it says. `false` when no hold of
+    /// `key` was running (a menu had the keys, or a lost key-up ended it): it is the press of one.
+    /// One that comes within [`DELAY_MS`](Self::DELAY_MS) of a press changes nothing: the
+    /// run starts on time.
+    pub fn repeat(&mut self, now: u32, key: RawKey) -> bool {
+        if self.key != Some(key) {
+            self.press(now, key);
+            self.picked_up = true;
+            return false;
+        }
+        if self.picked_up || self.hold.engaged || self.delay_over(now) {
+            self.hold.repeat(now);
+        }
+        true
+    }
+
+    fn delay_over(&self, now: u32) -> bool {
+        now.wrapping_sub(self.hold.since) >= Self::DELAY_MS
+    }
+
+    /// `sym` went up. A run ends once the bounce window has passed, a tap at once.
+    pub fn release(&mut self, now: u32, sym: u32) {
+        if self.key.is_some_and(|key| key.sym == sym) && !self.hold.release(now) {
+            self.stop();
+        }
+    }
+
+    /// Nothing is held any more, as far as the page is concerned.
+    pub fn stop(&mut self) {
+        *self = Self::IDLE;
+    }
+
+    /// The frame's clock: the key to step the page by, when a step is due.
+    pub fn tick(&mut self, now: u32, step_ms: u32) -> Option<RawKey> {
+        let key = self.key?;
+        if !self.hold.engaged {
+            if !self.delay_over(now) {
+                return None;
+            }
+            self.hold.engage(now);
+        }
+        if self.hold.release_due(now) || self.hold.lost(now) {
+            self.stop();
+            return None;
+        }
+        (!self.hold.release_pending() && self.pace.paced(now, step_ms)).then_some(key)
+    }
+}
+
+#[cfg(test)]
+mod held_direction_tests {
+    use super::{HeldDirection, CARD_REPEAT_MS};
+    use plx_ui::consts::{raw_pair, Action, RawKey};
+
+    const RIGHT: RawKey = key(Action::Right);
+    const LEFT: RawKey = key(Action::Left);
+
+    const fn key(action: Action) -> RawKey {
+        let (sym, wcode) = raw_pair(action);
+        RawKey { sym, wcode }
+    }
+
+    /// The ticks of a 10 ms frame clock over `span` that owe a step.
+    fn steps(held: &mut HeldDirection, span: std::ops::Range<u32>) -> Vec<u32> {
+        span.step_by(10).filter(|now| held.tick(*now, CARD_REPEAT_MS).is_some()).collect()
+    }
+
+    #[test]
+    fn a_tap_never_repeats() {
+        let mut held = HeldDirection::IDLE;
+        assert!(!held.press(1_000, RIGHT));
+        held.release(1_000 + HeldDirection::DELAY_MS - 1, RIGHT.sym);
+        assert!(steps(&mut held, 1_000..3_000).is_empty());
+        assert!(!held.press(3_000, RIGHT));
+        held.release(3_000, RIGHT.sym);
+        assert!(!held.press(3_000, RIGHT), "two taps in one frame are two presses, not a bounce");
+    }
+
+    /// A desktop keyboard's repeat delay can be shorter than ours.
+    #[test]
+    fn an_early_hardware_repeat_does_not_start_the_run() {
+        let mut held = HeldDirection::IDLE;
+        held.press(1_000, RIGHT);
+        let seen: Vec<u32> = (1_000..1_700).step_by(10)
+            .filter(|now| {
+                if *now >= 1_250 && now % 30 == 0 {
+                    assert!(held.repeat(*now, RIGHT));
+                }
+                held.tick(*now, CARD_REPEAT_MS).is_some()
+            })
+            .collect();
+        assert_eq!(seen, [1_380, 1_490, 1_600]);
+    }
+
+    #[test]
+    fn a_lost_key_up_ends_the_run() {
+        let mut held = HeldDirection::IDLE;
+        held.press(1_000, RIGHT);
+        assert_eq!(steps(&mut held, 1_000..3_000), [1_380, 1_490, 1_600],
+            "no repeat ever came: the key was up before the remote's repeat delay ran out");
+        held.press(4_000, RIGHT);
+        for now in (4_500..=4_600).step_by(50) {
+            assert!(held.repeat(now, RIGHT));
+        }
+        assert!(steps(&mut held, 5_001..6_000).is_empty(), "400 ms without one is a key that is up");
+    }
+
+    #[test]
+    fn another_direction_takes_the_hold_over() {
+        let mut held = HeldDirection::IDLE;
+        held.press(1_000, RIGHT);
+        assert!(!held.press(1_300, LEFT));
+        held.release(1_310, RIGHT.sym);
+        assert_eq!(held.tick(1_680, CARD_REPEAT_MS), Some(LEFT));
+    }
+
+    #[test]
+    fn a_key_held_through_a_closing_menu_is_picked_up_from_its_repeats() {
+        let mut held = HeldDirection::IDLE;
+        assert!(!held.repeat(1_000, RIGHT), "its first repeat is the press");
+        assert!(held.repeat(1_050, RIGHT));
+        assert_eq!(steps(&mut held, 1_050..1_330), [1_110, 1_220]);
+    }
+
+    /// SDL ticks wrap at 2^32 ms.
+    #[test]
+    fn a_hold_survives_the_tick_wrap() {
+        let mut held = HeldDirection::IDLE;
+        let at = u32::MAX - 400;
+        held.press(at, RIGHT);
+        let seen: Vec<u32> = (0..700).step_by(10)
+            .filter(|ms| held.tick(at.wrapping_add(*ms), CARD_REPEAT_MS).is_some()).collect();
+        assert_eq!(seen, [380, 490, 600]);
+    }
+}
 
 #[cfg(test)]
 mod repeat_gate_tests {
@@ -2567,6 +2896,9 @@ pub enum AppArg {
     /// The Collection page's summary sheet — the About panel over `collection::current()`. **It
     /// carries nothing**, for `PersonBio`'s reasons.
     CollectionAbout,
+    /// A catalog title's synopsis sheet (discussion #1659) — the About panel over the catalog store's
+    /// record. **It carries nothing**, for `PersonBio`'s reasons.
+    CatalogAbout,
     /// Fallback update instructions Alert sheet when Homebrew Channel cannot be launched automatically.
     UpdatePanel,
     /// plex.tv sign-in (QR) — shown when there is no usable session.
@@ -2657,7 +2989,7 @@ impl AppArg {
             Self::Settings(_) | Self::FirstRunConsent(_) | Self::LibraryMenu(_)
             | Self::AccountMenu | Self::WatchlistMenu(_) | Self::ItemMenu(_)
             | Self::PlayerOverlay(_) | Self::AltSources(_) | Self::VersionsPanel(_)
-            | Self::PreplayPanel(_) | Self::ChannelEntry(_) | Self::LiveTvFilter(_) | Self::TracksPanel(_) | Self::AboutPanel | Self::PersonBio | Self::CollectionAbout | Self::UpdatePanel => ("", Surface),
+            | Self::PreplayPanel(_) | Self::ChannelEntry(_) | Self::LiveTvFilter(_) | Self::TracksPanel(_) | Self::AboutPanel | Self::PersonBio | Self::CollectionAbout | Self::CatalogAbout | Self::UpdatePanel => ("", Surface),
         };
         RouteProbe { word, kind }
     }
@@ -2689,7 +3021,7 @@ pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryC
      PreplayPanel{host:u32,sid:u32,rk:str,anchor:[u32;4],opener:Option<{entry:u32,elem:u32}>,source:{Page,Failed{part_id:u64}}},\
      ChannelEntry{host:u32,digits:str,playing:Option<{sid:u32,dvr:str,channel:str}>},\
      LiveTvFilter{host:u32,chosen:u32,anchor:[u32;4],opener:{entry:u32,elem:u32}},\
-     TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,UpdatePanel,AccountMenu,\
+     TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,CatalogAbout,UpdatePanel,AccountMenu,\
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32},Catalog{state:u32},WatchlistAdd{hex:str},HeroOverflow{rows:len,delete:Option<{kind:u32,rk:str,title:str,show_rk:str}>}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool,catalog:Option<{guid:str}>},\
      WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]},\
@@ -2746,6 +3078,8 @@ impl LogicalState for AppArg {
             Self::LiveTvFilter(arg) => { c.u32(17); arg.write(c); }
             // 18, forward of LiveTvFilter's 17.
             Self::UpdatePanel => { c.u32(18); }
+            // 19, forward of UpdatePanel's 18.
+            Self::CatalogAbout => { c.u32(19); }
             // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
             // then the route's own — so a recording taken before the fold and one taken after are
             // byte-comparable at every page frame. Only the SHAPE STRING moved, which is what the
@@ -2807,6 +3141,7 @@ impl plx_ui::screen::ScreenArg for AppArg {
             | AppArg::AboutPanel
             | AppArg::PersonBio
             | AppArg::CollectionAbout
+            | AppArg::CatalogAbout
             | AppArg::UpdatePanel
             | AppArg::Extension(_) => Chrome::None,
         }
@@ -2873,6 +3208,8 @@ impl plx_ui::screen::ScreenArg for AppArg {
             AppArg::LiveTvFilter(_) => 34,
             // 35, forward of LiveTvFilter's 34.
             AppArg::UpdatePanel => 35,
+            // 36, forward of UpdatePanel's 35.
+            AppArg::CatalogAbout => 36,
             // Product extension screens: distinct ScreenId per kind so same_instance never conflates them.
             AppArg::Extension(kind) => 1000u32.saturating_add(*kind),
         })
@@ -2910,12 +3247,14 @@ impl plx_ui::screen::ScreenArg for AppArg {
 /// **What a detail page that is about to mount should be RESTORED to** — the one payload the
 /// container's own `ReturnState` cannot supply, because the page has never been on this stack.
 ///
-/// Its two users are the `/tmp/plxnative-detail` boot trigger (a hard cut onto a page nobody
+/// A card also brings its backdrop path, even when absent from Home. Other users are the
+/// `/tmp/plxnative-detail` boot trigger (a hard cut onto a page nobody
 /// navigated from) and a show opened ON A PARTICULAR SEASON, which is the mount a page argument
 /// cannot express: an argument names a PAGE, and a season is a tab inside one. It was a
 /// `ui::trail::Node` until phase 12, i.e. a whole history entry used as a carrier for its `Spot`.
 #[derive(Clone)]
 pub struct DetailSeed {
+    pub art: String,
     pub sid: plx_plex::plex::ServerId,
     pub rk: String,
     pub spot: plx_data::metadata::Spot,
@@ -2946,6 +3285,9 @@ pub struct AppMounter {
     /// a seed like `player_hud_ms` and for the same reason: the canonical `PlayerOverlayArg` is the panel's
     /// KIND, so a rect of floats cannot ride on it. `None` mounts the menu at its own default.
     pub player_menu_anchor: Option<plx_ui::Rect>,
+    /// **The single HUD button the NEXT player menu morphs out of** (`PlayerScreen::menu_opener`),
+    /// consumed beside `player_menu_anchor` by the overlay mount.
+    pub player_menu_opener: Option<crate::player::overlay::PlayerMenuOpener>,
     /// **The folded rows the NEXT More menu lists** ([`plx_appkit::more_menu::folded_rows`], computed by the app at the
     /// press from the compiled package and the playing item's predicates): a seed beside the anchor, consumed by
     /// the same mount and for the same reason. Empty for classic, for a menu opened without a player HUD under it
@@ -2996,9 +3338,10 @@ where
             AppArg::WatchlistMenu(arg) => Box::new(crate::watchlist::menu::WatchlistMenuScreen::new(entry, *arg)),
             AppArg::PlayerOverlay(arg) => {
                 let offer_search = H::subtitle_search(cx).is_some();
-                let mut screen = crate::player::overlay::PlayerOverlayScreen::new_captured(
+                let mut screen = crate::player::overlay::PlayerOverlayScreen::new_captured_with_opener(
                     H::session(cx), H::metadata(cx), entry, arg.kind, offer_search,
-                    self.player_menu_anchor.take(), std::mem::take(&mut self.player_more_folds), H::screen_inputs(cx));
+                    self.player_menu_anchor.take(), self.player_menu_opener.take(),
+                    std::mem::take(&mut self.player_more_folds), H::screen_inputs(cx));
                 if let Some((rows, current)) = self.player_playlist_rows.take() {
                     screen.replace_playlist_rows(rows, current);
                 }
@@ -3031,6 +3374,9 @@ where
             AppArg::CollectionAbout => Box::new(
                 crate::about_panel::AboutPanelScreen::collection(entry),
             ),
+            AppArg::CatalogAbout => Box::new(
+                crate::about_panel::AboutPanelScreen::catalog(entry),
+            ),
             AppArg::UpdatePanel => Box::new(
                 crate::account_menu::update_panel::UpdatePanelScreen::new(entry),
             ),
@@ -3047,7 +3393,10 @@ where
                 if let PageMemory::Detail(spot) = &ret.memory {
                     page.restore_memory(spot, H::metadata(cx));
                 } else if let Some(seed) = self.seed.take() {
-                    if seed.sid == *sid && seed.rk == *rk { page.restore(&seed.spot, H::metadata(cx)); }
+                    if seed.sid == *sid && seed.rk == *rk {
+                        page.opener_art = seed.art;
+                        page.restore(&seed.spot, H::metadata(cx));
+                    }
                 }
                 Box::new(page)
             }
@@ -3067,7 +3416,15 @@ where
                 if let PageMemory::Collection(memory) = &ret.memory { page.restore(memory); }
                 Box::new(page)
             }
-            AppArg::Content(ContentArg::Catalog { hex }) => Box::new(crate::catalog::CatalogScreen::new(entry, *hex)),
+            // A title no server holds (discussion #1659): the regular Detail page, addressed by the
+            // title's catalog id, which `detail::Page` answers from the catalog store.
+            AppArg::Content(ContentArg::Catalog { hex }) => {
+                let mut page = crate::detail::DetailScreen::catalog_page(entry, *hex, H::hubs(cx));
+                if let PageMemory::Detail(spot) = &ret.memory {
+                    page.restore_memory(spot, H::metadata(cx));
+                }
+                Box::new(page)
+            }
             // the first-run Favourites screen is OWNED (§14: "retirement 5b Onboard"); the route
             // word stays the loop's while the loop still names the page
             AppArg::Onboard => Box::new(crate::onboard::OnboardScreen::first_run(
@@ -3301,6 +3658,7 @@ pub fn every_surface_arg() -> Vec<AppArg> {
         AppArg::AboutPanel,
         AppArg::PersonBio,
         AppArg::CollectionAbout,
+        AppArg::CatalogAbout,
         AppArg::UpdatePanel,
     ];
     // The player's panels are ONE screen with several kinds, and each answers a different
@@ -3322,6 +3680,7 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             | AppArg::AboutPanel
             | AppArg::PersonBio
             | AppArg::CollectionAbout
+            | AppArg::CatalogAbout
             | AppArg::UpdatePanel
             | AppArg::PlayerOverlay(_)
             | AppArg::Settings(_)
@@ -3405,7 +3764,6 @@ pub const SCREEN_SHAPES: &[&str] = &[
     crate::preferences::PICKER_SHAPE,
     crate::watchlist::page::WatchlistScreen::SHAPE,
     crate::watchlist::menu::SHAPE,
-    crate::catalog::CatalogScreen::SHAPE,
     crate::versions_panel::SHAPE,
     crate::livetv::LiveTvScreen::SHAPE,
     crate::preplay_panel::SHAPE,
@@ -3656,7 +4014,14 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // Server Setup joins the registered screen inventory. Previous pin: 0x4987_1f2b_9eb5_3126.
 // Store Paywall & Distribution (M1.1): add `AppArg::Extension(u32)` (`ARG_SHAPE`) and `"Extension{kind:u32}"` (`SCREEN_SHAPES`).
 // In-app update fallback sheet (#1607): add `AppArg::UpdatePanel` (`ARG_SHAPE`) and `account_menu::update_panel::SHAPE` (`SCREEN_SHAPES`).
-const SCREEN_SHAPES_PIN: u64 = 0x757e_b193_3f46_c117;
+// Previous pin: 0x7170_e872_96a3_c48a.
+// Unified Detail for a title no server holds (discussion #1659): `ContentArg::Catalog` mounts the regular
+// `DetailScreen` (`catalog_page`), so `CatalogScreen::SHAPE` leaves `SCREEN_SHAPES`; `ARG_SHAPE` is unchanged.
+// Previous pin: 0x93aa_44dc_567d_ab42. Re-record incompatible replay anchors.
+// A catalog title's About sheet (#1952 review): add `AppArg::CatalogAbout` (`ARG_SHAPE`), the About panel over
+// the catalog store's record, since `AboutPanel` reads `metadata::current()`, another title's under that page.
+// Previous pin: 0x31be_2252_de31_3b7b. Re-record incompatible replay anchors.
+const SCREEN_SHAPES_PIN: u64 = 0x004a_28f2_acce_daff;
 
 #[cfg(test)]
 mod arg_tests {
@@ -3801,6 +4166,19 @@ mod arg_tests {
         assert!(!by_rk("", 0).same_item(&by_rk("", 0)), "zero is not a tag identity");
         assert!(!by_rk("50077", 0).same_item(&by_rk("", 50077)),
             "a ratingKey is never compared to a numeric tag id");
+    }
+
+    #[test]
+    fn the_catalog_synopsis_sheet_is_its_own_alert_surface() {
+        let (style, arg) = ContentPanel::CatalogAbout
+            .surface(plx_machine::machine::InstanceId(1), None)
+            .expect("a catalog page has no server item subject and still offers its synopsis");
+        assert!(matches!(style, plx_ui::containers::modal::Style::Alert));
+        assert!(matches!(arg, AppArg::CatalogAbout));
+        for (name, other) in [("About", AppArg::AboutPanel), ("Collection summary", AppArg::CollectionAbout)] {
+            assert_ne!(arg.id(), other.id(), "the catalog sheet is not the {name} surface");
+            assert_ne!(arg.hash(), other.hash(), "{name}");
+        }
     }
 
     #[test]
@@ -4041,6 +4419,7 @@ mod a11y_coverage_tests {
             AppArg::AboutPanel => Covered("AboutPanel", crate::about_panel::tests::about_panel_conforms),
             AppArg::PersonBio => Covered("PersonBio", crate::person_bio::tests::person_bio_conforms),
             AppArg::CollectionAbout => Covered("CollectionAbout", crate::about_panel::tests::collection_about_conforms),
+            AppArg::CatalogAbout => Covered("CatalogAbout", crate::about_panel::tests::catalog_about_conforms),
             AppArg::UpdatePanel => Covered("UpdatePanel", crate::account_menu::update_panel::tests::update_panel_conforms),
             AppArg::Login => Covered("Login", crate::login::tests::login_conforms),
             AppArg::ServerSetup => Covered(
@@ -4062,7 +4441,7 @@ mod a11y_coverage_tests {
                 ContentArg::Person { .. } => Covered("Content::Person", crate::person::cards_harness::person_conforms),
                 ContentArg::Filmography { .. } => Covered("Content::Filmography", crate::filmography::tests::filmography_conforms),
                 ContentArg::Collection(_) => Covered("Content::Collection", crate::collection::cards_harness::collection_conforms),
-                ContentArg::Catalog { .. } => Covered("Content::Catalog", crate::catalog::tests::catalog_conforms),
+                ContentArg::Catalog { .. } => Covered("Content::Catalog", crate::detail::catalog_page_conforms),
             },
             AppArg::Settings(page) => match page {
                 SettingsPage::Root => Covered("Settings::Root", || surface(SettingsPage::Root)),
@@ -4194,6 +4573,11 @@ mod a11y_coverage_tests {
     /// why they are the same screen. A pair that is not in this list and shares a namespace is two screens
     /// whose ids would meet.
     const ONE_SCREEN_TWO_MOUNTINGS: &[(&str, &[&str], &str)] = &[(
+        "detail",
+        &["Content::Detail", "Content::Catalog"],
+        "one `DetailScreen`: `ContentArg::Catalog { hex }` mounts it as the page of a title no server holds \
+         (`DetailScreen::catalog_page`, discussion #1659); its ids are the same elements",
+    ), (
         "onboard",
         &["Onboard", "Settings::Favourites", "Settings::LibraryFavourites"],
         "one `OnboardScreen`, mounted by the first run, by the Settings editor and by the Library's editor \
@@ -4210,9 +4594,10 @@ mod a11y_coverage_tests {
          at `SettingsPage::ConsentStage`, and the Settings family pushes the same page for the same stage",
     ), (
         "about",
-        &["AboutPanel", "CollectionAbout"],
-        "one `AboutPanelScreen`: the registry mounts it over the item (`AboutPanelScreen::new`) and over the \
-         collection (`AboutPanelScreen::collection`); it declares no group, so it answers no id at all",
+        &["AboutPanel", "CollectionAbout", "CatalogAbout"],
+        "one `AboutPanelScreen`: the registry mounts it over the item (`AboutPanelScreen::new`), over the \
+         collection (`AboutPanelScreen::collection`) and over a catalog title (`AboutPanelScreen::catalog`); \
+         it declares no group, so it answers no id at all",
     )];
 
     /// **No two DIFFERENT screens answer one namespace** (plan D2): the namespace is the `<ns>` of every id
@@ -4312,6 +4697,66 @@ mod a11y_coverage_tests {
             "ALPHABET.json's accessibility-id pattern must list exactly the namespaces the screens answer (plus nav): \
              add {missing:?}, drop {stale:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod home_tab_tests {
+    use super::HomeTab;
+    use plx_data::browse::TAB_KINDS;
+    use plx_ui::dispatch::STRIP_BASE;
+    use plx_ui::widgets::{TAB_KEYS, TAB_KEY_CHIP, TAB_KEY_ROOM};
+
+    /// **The destination <-> key map, golden.** Six pages used to carry their own copy of it; this
+    /// is the one, and its values are the keys the recordings carry.
+    #[test]
+    fn the_destination_key_map_is_the_one_every_page_used_to_copy() {
+        let golden = [
+            (HomeTab::Home, STRIP_BASE),
+            (HomeTab::Movies, STRIP_BASE + 1),
+            (HomeTab::Shows, STRIP_BASE + 2),
+            (HomeTab::Videos, STRIP_BASE + 8),
+            (HomeTab::Search, STRIP_BASE + 3),
+            (HomeTab::Watchlist, STRIP_BASE + 5),
+            (HomeTab::LiveTv, STRIP_BASE + 6),
+        ];
+        for (tab, key) in golden {
+            assert_eq!(tab.strip_key(), key, "{tab:?}");
+            assert_eq!(HomeTab::from_strip_key(key), Some(tab), "{tab:?}");
+        }
+        assert_eq!(HomeTab::from_strip_key(TAB_KEY_CHIP), None, "the chip is not a destination");
+        assert_eq!(HomeTab::from_strip_key(TAB_KEY_ROOM), None, "the room button is not a destination");
+        assert_eq!(HomeTab::from_strip_key(STRIP_BASE + 99), None);
+        assert_eq!(HomeTab::from_strip_key(0), None);
+    }
+
+    /// `ALL` lists every variant once, and every strip key except the chip and Watch Party room
+    /// button belongs to exactly one destination.
+    #[test]
+    fn every_destination_is_listed_and_every_strip_key_but_chip_and_room_has_one() {
+        for (at, tab) in HomeTab::ALL.into_iter().enumerate() {
+            assert_eq!(tab.ordinal(), at, "{tab:?} sits at its ordinal in ALL");
+        }
+        let owned: Vec<u32> = HomeTab::ALL.iter().map(|tab| tab.strip_key()).collect();
+        for key in TAB_KEYS {
+            let want = if *key == TAB_KEY_CHIP || *key == TAB_KEY_ROOM { 0 } else { 1 };
+            assert_eq!(owned.iter().filter(|k| *k == key).count(), want, "{key:#x}");
+        }
+    }
+
+    /// A library type has a pill, and the pill names its type back.
+    #[test]
+    fn every_library_type_has_a_pill_that_names_it_back() {
+        for kind in TAB_KINDS {
+            let tab = HomeTab::of_kind(kind);
+            assert!(HomeTab::ALL.contains(&tab), "{kind:?}");
+            assert_eq!(tab.section(), Some(kind), "{kind:?}");
+        }
+        for tab in HomeTab::ALL {
+            if let Some(kind) = tab.section() {
+                assert_eq!(HomeTab::of_kind(kind), tab);
+            }
+        }
     }
 }
 

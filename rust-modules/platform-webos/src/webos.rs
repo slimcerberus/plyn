@@ -146,6 +146,15 @@ const PLEX_PLATFORM: &str = "webOS";
 /// been shown.
 const PLEX_PLATFORM_VERSION_UNKNOWN: &str = "4.5";
 
+/// `X-Plex-Device` (and fallback `X-Plex-Model`) on LG webOS televisions.
+const PLEX_DEVICE: &str = "LG webOS TV";
+
+/// `X-Plex-Device-Vendor` on LG webOS televisions.
+const PLEX_VENDOR: &str = "LG";
+
+/// Fallback hardware label in `X-Plex-Device-Name` when nyx's model name is unavailable.
+const PLEX_DEVICE_FALLBACK_LABEL: &str = "LG TV";
+
 /// PURE: the platform webOS publishes to `tv::device` for a firmware `release`: the real release,
 /// or [`PLEX_PLATFORM_VERSION_UNKNOWN`] when the set did not name one. The values `plex::identity`
 /// reported before the platform published them, byte for byte.
@@ -153,6 +162,9 @@ fn plex_platform(release: &str) -> Platform {
     Platform {
         name: PLEX_PLATFORM,
         version: if release.is_empty() { PLEX_PLATFORM_VERSION_UNKNOWN.to_string() } else { release.to_string() },
+        device: PLEX_DEVICE,
+        vendor: PLEX_VENDOR,
+        device_fallback_label: PLEX_DEVICE_FALLBACK_LABEL,
     }
 }
 
@@ -481,12 +493,12 @@ pub fn go_home() {
     if !plx_base::task::spawn_small("platform home", move || {
         #[cfg(feature = "devtriggers")]
         if probe { ls2_probe(); }
-        else if !launch_home() {
+        else if !launch_home_step(sam_only) {
             if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
             else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
         }
         #[cfg(not(feature = "devtriggers"))]
-        if !launch_home() {
+        if !launch_home_step(sam_only) {
             if sam_only { plx_base::eventlog::log("gohome: no fallback — the trigger forced SAM only"); }
             else { HOME_MINIMIZE.store(true, std::sync::atomic::Ordering::Release); }
         }
@@ -512,6 +524,37 @@ pub fn poll_home() {
 /// rather than assumed: a wrong id comes back `returnValue: false` and falls through to the
 /// minimize leg instead of leaving the user on a screen whose BACK did nothing.
 const HOME_APP_ID: &str = "com.webos.app.home";
+
+#[cfg(any(test, not(feature = "hosted-entry")))]
+fn launch_home_with(
+    sam_only: bool,
+    launch_default: impl FnOnce() -> bool,
+    launch_stock: impl FnOnce() -> bool,
+) -> bool {
+    if sam_only {
+        launch_stock()
+    } else {
+        launch_default() || launch_stock()
+    }
+}
+
+#[cfg(not(feature = "hosted-entry"))]
+fn launch_home_step(sam_only: bool) -> bool {
+    launch_home_with(sam_only, launch_default_app, launch_home)
+}
+
+#[cfg(feature = "hosted-entry")]
+fn launch_home_step(_sam_only: bool) -> bool {
+    launch_home()
+}
+
+#[cfg(all(test, not(feature = "hosted-entry")))]
+fn launch_default_app() -> bool {
+    plx_base::eventlog::log(
+        "gohome: no LS2 bus off-device — the root press would call launchDefaultApp(idleApp) on a television",
+    );
+    true
+}
 
 #[cfg(test)]
 fn launch_home() -> bool {
@@ -613,7 +656,7 @@ pub fn system_locale() -> plx_os::tv::LocaleReply {
 
 /// What the settings service says about the active sound output; `tv::sound` owns the parse and the
 /// log line. The caller is the player's Load thread (never the frame thread), once per PCM Load, only on
-/// a stack whose lead follows the output (`liblxa`, `audiosink_new`; see `plx_play_feed::pcm_lead::pcm_lead_plan`);
+/// a stack whose lead follows the output (`liblxa`, `audiosink_new`; see `plx_feed_starfish::pcm_lead::pcm_lead_plan`);
 /// other stacks never ask. The Load waits for it.
 ///
 /// **What 300 ms bounds, and what it does not.** It bounds the call: a healthy round trip is tens of
@@ -688,11 +731,27 @@ pub fn sound_output() -> plx_os::tv::sound::Reply {
     plx_os::tv::sound::Reply::NoPlatform
 }
 
+/// Non-Store builds only (`#[cfg(not(feature = "hosted-entry"))]`): `launchDefaultApp` is not a
+/// public/documented `applicationManager` API, so `STORE=1` compiles it out completely.
+#[cfg(all(not(test), not(feature = "hosted-entry")))]
+fn launch_default_app() -> bool {
+    sam_call(
+        "launchDefaultApp",
+        "luna://com.webos.applicationManager/launchDefaultApp",
+        r#"{"category":"idleApp"}"#,
+    )
+}
+
 #[cfg(not(test))]
 fn launch_home() -> bool {
     let payload = format!("{{\"id\":\"{HOME_APP_ID}\"}}");
+    sam_call("SAM", "luna://com.webos.applicationManager/launch", &payload)
+}
+
+#[cfg(not(test))]
+fn sam_call(label: &str, uri: &str, payload: &str) -> bool {
     let started = std::time::Instant::now();
-    let outcome = ls2::call_once("luna://com.webos.applicationManager/launch", &payload);
+    let outcome = ls2::call_once(uri, payload);
     let ms = started.elapsed().as_millis();
     match outcome {
         // The whole reply, not a parse: it is one short platform-authored line, it names the
@@ -703,7 +762,7 @@ fn launch_home() -> bool {
             let ok =
                 reply.contains("\"returnValue\":true") || reply.contains("\"returnValue\": true");
             let verdict = if ok { "accepted" } else { "rejected" };
-            plx_base::eventlog::log(&format!("gohome: SAM {verdict} in {ms}ms → {reply}"));
+            plx_base::eventlog::log(&format!("gohome: {label} {verdict} in {ms}ms → {reply}"));
             ok
         }
         // **Four different failures used to arrive as one sentence**, which is exactly the kind of
@@ -711,7 +770,7 @@ fn launch_home() -> bool {
         // refused this app a registration, the call was never submitted, or the reply really did
         // time out. They are three different bugs and only one of them is about SAM.
         Err(ls2::Fail::Setup { stage, detail, .. }) if detail.is_empty() => {
-            plx_base::eventlog::log(&format!("gohome: LS2 setup failed stage={stage} after {ms}ms"));
+            plx_base::eventlog::log(&format!("gohome: {label} LS2 setup failed stage={stage} after {ms}ms"));
             false
         }
         // The hub's own words, when it gave any. The register refusal that shipped with this
@@ -719,12 +778,12 @@ fn launch_home() -> bool {
         // which nobody reading the app's evidence knew to open.
         Err(ls2::Fail::Setup { stage, detail, .. }) => {
             plx_base::eventlog::log(&format!(
-                "gohome: LS2 setup failed stage={stage} after {ms}ms — {detail}"
+                "gohome: {label} LS2 setup failed stage={stage} after {ms}ms — {detail}"
             ));
             false
         }
         Err(ls2::Fail::Timeout) => {
-            plx_base::eventlog::log(&format!("gohome: SAM timed out in {ms}ms"));
+            plx_base::eventlog::log(&format!("gohome: {label} timed out in {ms}ms"));
             false
         }
     }
@@ -763,14 +822,16 @@ pub fn bind_window(win: *mut std::os::raw::c_void) {
 #[cfg(test)]
 pub fn bind_window(_win: *mut std::os::raw::c_void) {}
 
-/// The URI media pipe the port installs (`tv::LegacyWebosMedia::uri_media`): the explicitly enabled bus
+/// The URI media pipe the port installs: the explicitly enabled bus
 /// worker on the television, or `NoUriMedia` in a feature-off build or a test.
 /// This does not select the URI playback route.
 #[cfg(all(feature = "uri-transport", not(test)))]
-pub const URI_MEDIA: &dyn plx_os::tv::uri::UriMedia = &ls2::uri::Transport;
+#[cfg_attr(not(feature = "play-uri"), allow(dead_code))]
+pub const URI_MEDIA: &dyn plx_acb::uri::UriMedia = &ls2::uri::Transport;
 
 #[cfg(not(all(feature = "uri-transport", not(test))))]
-pub const URI_MEDIA: &dyn plx_os::tv::uri::UriMedia = &plx_os::tv::uri::NoUriMedia;
+#[cfg_attr(not(feature = "play-uri"), allow(dead_code))]
+pub const URI_MEDIA: &dyn plx_acb::uri::UriMedia = &plx_acb::uri::NoUriMedia;
 
 /// One LS2 request/reply, on the calling thread.
 ///
@@ -1551,8 +1612,26 @@ mod tests {
     /// one and the old literal when it did not.
     #[test]
     fn the_published_platform_is_the_webos_the_headers_always_named() {
-        assert_eq!(plex_platform("6.5.2"), Platform { name: "webOS", version: "6.5.2".into() });
-        assert_eq!(plex_platform(""), Platform { name: "webOS", version: "4.5".into() });
+        assert_eq!(
+            plex_platform("6.5.2"),
+            Platform {
+                name: "webOS",
+                version: "6.5.2".into(),
+                device: "LG webOS TV",
+                vendor: "LG",
+                device_fallback_label: "LG TV",
+            }
+        );
+        assert_eq!(
+            plex_platform(""),
+            Platform {
+                name: "webOS",
+                version: "4.5".into(),
+                device: "LG webOS TV",
+                vendor: "LG",
+                device_fallback_label: "LG TV",
+            }
+        );
     }
 
     /// webOS's three answers on the neutral verdict, one per old one: a readable `/dev/rtkmem` on
@@ -1607,5 +1686,29 @@ mod tests {
         assert!(should_destroy_exported_window(CrashPhase::Running));
         assert!(!should_destroy_exported_window(CrashPhase::Shutdown));
         assert!(!should_destroy_exported_window(CrashPhase::Exiting));
+    }
+
+    #[test]
+    fn launch_home_tries_default_app_then_stock_home_unless_sam_only() {
+        let run = |sam_only: bool, default_ok: bool, stock_ok: bool| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let ok = launch_home_with(
+                sam_only,
+                || {
+                    calls.borrow_mut().push("default");
+                    default_ok
+                },
+                || {
+                    calls.borrow_mut().push("stock");
+                    stock_ok
+                },
+            );
+            (ok, calls.into_inner())
+        };
+        assert_eq!(run(false, true, true), (true, vec!["default"]));
+        assert_eq!(run(false, false, true), (true, vec!["default", "stock"]));
+        assert_eq!(run(false, false, false), (false, vec!["default", "stock"]));
+        assert_eq!(run(true, true, true), (true, vec!["stock"]));
+        assert_eq!(run(true, true, false), (false, vec!["stock"]));
     }
 }

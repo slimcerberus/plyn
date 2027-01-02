@@ -41,6 +41,8 @@ on:
       - 'src/svg.c'
       # The subtitle renderer the package carries (`tizen-libass`): its recipe, its facade sources and the fonts staged beside it.
       - 'ci/build-libass.sh'
+      - 'ci/build-ffmpeg.sh'
+      - 'ci/ffabi-assert.c'
       - 'ci/host-toolchain-id.sh'
       - 'ci/build-libass.py'
       - 'ci/stage-link-evidence.py'
@@ -124,30 +126,47 @@ jobs:
           path: vendor/libass-prefix-host
           key: host-libass-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('ci/build-libass.sh', 'ci/build-libass.py', 'ci/dependencies.json', 'ci/deps.py', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py', 'ci/patches/libass-0001-grow-font-faces.patch', 'src/ass.c', 'src/ass_text.c', 'src/ass_fonts.c', 'src/ass_internal.h', 'src/ass_composite.h', 'include/ass.h') }}
 
+      - name: Cache the bundled Tizen FFmpeg prefix
+        # ci/build-ffmpeg.sh writes `.plx-tizen-key` inside the prefix covering the version, sha256, flags, scripts, and toolchain,
+        # so a cache hit skips configure/compile/install and stages directly into tizen/out/x86_64.
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vendor/ffmpeg-prefix-tizen-x86_64
+          key: tizen-ffmpeg-x86_64-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.id }}-${{ hashFiles('ci/build-ffmpeg.sh', 'ci/dependencies.json', 'ci/deps.py', 'ci/arm-cc.py', 'ci/check-link-evidence.py', 'ci/stage-link-evidence.py') }}
+
       - name: The configuration
         run: make PLATFORM=tizen print-tizen-config
 
       - name: The header and the .NET host agree on the exports
         run: make PLATFORM=tizen tizen-abi
 
-      - name: Build the library (static SDL2 + SDL2_ttf, the platform staticlib, the link) and the subtitle renderer
+      - name: Build the library (static SDL2 + SDL2_ttf, the platform staticlib, the link), the subtitle renderer, and FFmpeg
         run: make PLATFORM=tizen tizen-so
 
-      - name: Verify the library and the renderer (DT_NEEDED allowlists, undefined symbols, exports, glibc ceiling)
+      - name: Verify the library, the renderer, and FFmpeg (DT_NEEDED allowlists, undefined symbols, exports, glibc ceiling)
         run: make PLATFORM=tizen tizen-verify
+
+      - name: Build and verify the URI-only fallback emulator library with TIZEN_FEED=0
+        run: make PLATFORM=tizen TIZEN_FEED=0 print-tizen-config tizen-so tizen-verify
 
       - name: The platform crate's own host tests with the Tizen feature
         # The pattern followed is `ci.yml`'s host unit job: `cargo test --lib -p <crates>` from rust-modules, on the pinned toolchain. That job
         # already runs `plx_platform_tizen` with its DEFAULT features, where the crate's library is empty; this pass adds the crate's own tests
         # (`#[cfg(feature = "tizen")]`), which no other job compiles. It is a separate cargo invocation from the staticlib build above: that is
         # `cargo rustc --crate-type staticlib` into target-tizen, this is an ordinary test build into target/.
-        run: cd rust-modules && cargo "+$RUST_TOOLCHAIN" test --lib -p plx_platform_tizen --features tizen
+        run: cd rust-modules && CARGO_INCREMENTAL=0 cargo "+$RUST_TOOLCHAIN" test --lib -p plx_platform_tizen --features tizen
 
       - name: The platform crate's host tests with the Tizen URI driver
         # The `uri` feature (W10 part B: `player/`, the driver, the qualifier and the composition) adds code and tests the pass above does not
         # compile, and the shipped library is built WITH it (`TIZEN_URI` defaults to 1), so its host tests run here too. The pass above stays as it is: it
         # is the build without the driver, which `TIZEN_URI=0` still makes.
-        run: cd rust-modules && cargo "+$RUST_TOOLCHAIN" test --lib -p plx_platform_tizen --features tizen,uri
+        run: cd rust-modules && CARGO_INCREMENTAL=0 cargo "+$RUST_TOOLCHAIN" test --lib -p plx_platform_tizen --features tizen,uri
+
+      - name: The platform crate's own host tests with Tizen Feed only (no uri, no play-uri)
+        run: cd rust-modules && CARGO_INCREMENTAL=0 cargo "+$RUST_TOOLCHAIN" test --lib -p plx_platform_tizen --no-default-features --features tizen,play-feed
+
+      - name: The platform crate's own host tests with Tizen Feed enabled (no play-uri)
+        run: cd rust-modules && CARGO_INCREMENTAL=0 cargo "+$RUST_TOOLCHAIN" test --lib -p plx_platform_tizen --no-default-features --features tizen,uri,play-feed
 
   tizen-armv7:
     name: Samsung ARMv7 package

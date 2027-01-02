@@ -262,11 +262,11 @@ struct HlsAutomaticOwner {
     user_sequence: u64,
 }
 
-// The HLS pause handshake's outcome enums and the feed `Stage` are contract vocabulary
+// The HLS pause handshake's outcome enums and the feed `SinkPhase` are contract vocabulary
 // (`plx_playback_contract::feed`); the old paths stay for this crate's own code and for media's
 // `player::shared` glob.
 pub use plx_playback_contract::feed::{
-    HlsPauseCompletion, HlsPlayCompletion, HlsUserPause, HlsUserResume, Stage,
+    HlsPauseCompletion, HlsPlayCompletion, HlsUserPause, HlsUserResume, SinkPhase,
 };
 
 /// What reserving the native Pause for an in-place seek decided: a Pause to issue under the
@@ -277,6 +277,10 @@ pub enum HlsSeekPause {
     AlreadyHeld,
 }
 
+pub use crate::sink_mailbox::{
+    apply_events_to_shared, drain_raw_for_epoch, set_audio_rebuild_presented_hook,
+    sink_mailbox_drain_for_test, SinkMailbox,
+};
 pub use plx_playback_contract::readout::PlaybackState;
 
 pub struct Shared {
@@ -317,6 +321,13 @@ pub struct Shared {
     /// this is set (`feed_pump::stuck_seek_due`, #1436). A decision branches on this flag; none may
     /// branch on the `dg_sink_displayed_cb` census, which is the era watch's observation.
     pub(crate) sink_counter_seen: AtomicBool,
+    pub sink_mailbox: SinkMailbox,
+    pub playback_generation: AtomicU32,
+    pcm_lead_epoch: AtomicU32,
+    pcm_lead_initial_ns: AtomicI64,
+    pcm_lead_pending_start: AtomicBool,
+    fel_decision: Mutex<Option<(u32, std::sync::mpsc::Receiver<FelMode>)>>,
+    native_load_result: Mutex<Option<(u32, bool, Option<u64>)>>,
     /// **The raw pts of the first audio AU the demuxer pushed since its last open or seek**.
     /// Written by `ff::demux` BEFORE that push, so the feed thread that pops the AU
     /// sees it. The audio lane uses it to tell the real start of a late audio track (an MKV
@@ -330,6 +341,7 @@ pub struct Shared {
     /// What the demuxer read of a VP9 stream's colour (PQ tag, mastering display, light level). Set
     /// only for VP9, cleared per session; `pump` writes it into `source_info` before ACB is sent it.
     pub container_hdr: Mutex<Option<plx_playback_contract::video::ContainerHdr>>,
+    pub probed_stream_config: Mutex<Option<plx_playback_contract::packet_sink::StreamConfig>>,
 
     // main/pump (M) -> library callback thread (K)
     pub pts_shift: AtomicI64, // g_pts_shift
@@ -401,7 +413,7 @@ pub struct Shared {
     /// `sf_load` returned 0 — the pipeline REFUSED the Load payload.
     ///
     /// Without this the pump has no way to learn it: `load_thread` logged the result and dropped
-    /// it, `loadCompleted` never arrives, and `Stage::Loading` is never left — so the player sits
+    /// it, `loadCompleted` never arrives, and `SinkPhase::Opening` is never left — so the player sits
     /// on a spinner forever with no error and no timeout. A rejected payload is the most likely
     /// shape of a webOS-5-specific failure (a key the newer pipeline will not accept), which makes
     /// this exactly the case that must be visible.
@@ -448,6 +460,10 @@ pub struct Shared {
     /// The side subtitle reader owns this playback's subtitles: `ff::demux` then neither enumerates
     /// the stream's own subtitle tracks nor begins an ASS source, which the reader's would replace.
     pub side_subs_owner: AtomicBool,
+    /// The film's subtitle track (0-based) the main demuxer found INSIDE the remux and pushes itself, or -1.
+    /// Published before `side_anchor`, which the side reader waits for: a reader asked for this very
+    /// track then has nothing to read and never opens the original file.
+    pub carried_sub_ordinal: AtomicI32,
 
     // demux (D) -> main (M)
     pub file_size: AtomicI64, // g_file_size
@@ -552,9 +568,10 @@ pub struct Shared {
     // playback state machine may ever branch on one, or a diagnostic becomes load-bearing. The one
     // exception is `dg_pos_ticks`, which the Segment seek landing compares to its Play-time baseline
     // (#1313: `native_executor`'s Play, `feed_pump::stuck_seek_due`).
-    /// `Stage` as u8 — where the bind/play sequence has got to. Unlike the expensive queue
-    /// mirrors below, this scalar is always current enough for a terminal error report even when
-    /// Stats for Nerds is closed.
+    /// Canonical `PipelineClass::from_stage` / HUD diagnostic stage (`0` Loading/Opening,
+    /// `1` Playing/Priming, `2` Bound/Prepared, `3` Streaming/Presenting). Unlike the expensive
+    /// queue mirrors below, this scalar is always current enough for a terminal error report even
+    /// when Stats for Nerds is closed.
     pub dg_stage: AtomicU8,
     /// Starfish callbacks seen this session. A count of 0 with a completed Load is the pipeline
     /// never speaking to us — the sharpest single symptom there is. The TYPE of the last callback
@@ -675,6 +692,9 @@ pub struct Shared {
     /// "there is no sound": the pipeline was never asked for any.
     pub dg_load_v: AtomicU8,
     pub dg_load_a: AtomicU8,
+    /// Sample rate (Hz) of compressed audio handed to the TV's own decoder (`DemuxEffect::NativeAudioRate`);
+    /// 0 when none was reported (no audio, app-decoded PCM, speed, DTS core, or passthrough).
+    pub dg_native_audio_rate: AtomicI32,
     /// The demuxer's conditional-probe answers, in `dg_load_v` / `dg_load_a`'s own code spaces
     /// (0 = no disagreement): when the bytes it opened disagree with the Load's declared codec, it
     /// refuses the stream AND records what the file really carries, so the pump's one-shot probe
@@ -705,6 +725,52 @@ pub struct Shared {
 
 /// Native mailbox and gate used by a feed executor.
 pub type PhysicalShared = Shared;
+
+/// One Load worker chooses both the declaration and the packet format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FelMode { Convert, Preserve }
+
+impl FelMode {
+    pub fn profile(self) -> i64 {
+        match self { Self::Convert => 8, Self::Preserve => 7 }
+    }
+
+    pub fn convert_packets(self, convertible: bool) -> bool {
+        self == Self::Convert && convertible
+    }
+}
+
+pub fn await_fel(
+    decision: Option<std::sync::mpsc::Receiver<FelMode>>,
+    cancelled: impl Fn() -> bool,
+) -> Option<FelMode> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let Some(rx) = decision else { return Some(FelMode::Convert); };
+    while !cancelled() {
+        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+            Ok(mode) => return Some(mode),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    None
+}
+
+impl Shared {
+    // open() hands this receiver straight back to the caller on the same frame.
+    // The worker gets only the sender, so a late reply cannot reach another open.
+    pub fn begin_fel_decision(&self, epoch: u32) -> std::sync::mpsc::Sender<FelMode> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.fel_decision.lock().unwrap_or_else(|e| e.into_inner()) = Some((epoch, rx));
+        tx
+    }
+
+    pub fn take_fel_decision(&self, epoch: u32) -> Option<std::sync::mpsc::Receiver<FelMode>> {
+        let mut slot = self.fel_decision.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take_if(|(owner, _)| *owner == epoch).map(|(_, rx)| rx)
+    }
+}
+
 
 /// **The Feed backend's process-lifetime native mailbox and gate.** The common player's own
 /// `SHARED` (subtitles, container track names, the audio-pick reason) holds none of it.
@@ -752,6 +818,13 @@ impl Shared {
     pub const fn new() -> Self {
         Shared {
             native_session: NativeGate::new(),
+            sink_mailbox: SinkMailbox::new(),
+            playback_generation: AtomicU32::new(0),
+            pcm_lead_epoch: AtomicU32::new(0),
+            pcm_lead_initial_ns: AtomicI64::new(0),
+            pcm_lead_pending_start: AtomicBool::new(false),
+            fel_decision: Mutex::new(None),
+            native_load_result: Mutex::new(None),
             dg_stage: AtomicU8::new(0),
             dg_cb_count: AtomicU32::new(0),
             dg_pos_ticks: AtomicU32::new(0),
@@ -773,6 +846,7 @@ impl Shared {
             dg_net_rx: AtomicI64::new(0),
             side_anchor: Mutex::new(None),
             side_subs_owner: AtomicBool::new(false),
+            carried_sub_ordinal: AtomicI32::new(-1),
             dg_load_at: AtomicU32::new(0),
             dg_frame_at: AtomicU32::new(0),
             dg_vpres_ct: AtomicU32::new(0),
@@ -785,6 +859,7 @@ impl Shared {
             dg_fed_a_pts: AtomicI64::new(0),
             dg_load_v: AtomicU8::new(0),
             dg_load_a: AtomicU8::new(0),
+            dg_native_audio_rate: AtomicI32::new(0),
             probe_actual_v: AtomicU8::new(0),
             probe_actual_a: AtomicU8::new(0),
             rpu_dovi: AtomicU16::new(0),
@@ -807,6 +882,7 @@ impl Shared {
             media_id: Mutex::new(None),
             source_info: Mutex::new(None),
             container_hdr: Mutex::new(None),
+            probed_stream_config: Mutex::new(None),
             pts_shift: AtomicI64::new(0),
             disp_base: AtomicI64::new(0),
             seek_to_ns: AtomicI64::new(-1),
@@ -858,7 +934,55 @@ impl Shared {
 
     /// Open one native epoch; the feed gate owns its clock and callback admission.
     pub fn begin_native_session(&self) -> Option<u32> {
-        self.native_session.begin_native_session()
+        let ep = self.native_session.begin_native_session()?;
+        self.sink_mailbox.arm_epoch(plx_playback_contract::packet_sink::SinkEpoch(ep));
+        Some(ep)
+    }
+
+    pub fn arm_isolated_epoch(&self, epoch: u32) -> bool {
+        self.native_session.arm_isolated_epoch(epoch)
+    }
+
+    pub fn from_sink_ns_local(&self, ns: i64) -> i64 {
+        scale_ns(ns, self.applied_rate_permille.load(Ordering::Relaxed), RATE_NORMAL)
+    }
+
+    pub fn arm_pcm_lead(&self, epoch: u32, initial_ns: i64, pending: bool) {
+        self.pcm_lead_initial_ns.store(initial_ns, Ordering::Release);
+        self.pcm_lead_pending_start.store(pending, Ordering::Release);
+        self.pcm_lead_epoch.store(epoch, Ordering::Release);
+    }
+
+    pub fn take_initial_pcm_lead(&self, epoch: u32) -> (i64, bool) {
+        if self.pcm_lead_epoch.swap(0, Ordering::AcqRel) == epoch {
+            (
+                self.pcm_lead_initial_ns.load(Ordering::Acquire),
+                self.pcm_lead_pending_start.load(Ordering::Acquire),
+            )
+        } else {
+            (0, false)
+        }
+    }
+
+    pub fn record_native_load_result(&self, epoch: u32, ok: bool, elapsed_ms: Option<u64>) {
+        if epoch != 0 {
+            *self
+                .native_load_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some((epoch, ok, elapsed_ms));
+        }
+    }
+
+    pub fn take_native_load_result(&self, epoch: u32) -> Option<(bool, Option<u64>)> {
+        let mut slot = self
+            .native_load_result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.is_some_and(|(ep, _, _)| ep == epoch) {
+            slot.take().map(|(_, ok, elapsed_ms)| (ok, elapsed_ms))
+        } else {
+            None
+        }
     }
 
     /// Publish the Load-returned gate before the addressed receipt enters the inbox.
@@ -917,15 +1041,27 @@ impl Shared {
     }
 
     pub fn retire_native_session(&self, epoch: u32) -> bool {
-        self.native_session.retire_native_session(epoch)
+        let retired = self.native_session.retire_native_session(epoch);
+        if retired {
+            self.sink_mailbox.disarm();
+        }
+        retired
     }
 
     pub fn begin_native_release(&self, epoch: u32) -> bool {
-        self.native_session.begin_native_release(epoch)
+        let started = self.native_session.begin_native_release(epoch);
+        if started {
+            self.sink_mailbox.disarm();
+        }
+        started
     }
 
     pub fn abandon_native_session(&self, epoch: u32) -> bool {
-        self.native_session.abandon_native_session(epoch)
+        let abandoned = self.native_session.abandon_native_session(epoch);
+        if abandoned {
+            self.sink_mailbox.disarm();
+        }
+        abandoned
     }
 
     pub fn native_releasing(&self) -> bool {
@@ -949,6 +1085,7 @@ impl Shared {
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_force_native_idle(&self) {
         self.native_session.test_force_native_idle();
+        self.sink_mailbox.disarm();
     }
 
     pub fn native_unload_completed(&self, epoch: u32) -> bool {
@@ -956,7 +1093,12 @@ impl Shared {
     }
 
     pub fn begin_native_media_discontinuity(&self, epoch: u32) -> bool {
-        self.native_session.begin_native_media_discontinuity(epoch)
+        let entered = self.native_session.begin_native_media_discontinuity(epoch);
+        if entered {
+            self.sink_mailbox
+                .discard_queued_presentation_events(plx_playback_contract::packet_sink::SinkEpoch(epoch));
+        }
+        entered
     }
 
     #[cfg(feature = "test-support")]
@@ -1019,12 +1161,14 @@ impl Shared {
     /// taken before the plane was connected, so it is not a picture on the panel.
     pub fn forget_displayed_before_bind(&self) {
         self.sink_displayed_live.store(false, Ordering::Relaxed);
+        self.sink_mailbox.mark_bind_fence();
     }
 
     /// Has the sink counted a displayed frame since the plane bind (or since the session began,
     /// where there is no bind to wait for)?
     pub fn displayed_after_bind(&self) -> bool {
         self.sink_displayed_live.load(Ordering::Relaxed)
+            && self.sink_mailbox.post_bind_displayed_ok()
     }
 
     pub fn publish_video_raster(&self, width: i32, height: i32) {
@@ -1054,6 +1198,13 @@ impl Shared {
     pub fn rebase(&self, playpos_ns: i64, disp_base: i64) {
         self.disp_base.store(disp_base, Ordering::Relaxed);
         self.playpos_ns.store(playpos_ns, Ordering::Relaxed);
+    }
+
+    /// Convert a media-timeline timestamp (ns) to the Sink's fed timeline (`media + pts_shift - disp_base`).
+    pub fn media_to_fed(&self, media_ns: i64) -> i64 {
+        media_ns
+            .saturating_add(self.pts_shift.load(Ordering::Relaxed))
+            .saturating_sub(self.disp_base.load(Ordering::Relaxed))
     }
 
     /// The audio stream the demuxer feeds from its next container open (`FeedCommand::SelectAudio`;
@@ -1135,7 +1286,11 @@ impl Shared {
         self.dg_transport_reopen_failed.store(false, Ordering::Relaxed);
         self.dg_demux_exit.store(0, Ordering::Relaxed);
         self.hbr_carrier_epoch.store(0, Ordering::Release);
-        crate::ff::receiver_carrier::active_carrier().disarm();
+        self.pcm_lead_epoch.store(0, Ordering::Release);
+        self.pcm_lead_initial_ns.store(0, Ordering::Release);
+        self.pcm_lead_pending_start.store(false, Ordering::Release);
+        *self.native_load_result.lock().unwrap() = None;
+        self.sink_mailbox.disarm();
         self.dg_net_rx.store(0, Ordering::Relaxed);
         self.dg_load_at.store(0, Ordering::Relaxed);
         self.dg_frame_at.store(0, Ordering::Relaxed);
@@ -1149,6 +1304,7 @@ impl Shared {
         self.dg_fed_a_pts.store(0, Ordering::Relaxed);
         self.dg_load_v.store(0, Ordering::Relaxed);
         self.dg_load_a.store(0, Ordering::Relaxed);
+        self.dg_native_audio_rate.store(0, Ordering::Relaxed);
         self.probe_actual_v.store(0, Ordering::Relaxed);
         self.probe_actual_a.store(0, Ordering::Relaxed);
         self.rpu_dovi.store(0, Ordering::Relaxed);
@@ -1181,6 +1337,7 @@ impl Shared {
         *self.media_id.lock().unwrap() = None;
         *self.source_info.lock().unwrap() = None;
         *self.container_hdr.lock().unwrap() = None;
+        *self.probed_stream_config.lock().unwrap() = None;
         self.pts_shift.store(0, Ordering::Relaxed);
         self.disp_base.store(0, Ordering::Relaxed);
         self.seek_to_ns.store(-1, Ordering::Relaxed);
@@ -3373,4 +3530,19 @@ mod sink_time_tests {
         let t = 9_876_543_210_123;
         assert!((from_sink_ns(to_sink_ns(t)) - t).abs() <= 2);
     }
+}
+
+#[test]
+fn fel_wait_cancels_and_a_late_sender_cannot_reach_the_next_open() {
+    let shared = Shared::new();
+    let late = shared.begin_fel_decision(1);
+    let first = shared.take_fel_decision(1);
+    assert_eq!(await_fel(first, || true), None);
+    let next = shared.begin_fel_decision(2);
+    assert!(shared.take_fel_decision(1).is_none());
+    assert!(late.send(FelMode::Preserve).is_err());
+    next.send(FelMode::Convert).unwrap();
+    assert_eq!(await_fel(shared.take_fel_decision(2), || false), Some(FelMode::Convert));
+    drop(shared.begin_fel_decision(3));
+    assert_eq!(await_fel(shared.take_fel_decision(3), || false), None);
 }

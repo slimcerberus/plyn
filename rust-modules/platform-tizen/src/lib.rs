@@ -37,6 +37,7 @@
 mod devboot;
 mod ecore;
 mod egl;
+mod espp;
 mod esprobe;
 mod exports;
 mod host_abi;
@@ -47,7 +48,7 @@ mod keys;
 mod launch;
 mod layout;
 mod log_udp;
-#[cfg(feature = "uri")]
+#[cfg(any(feature = "uri", feature = "play-feed"))]
 mod player;
 mod surface;
 
@@ -58,7 +59,10 @@ pub use host_abi::{PlxHostApi, PlxHostCue, PlxHostEvent};
 
 use plx_os::tv::authority::Authority;
 use plx_os::tv::secure::StoreMode;
-use plx_os::tv::{IdentityHooks, Libraries, LegacyWebosMedia, SecureHooks, Services, StorageHooks, SystemHooks};
+use plx_os::tv::{
+    CapsSource, IdentityHooks, Libraries, SecureHooks, Services, SoundHooks, StorageHooks,
+    SystemHooks,
+};
 use plxnative_modules::host::{self, Platform};
 
 /// The process's one hosted run: the host's callbacks, the input queue, the stop gate. The four exports and
@@ -80,13 +84,13 @@ pub(crate) static HOSTED: hosted::Hosted = hosted::Hosted::new();
 /// - `libraries`: the names the shared tables open, measured on the emulator (E12/E13): `libcurl.so.4` and
 ///   `libEGL.so.1`. This crate's own Ecore and EGL tables are literals in their own modules instead: they
 ///   load on the host thread BEFORE the install publishes this group, so they cannot be read from it.
-/// - `legacy_webos_media`: none: Starfish and ACB are webOS's.
 static SERVICES: Services = Services {
     identity: IdentityHooks {
         probe_device: identity::probe_device,
         start_capability_probe: IdentityHooks::NONE.start_capability_probe,
         repair_native_video: IdentityHooks::NONE.repair_native_video,
         packet_probe: Some(esprobe::command),
+        caps_source: CapsSource::Computed { build: identity::tizen_caps, measured: true },
         device_files: IdentityHooks::NONE.device_files,
         system_locale: identity::system_locale,
         sound_output: IdentityHooks::NONE.sound_output,
@@ -103,19 +107,30 @@ static SERVICES: Services = Services {
     layout: layout::LAYOUT,
     libraries: Libraries { curl: &["libcurl.so.4"], egl: &["libEGL.so.1"] },
     crash_capture: plx_os::tv::crash_capture::Hooks::NONE,
-    legacy_webos_media: LegacyWebosMedia::NONE,
+    sound: SoundHooks::NONE,
 };
 
 static SHELL: surface::TizenShell = surface::TizenShell { hosted: &HOSTED };
 
 static PROBE: surface::NoProbe = surface::NoProbe;
 
-/// What the platform composes for playback. With the `uri` feature: the Tizen URI driver over the host's native
-/// player ([`player::MEDIA`]). Without it: `host::NO_MEDIA`, no driver and no resolver.
-#[cfg(feature = "uri")]
+#[cfg(not(any(feature = "uri", feature = "play-feed")))]
+fn no_early_init(_mt: &host::MainThread) {}
+
+#[cfg(not(any(feature = "uri", feature = "play-feed")))]
+fn compose_none(_adapter: &mut plx_media::player::adapter::PlayerAdapter, _controlled: bool) -> host::Composition {
+    host::Composition::default()
+}
+
+/// What the platform composes for playback: Tizen URI driver and/or ES+ Feed sink over the host's
+/// native player ([`player::MEDIA`]), or neither when both playback features are off.
+#[cfg(any(feature = "uri", feature = "play-feed"))]
 const MEDIA: host::MediaBoot = player::MEDIA;
-#[cfg(not(feature = "uri"))]
-const MEDIA: host::MediaBoot = host::NO_MEDIA;
+#[cfg(not(any(feature = "uri", feature = "play-feed")))]
+const MEDIA: host::MediaBoot = host::MediaBoot {
+    early_init: no_early_init,
+    compose: compose_none,
+};
 
 /// The Tizen platform: what [`exports`]' loop thread hands `host::run`.
 pub(crate) static PLATFORM: Platform = Platform::new(&SERVICES, &SHELL, &PROBE, MEDIA);
@@ -124,17 +139,19 @@ pub(crate) static PLATFORM: Platform = Platform::new(&SERVICES, &SHELL, &PROBE, 
 mod tests {
     use super::*;
 
-    /// **The table says what the module note says.** Nothing is persisted (`MemoryOnly`), the records are
-    /// files, and the legacy webOS playback pieces are the refusing ones.
+    /// **The table says what the module note says.** Nothing is persisted (`MemoryOnly`) and the
+    /// records are files.
     #[test]
     fn the_table_states_a_memory_only_files_platform_with_no_playback() {
         assert_eq!(SERVICES.secure.mode, StoreMode::MemoryOnly);
         assert_eq!(SERVICES.storage.authority, Authority::Files);
         assert!(SERVICES.identity.repair_native_video.is_none());
         assert!(SERVICES.identity.packet_probe.is_some(), "Settings > Diagnostics offers the packet-player probe");
+        assert!(matches!(
+            SERVICES.identity.caps_source,
+            CapsSource::Computed { build, measured: true } if build() == identity::tizen_caps()
+        ));
         assert!(matches!((SERVICES.identity.sound_output)(), plx_os::tv::sound::Reply::NoPlatform));
-        assert_eq!(SERVICES.legacy_webos_media.display_sink.window_mode(), plx_os::tv::sink::VP_NONE);
-        assert!(!SERVICES.legacy_webos_media.sink.feed_abi_is_cow(), "the refusing sink, not a native one");
     }
 
     /// **The shared-table names and the install fallback.** The emulator's `libcurl.so.4` and `libEGL.so.1`
@@ -181,6 +198,21 @@ mod tests {
             .map(|(rel, _)| rel)
             .collect();
         assert!(hits.is_empty(), "SDL is named in the Tizen platform: {hits:?}");
+    }
+
+    #[cfg(not(any(feature = "uri", feature = "play-feed")))]
+    #[test]
+    fn the_no_playback_boot_composes_nothing_and_early_init_is_quiet() {
+        let log = plx_base::eventlog::with_private_log(|| {
+            let mt = unsafe { host::MainThread::assume() };
+            (MEDIA.early_init)(&mt);
+            let mut adapter = plx_media::player::adapter::PlayerAdapter::new(mt);
+            let composed = (MEDIA.compose)(&mut adapter, false);
+            assert!(composed.resolver.is_none());
+            assert_eq!(adapter.composed_backends(), plx_playback_contract::BackendSet::NONE);
+            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default()
+        });
+        assert!(!log.contains("ff: "), "early_init does not start FFmpeg: {log}");
     }
 
     /// **The application is reached through `host` and nothing else** (Decision 3's amendment): every path

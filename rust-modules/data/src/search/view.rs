@@ -1,14 +1,21 @@
 //! Retained Search publication. Capturing a frame clones handles, not queries or result items.
 use super::{Arc, Shelf, State};
+use super::catalog::CatalogShelf;
 
 #[derive(Clone)]
 pub struct SearchSnapshot {
     query: Option<Arc<str>>,
     shelves: Option<Arc<Vec<Shelf>>>,
+    /// The catalog lane's shelf (`search/catalog.rs`), shared with the store like `shelves`.
+    catalog: Option<Arc<CatalogShelf>>,
     state: State,
     query_gen: u32,
     recents: super::recents::RecentsSnapshot,
     scope: super::scope::SourceScopeSnapshot,
+    /// Does this publication's query also ask Plex's catalog? True when the profile on screen has
+    /// a plex.tv account the catalog lane asks as (`SearchInput::account`), whether or not its
+    /// shelf has landed: what the scope line names beside the servers ("Searching … and Plex").
+    catalog_searched: bool,
 }
 
 impl Default for SearchSnapshot {
@@ -16,10 +23,12 @@ impl Default for SearchSnapshot {
         Self {
             query: None,
             shelves: None,
+            catalog: None,
             state: State::Idle,
             query_gen: 0,
             recents: Default::default(),
             scope: Default::default(),
+            catalog_searched: false,
         }
     }
 }
@@ -30,12 +39,14 @@ impl SearchSnapshot {
     pub fn from_parts(
         query: Option<Arc<str>>,
         shelves: Option<Arc<Vec<Shelf>>>,
+        catalog: Option<Arc<CatalogShelf>>,
         state: State,
         query_gen: u32,
         recents: super::recents::RecentsSnapshot,
         scope: super::scope::SourceScopeSnapshot,
+        catalog_searched: bool,
     ) -> Self {
-        Self { query, shelves, state, query_gen, recents, scope }
+        Self { query, shelves, catalog, state, query_gen, recents, scope, catalog_searched }
     }
 
     pub fn view(&self) -> SearchView<'_> { SearchView(self) }
@@ -53,8 +64,10 @@ impl SearchSnapshot {
         }
         self.state == other.state && self.query_gen == other.query_gen
             && same(&self.query, &other.query) && same(&self.shelves, &other.shelves)
+            && same(&self.catalog, &other.catalog)
             && self.recents.same_publication(&other.recents)
             && self.scope.same_publication(&other.scope)
+            && self.catalog_searched == other.catalog_searched
     }
 }
 
@@ -69,15 +82,34 @@ impl<'a> SearchView<'a> {
         self.0.shelves.as_deref().map(Vec::as_slice).unwrap_or(&[])
     }
     pub fn state(self) -> State { self.0.state }
+    /// The catalog lane's shelf for this publication's query, once it landed: the Search screen's
+    /// last row ([`super::Kind::Catalog`]).
+    pub fn catalog(self) -> Option<&'a CatalogShelf> { self.0.catalog.as_deref() }
     pub fn query_gen(self) -> u32 { self.0.query_gen }
     pub fn recents(self) -> &'a super::recents::RecentsSnapshot { &self.0.recents }
     pub fn scope(self) -> &'a super::scope::SourceScopeSnapshot { &self.0.scope }
+    /// Does this query also ask Plex's catalog ([`SearchSnapshot`]'s `catalog_searched`)?
+    pub fn catalog_searched(self) -> bool { self.0.catalog_searched }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::search::{Item, Kind, SearchAdapter, SearchState};
+
+    /// **The publication says whether the catalog is searched**, from the input it is taken with:
+    /// a profile with a plex.tv account asks it, one without does not, and the flag is part of the
+    /// publication's identity so the scope line is rebuilt when it changes.
+    #[test]
+    fn the_publication_says_whether_the_catalog_is_searched() {
+        let _serial = plx_base::testlock::serial();
+        let state = SearchState::default();
+        let without = state.snapshot();
+        let with = state.snapshot_with_account_for_test();
+        assert!(!without.view().catalog_searched(), "no account: only the servers are searched");
+        assert!(with.view().catalog_searched(), "an account: the catalog is searched too");
+        assert!(!without.same_publication(&with), "the flag is part of the publication");
+    }
 
     /// A standalone owned Search fixture — the whole point being that a second one built beside it
     /// shares nothing: no query, no shelves, no landing, no notice.

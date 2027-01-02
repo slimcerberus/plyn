@@ -370,6 +370,11 @@ pub struct BrowseSection {
     /// QUERY: with an unwatched filter on, that number describes what you are looking at and would
     /// misdescribe the library in a list whose whole job is naming libraries.
     pub count: i64,
+    /// True after [`BrowseState::listings_changed`] notifies that items were added or removed on
+    /// this section's server, until a fresh pure count lands (from discovery or an unfiltered
+    /// non-collection primary listing). Keeps [`view::DirectoryView::section_item_count`] from
+    /// serving a pre-scan denominator while leaving the Sources row's display line intact.
+    pub(super) count_stale: bool,
     /// **Is this library a FAVOURITE?** The user's one control — *Favorite libraries* in the words
     /// they read, `pinned` in the identifiers, which were deliberately not renamed with it (the
     /// persisted `home_pins` key is a ROLLBACK hazard, not an upgrade one).
@@ -415,7 +420,7 @@ impl LibraryType {
     /// The TYPE menu's rows for a section of `kind`, in menu order.
     pub fn offered(kind: SecKind) -> &'static [LibraryType] {
         match kind {
-            SecKind::Movie => &[Self::Primary, Self::Collections],
+            SecKind::Movie | SecKind::Video => &[Self::Primary, Self::Collections],
             SecKind::Show => &[Self::Primary, Self::Seasons, Self::Episodes, Self::Collections],
         }
     }
@@ -425,7 +430,7 @@ impl LibraryType {
     }
 
     /// `n` of what this listing holds, in the same words every other count of it wears: "185
-    /// films", "40 shows", "6 seasons", "12 episodes", "9 items" (a collection listing). The ONE
+    /// films", "40 shows", "12 videos", "6 seasons", "12 episodes", "9 items" (a collection listing). The ONE
     /// source of the noun beside a number, shared by the Sources list's "185 films" line and the
     /// Library header's "37 of 120 films" read-out, so a count never changes its noun by screen.
     pub fn count_label(self, kind: SecKind, n: i64) -> String {
@@ -433,6 +438,7 @@ impl LibraryType {
         match (self, kind) {
             (Self::Primary, SecKind::Movie) => msg::browse_person_films(n),
             (Self::Primary, SecKind::Show) => msg::browse_person_shows(n),
+            (Self::Primary, SecKind::Video) => msg::browse_library_videos(n),
             (Self::Seasons, _) => msg::browse_detail_seasons(n),
             (Self::Episodes, _) => msg::browse_detail_episodes(n),
             (Self::Collections, _) => msg::browse_search_items(n),
@@ -443,6 +449,7 @@ impl LibraryType {
         match (self, kind) {
             (Self::Primary, SecKind::Movie) => plx_os::i18n::msg::browse_kind_movies_in(locale),
             (Self::Primary, SecKind::Show) => plx_os::i18n::msg::browse_kind_tv_shows_in(locale),
+            (Self::Primary, SecKind::Video) => plx_os::i18n::msg::browse_kind_other_videos_in(locale),
             (Self::Seasons, _) => plx_os::i18n::msg::browse_kind_seasons_in(locale),
             (Self::Episodes, _) => plx_os::i18n::msg::browse_kind_episodes_in(locale),
             (Self::Collections, _) => plx_os::i18n::msg::browse_kind_collections_in(locale),
@@ -456,6 +463,7 @@ impl LibraryType {
         match (self, kind) {
             (Self::Primary, SecKind::Movie) => plx_os::i18n::msg::browse_library_no_movies(library),
             (Self::Primary, SecKind::Show) => plx_os::i18n::msg::browse_library_no_shows(library),
+            (Self::Primary, SecKind::Video) => plx_os::i18n::msg::browse_library_no_videos(library),
             (Self::Seasons, _) => plx_os::i18n::msg::browse_library_no_seasons(library),
             (Self::Episodes, _) => plx_os::i18n::msg::browse_library_no_episodes(library),
             (Self::Collections, _) => plx_os::i18n::msg::browse_library_no_collections(library),
@@ -463,11 +471,12 @@ impl LibraryType {
     }
 
     /// The `type=` a listing of this type sends in a section of `kind`, or `None` for the
-    /// section's own default listing. A movie library's films have always been asked for without
-    /// one, and still are; a TV library's shows name `type=2` explicitly, as they always did.
+    /// section's own default listing. A movie or Other Videos library's items have always been
+    /// asked for without one, and still are; a TV library's shows name `type=2` explicitly, as they
+    /// always did.
     pub fn plex_type(self, kind: SecKind) -> Option<i64> {
         match (self, kind) {
-            (Self::Primary, SecKind::Movie) => None,
+            (Self::Primary, SecKind::Movie | SecKind::Video) => None,
             (Self::Primary, SecKind::Show) => Some(2),
             (Self::Seasons, _) => Some(3),
             (Self::Episodes, _) => Some(4),
@@ -1000,7 +1009,24 @@ impl SecState {
             .find(|&page| items.page_missing(page))
             .map(|page| page * PAGE)
     }
-    fn query_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
+    /// Whether a title-ordered view (and `/firstCharacter`) of this section asks for inline
+    /// collections (`includeCollections=1`): primary listing with no filters.
+    pub(super) fn title_includes_collections(&self) -> bool {
+        listing_includes_collections(self.library_type, self.unwatched, self.genre.is_some(), None)
+    }
+
+    /// Whether the section's current grid query (`/all`) asks for inline collections
+    /// (`includeCollections=1`).
+    pub(super) fn includes_collections(&self) -> bool {
+        listing_includes_collections(
+            self.library_type,
+            self.unwatched,
+            self.genre.is_some(),
+            self.sorts.get(self.sort_idx),
+        )
+    }
+
+    fn base_query_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
         let mut filters = self.library_type.type_terms(section_kind);
         if !self.library_type.filters() {
             return filters;
@@ -1017,6 +1043,43 @@ impl SecState {
         }
         filters
     }
+
+    fn query_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
+        let mut filters = self.base_query_filters(section_kind);
+        if self.includes_collections() {
+            filters.push(("includeCollections".into(), "1".into()));
+        }
+        filters
+    }
+
+    /// The query terms for `/firstCharacter`: always the title-ordered view's terms, even when
+    /// asked while the grid is on a value sort (`Directory::Letters`), so cached letters match
+    /// the grid when returning to Title order.
+    fn letters_filters(&self, section_kind: SecKind) -> Vec<(String, String)> {
+        let mut filters = self.base_query_filters(section_kind);
+        if self.title_includes_collections() {
+            filters.push(("includeCollections".into(), "1".into()));
+        }
+        filters
+    }
+}
+
+/// Whether a listing with these query terms asks the server to apply its library collection
+/// display mode (`includeCollections=1`): the library's own primary listing, unfiltered, ordered
+/// by title (ascending, descending, or default before the sort menu has landed).
+///
+/// Verified live against PMS 1.43.6: on Movies without `type=1`, PMS does not strip inline
+/// collections on non-title sorts or `unwatched=1`, so the client gates the parameter itself.
+pub(super) fn listing_includes_collections(
+    library_type: LibraryType,
+    unwatched: bool,
+    has_genre: bool,
+    sort: Option<&SortEntry>,
+) -> bool {
+    library_type == LibraryType::Primary
+        && !unwatched
+        && !has_genre
+        && sort.is_none_or(|s| s.is_title_order(library_type))
 }
 
 /// The main-thread state of Browse. Worker mailboxes and their single-flight atomics live in the
@@ -1794,9 +1857,16 @@ impl BrowseState {
         let current = self.cur();
         let mut relist = false;
         let mut hit = false;
+        let mut invalidated_count = false;
         for i in 0..self.states.len() {
             if self.section_sid(i) != Some(sid) {
                 continue;
+            }
+            if let Some(section) = self.sections.get_mut(i) {
+                if section.count >= 0 && !section.count_stale {
+                    section.count_stale = true;
+                    invalidated_count = true;
+                }
             }
             let Some(state) = self.states.get_mut(i) else { continue };
             if i != current {
@@ -1815,11 +1885,14 @@ impl BrowseState {
                 hit = true;
             }
         }
+        if invalidated_count {
+            self.bump_source_facts_gen();
+        }
         if relist {
             // A page still out for the old listing is dropped when it lands.
             self.refetch_gen();
         }
-        relist || hit
+        relist || hit || invalidated_count
     }
     /// Is a membership re-query's first page still owed, so that the store must be pumped even
     /// though no Library page is on top to do it?
@@ -2045,11 +2118,12 @@ impl BrowseState {
         let kind = self.sections[current].kind;
         let state = &self.states[current];
         let library_type = state.library_type;
-        // The letters are asked with the terms the grid's pages are, from the same source, and keyed
+        // The letters are asked with the title-ordered view's terms (including `includeCollections=1`
+        // when unfiltered on the primary listing, even if asked while on a value sort), and keyed
         // by them; the genre list is scoped by the listing's type alone.
         let (filters, letters) = match which {
             listing_jobs::Directory::Genres => (library_type.type_terms(kind), None),
-            listing_jobs::Directory::Letters => (state.query_filters(kind), Some(state.letters_key())),
+            listing_jobs::Directory::Letters => (state.letters_filters(kind), Some(state.letters_key())),
             // The bands carry the page's terms too; the family is in the key the answer comes back with.
             listing_jobs::Directory::Bands => {
                 let Some(family) = state.rail_family(kind) else { return };
@@ -2792,7 +2866,7 @@ impl BrowseState {
         let first_fresh = self.sections.len();
         for (key, title, kind) in fresh {
             self.sections.push(BrowseSection {
-                src: source, key, title, kind, count: -1, pinned: false,
+                src: source, key, title, kind, count: -1, count_stale: false, pinned: false,
             });
             self.states.push(SecState::default());
         }
@@ -2918,6 +2992,7 @@ impl BrowseState {
                     title,
                     kind,
                     count: -1,
+                    count_stale: false,
                     pinned: false,
                 });
                 self.states.push(SecState::default());
@@ -3223,6 +3298,7 @@ impl BrowseState {
                             if let Some((_, count)) =
                                 counts.iter().find(|(key, _)| *key == section.key) {
                                 section.count = *count;
+                                section.count_stale = false;
                             }
                         }
                         if answered {
@@ -3454,6 +3530,7 @@ impl BrowseState {
                             title: sec.title.clone(),
                             kind,
                             count: -1,
+                            count_stale: false,
                             pinned: false,
                         });
                         self.states.push(SecState::default());
@@ -3878,6 +3955,7 @@ impl BrowseState {
             if let Some(source) = self.sections.get(result.sec).map(|section| section.src) {
                 let client = result.client;
                 let token_gen = result.token_gen;
+                let mut pure_primary_total: Option<(usize, i64)> = None;
                 let _ = plx_plex::plex::commit_reachability_if_current(
                     client.id(), client, token_gen, result.total >= 0, None, |outcome| {
                         if !self.apply_source_outcome(source, client, outcome) {
@@ -3968,11 +4046,29 @@ impl BrowseState {
                                 } else {
                                     state.items.land(result.start, items, &keep);
                                 }
+                                if !state.relist
+                                    && state.library_type == LibraryType::Primary
+                                    && !state.unwatched
+                                    && state.genre.is_none()
+                                    && !state.includes_collections()
+                                    && state.total >= 0
+                                {
+                                    pure_primary_total = Some((result.sec, state.total));
+                                }
                                 changed = true;
                             }
                         }
                         true
                     });
+                if let Some((sec, total)) = pure_primary_total {
+                    if let Some(section) = self.sections.get_mut(sec) {
+                        if section.count != total || section.count_stale {
+                            section.count = total;
+                            section.count_stale = false;
+                            self.bump_source_facts_gen();
+                        }
+                    }
+                }
             }
         }
         self.maybe_spawn_owned(adapter, keys, jobs);
@@ -4096,6 +4192,7 @@ fn fetch_listing_page(
                 .map(|container| container.directory.iter().filter_map(genre_entry).collect::<Vec<_>>());
             if let Some(list) = list {
                 if let Some(found) = list.iter().find(|entry| &entry.id == wanted) {
+                    filters.retain(|(k, _)| k != "includeCollections");
                     filters.push(("genre".into(), found.id.clone()));
                     genre = Some(found.clone());
                 }
@@ -4156,7 +4253,12 @@ fn fetch_listing_page(
         });
         if let Some((entry, desc, key)) = order {
             let sort = entry.query(desc);
-            let sorted = SectionQuery { sort: &sort, include_meta: false, ..base };
+            let library_type = restore.map_or(LibraryType::Primary, |restore| restore.library_type);
+            let mut sorted_filters = filters.clone();
+            if !entry.is_title_order(library_type) {
+                sorted_filters.retain(|(k, _)| k != "includeCollections");
+            }
+            let sorted = SectionQuery { sort: &sort, filters: &sorted_filters, include_meta: false, ..base };
             match client.section_items_query(&sorted) {
                 Some(sorted_container) => {
                     container = sorted_container;
@@ -4318,19 +4420,16 @@ fn ensure_sections_with(
 /// projection, shared by the blocking discovery above and the worker below, so the two can never
 /// disagree about which sections exist.
 ///
-/// `artist`/`photo` are KEPT. They used to be dropped here as "not browsable", and that quietly
-/// disabled the one growth case the tab projection is written for: a friend sharing a type you do
-/// not own can only add a pill if that type reaches the table at all. They browse like any other
-/// section (the listing, its server-driven sorts and the A–Z rail are type-agnostic), and this
-/// account's own `/hubs` already puts a *Recently Added Music* shelf on Home, so the content was at
-/// the top level before it had a tab. What is still missing is the level BELOW the grid — an artist
-/// opens the movie detail page, which has nothing to play — and that belongs to whoever builds the
-/// music level, not to the strip.
+/// A section's kind is [`SecKind::of_section`]: its Plex `type`, and for a `movie` library its agent
+/// and scanner, which tell Plex's Other Videos from a Movies library. A `type` this product has no
+/// level for (`artist`, `photo`, everything else) is dropped here: it would otherwise reach the
+/// strip, the Sources panel and the grid as a library that opens the movie detail page, which has
+/// nothing to play (see [`SecKind`]).
 fn project_sections(mc: &plx_plex::plex::MediaContainer) -> Vec<(i64, String, SecKind)> {
     mc.directory
         .iter()
         .filter_map(|d| {
-            let kind = SecKind::from_wire(&d.kind)?; // a type this product has no level for at all
+            let kind = SecKind::of_section(d)?; // a type this product has no level for at all
             d.key
                 .parse::<i64>()
                 .ok()
@@ -4347,34 +4446,58 @@ fn project_sections(mc: &plx_plex::plex::MediaContainer) -> Vec<(i64, String, Se
 /// pill, and with one value a second type would silently ride the *Movies* pill and its content
 /// would be unreachable from the strip.
 ///
-/// **Movies and shows are the whole list, deliberately.** `artist` and `photo` briefly appeared
-/// here — the reasoning was that a friend sharing a type you do not own is the growth case the tab
-/// projection exists for, and dropping those at the wire made that case unreachable. It shipped, and
-/// a *Music* tab duly appeared on the dev set (owner verdict, 2026-08-14: "Music was just a tab in a
-/// mockup — remove it completely"). The reasoning was sound and the conclusion was still wrong,
-/// because the growth case is only worth reaching for a type the app can actually PLAY: below the
-/// grid an artist opens the movie detail page, which has nothing to play, so the pill led to a dead
-/// end that looked like a feature. Re-add a variant here in the commit that builds its level, not
-/// before — the projection is ready for it and needs no change.
+/// **Movies, shows and Other Videos are the whole list, deliberately.** `artist` and `photo` briefly
+/// appeared here — the reasoning was that a friend sharing a type you do not own is the growth case
+/// the tab projection exists for, and dropping those at the wire made that case unreachable. It
+/// shipped, and a *Music* tab duly appeared on the dev set (owner verdict, 2026-08-14: "Music was
+/// just a tab in a mockup — remove it completely"). The reasoning was sound and the conclusion was
+/// still wrong, because the growth case is only worth reaching for a type the app can actually PLAY:
+/// below the grid an artist opens the movie detail page, which has nothing to play, so the pill led
+/// to a dead end that looked like a feature. Re-add a variant here in the commit that builds its
+/// level, not before — the projection is ready for it and needs no change.
+///
+/// **`Video` is Plex's "Other Videos" library** (personal media, home movies, clips), issue #599.
+/// Its wire `type` is `movie`, so it is not told apart by [`from_wire`](Self::from_wire) but by
+/// [`of_section`](Self::of_section), from its `agent` and `scanner`. Its persisted code
+/// ([`wire`](Self::wire)) is `"video"`, which `from_wire` also accepts so `TypedLib` and discovery
+/// recordings round-trip.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SecKind {
     Movie,
     Show,
+    /// Plex's "Other Videos" library (`type="movie"`, none agent, Plex Video Files scanner).
+    Video,
 }
 
 impl SecKind {
-    /// The wire's `Directory.type`, or `None` for a type this product draws no level for —
-    /// `artist`, `photo`, and everything else PMS can serve. See the type's own doc: this returning
-    /// `None` is what keeps an unplayable library out of the strip, the Sources panel and the grid
-    /// in one place, rather than at three call sites that can disagree.
-    pub fn from_wire(s: &str) -> Option<SecKind> {
-        match s {
+    /// Classify a `/library/sections` row: Other Videos first (from its `agent` and `scanner`),
+    /// then Plex's `Directory.type` (`movie` or `show` only — `"video"` is the app's own persisted
+    /// code, not a Plex section type). Returns `None` for types the product draws no level for
+    /// (`artist`, `photo`, everything else).
+    pub fn of_section(section: &plx_plex::plex::LibrarySection) -> Option<SecKind> {
+        if section.is_other_videos() {
+            return Some(SecKind::Video);
+        }
+        match section.kind.as_str() {
             "movie" => Some(SecKind::Movie),
             "show" => Some(SecKind::Show),
             _ => None,
         }
     }
-    /// The wire code this type was parsed FROM — the inverse of [`from_wire`](Self::from_wire), and
+    /// The wire's `Directory.type` (or the app's persisted `"video"` code for `TypedLib` and
+    /// discovery recordings), or `None` for a type this product draws no level for — `artist`,
+    /// `photo`, and everything else PMS can serve. See the type's own doc: this returning `None` is
+    /// what keeps an unplayable library out of the strip, the Sources panel and the grid in one
+    /// place, rather than at three call sites that can disagree.
+    pub fn from_wire(s: &str) -> Option<SecKind> {
+        match s {
+            "movie" => Some(SecKind::Movie),
+            "show" => Some(SecKind::Show),
+            "video" => Some(SecKind::Video),
+            _ => None,
+        }
+    }
+    /// The code this type persists under — the inverse of [`from_wire`](Self::from_wire), and
     /// the key `plex::session::TypedLib` records a remembered library under. A `&'static str` from
     /// this table rather than an enum discriminant, so a reordered `SecKind` cannot silently
     /// repoint a record an older build wrote.
@@ -4382,13 +4505,35 @@ impl SecKind {
         match self {
             SecKind::Movie => "movie",
             SecKind::Show => "show",
+            SecKind::Video => "video",
         }
     }
-    /// The same thing as a standalone label ("Films"), for a row whose count has not landed yet.
+    /// The same thing as a standalone label ("Films", "TV shows", "Videos"), for a row whose count
+    /// has not landed yet.
     pub fn plural(self) -> &'static str {
         match self {
             SecKind::Movie => plx_os::i18n::msg::browse_kind_films(),
             SecKind::Show => plx_os::i18n::msg::browse_kind_tv_shows_sentence(),
+            SecKind::Video => plx_os::i18n::msg::browse_kind_videos(),
+        }
+    }
+    /// Position in [`TAB_KINDS`] — for fixed-size per-kind snapshot arrays (`preferred`,
+    /// `kind_fetch`, `kind_shelves`).
+    pub const fn slot(self) -> usize {
+        match self {
+            SecKind::Movie => 0,
+            SecKind::Show => 1,
+            SecKind::Video => 2,
+        }
+    }
+    /// Stable canonical tag for state fingerprinting (`LogicalState::write`, menu stamps, header
+    /// keys): a new kind is added with the next number, never renumbered — deliberately distinct
+    /// from [`slot`](Self::slot), whose order is the strip's and may change.
+    pub const fn canon(self) -> u32 {
+        match self {
+            SecKind::Movie => 0,
+            SecKind::Show => 1,
+            SecKind::Video => 2,
         }
     }
 }
@@ -4410,13 +4555,13 @@ fn orders_by_viewing(key: &str) -> bool {
 }
 
 /// Whether the server is proven to honour [`PLAYS_SORT_KEY`] for this section kind. An
-/// exhaustive match rather than a wildcard default: [`SecKind`]'s own doc says a third variant
-/// (`Artist`/`Photo`) belongs in "the commit that builds its level", and when that lands this
-/// match must fail to compile until someone decides whether the new kind belongs here too,
-/// rather than silently inheriting `true`.
+/// exhaustive match rather than a wildcard default: when a new variant lands this match must fail
+/// to compile until someone decides whether the new kind belongs here too, rather than silently
+/// inheriting `true`. Other Videos is proven: `sort=viewCount:desc|asc` answers 200 on such a
+/// library (PMS 1.43.5).
 fn kind_offers_plays_sort(kind: SecKind) -> bool {
     match kind {
-        SecKind::Movie | SecKind::Show => true,
+        SecKind::Movie | SecKind::Show | SecKind::Video => true,
     }
 }
 
@@ -4494,7 +4639,8 @@ fn activate_source_of(_i: usize) {
 
 /// Every type this product has a pill for, in strip order. A pill is only DRAWN when the
 /// favourite set can fill it — see [`tab_kinds`] — so this is the vocabulary, not the strip.
-pub const TAB_KINDS: [SecKind; 2] = [SecKind::Movie, SecKind::Show];
+/// Other Videos comes last: a type most households do not own sits after the two everybody has.
+pub const TAB_KINDS: [SecKind; 3] = [SecKind::Movie, SecKind::Show, SecKind::Video];
 
 // ---- favourites: the ONE control, it governs the WHOLE APP, and it is PER PROFILE ------------
 //
@@ -4688,6 +4834,18 @@ pub fn seed_items_for_owner_test(state: &mut BrowseState, n: usize) {
     });
 }
 
+/// Seed section `section`'s pure primary-item discovery count (`BrowseSection::count`), matching
+/// what `discovery_job`'s `size=0` probe lands on a real server.
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_section_count_for_owner_test(state: &mut BrowseState, section: usize, count: i64) {
+    plx_base::testlock::assert_held("browse's section table (seed_section_count_for_test)");
+    if let Some(sec) = state.sections.get_mut(section) {
+        sec.count = count;
+        sec.count_stale = false;
+        state.bump_source_facts_gen();
+    }
+}
+
 /// [`seed_items_for_owner_test`]'s listing as the section lists on `type=18`: `n` collections,
 /// each with a ratingKey of its own (`5000<i>`, none of the films'), a title and a child count.
 #[cfg(any(test, feature = "test-support"))]
@@ -4834,6 +4992,7 @@ pub fn seed_pins_for_owner_test(state: &mut BrowseState, pinned: &[bool]) {
             title: format!("Library {index}"),
             kind: SecKind::Movie,
             count: -1,
+            count_stale: false,
             pinned: on,
         })
         .collect();
@@ -4912,6 +5071,7 @@ pub fn land_pin_for_owner_test(state: &mut BrowseState, pinned: bool) {
         title: format!("Library {}", state.sections.len()),
         kind: SecKind::Movie,
         count: -1,
+        count_stale: false,
         pinned,
     });
     state.states.push(SecState::default());
@@ -4973,6 +5133,14 @@ pub fn seed_two_source_table_for_owner_test(state: &mut BrowseState) {
             (2, "Film Club".into(), SecKind::Show),
         ],
     );
+}
+
+/// [`seed_two_source_table_for_owner_test`] plus the household's Other Videos library
+/// ("Family Clips", section key 3, the fifth row), which arrives On.
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_two_source_table_with_other_videos_for_owner_test(state: &mut BrowseState) {
+    seed_two_source_table_for_owner_test(state);
+    state.append_sections_for_test(0, vec![(3, "Family Clips".into(), SecKind::Video)]);
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -5286,17 +5454,22 @@ mod localized_type_tests {
     fn library_type_titles_translate_without_changing_the_pms_query_type() {
         use plx_os::i18n::{LocaleContext, Preference};
         for (preference, expected) in [
-            (Preference::En, ["Movies", "Collections", "TV Shows", "Seasons", "Episodes", "Collections"]),
-            (Preference::Es, ["Películas", "Colecciones", "Series", "Temporadas", "Episodios", "Colecciones"]),
-            (Preference::Be, ["Фільмы", "Калекцыі", "Серыялы", "Сезоны", "Серыі", "Калекцыі"]),
-            (Preference::Fr, ["Films", "Collections", "Séries", "Saisons", "Épisodes", "Collections"]),
-            (Preference::De, ["Filme", "Sammlungen", "Serien", "Staffeln", "Episoden", "Sammlungen"]),
-            (Preference::Hu, ["Filmek", "Gyűjtemények", "Sorozatok", "Évadok", "Epizódok", "Gyűjtemények"]),
+            (Preference::En, ["Movies", "Collections", "TV Shows", "Seasons", "Episodes", "Collections", "Other Videos", "Collections"]),
+            (Preference::Es, ["Películas", "Colecciones", "Series", "Temporadas", "Episodios", "Colecciones", "Otros vídeos", "Colecciones"]),
+            (Preference::Be, ["Фільмы", "Калекцыі", "Серыялы", "Сезоны", "Серыі", "Калекцыі", "Іншае відэа", "Калекцыі"]),
+            (Preference::Fr, ["Films", "Collections", "Séries", "Saisons", "Épisodes", "Collections", "Autres vidéos", "Collections"]),
+            (Preference::De, ["Filme", "Sammlungen", "Serien", "Staffeln", "Episoden", "Sammlungen", "Andere Videos", "Sammlungen"]),
+            (Preference::Hu, ["Filmek", "Gyűjtemények", "Sorozatok", "Évadok", "Epizódok", "Gyűjtemények", "Egyéb videók", "Gyűjtemények"]),
+            (Preference::It, ["Film", "Raccolte", "Serie TV", "Stagioni", "Episodi", "Raccolte", "Altri video", "Raccolte"]),
+            (Preference::Pt, ["Filmes", "Coleções", "Séries", "Temporadas", "Episódios", "Coleções", "Outros vídeos", "Coleções"]),
+            (Preference::Ru, ["Фильмы", "Коллекции", "Сериалы", "Сезоны", "Серии", "Коллекции", "Другие видео", "Коллекции"]),
+            (Preference::Cs, ["Filmy", "Kolekce", "Seriály", "Řady", "Díly", "Kolekce", "Ostatní videa", "Kolekce"]),
         ] {
             let locale = LocaleContext::resolve(preference, None, None, None, None);
             let rows = LibraryType::offered(SecKind::Movie).iter().map(|&t| (t, SecKind::Movie))
-                .chain(LibraryType::offered(SecKind::Show).iter().map(|&t| (t, SecKind::Show)));
-            let wire = [None, Some(18), Some(2), Some(3), Some(4), Some(18)];
+                .chain(LibraryType::offered(SecKind::Show).iter().map(|&t| (t, SecKind::Show)))
+                .chain(LibraryType::offered(SecKind::Video).iter().map(|&t| (t, SecKind::Video)));
+            let wire = [None, Some(18), Some(2), Some(3), Some(4), Some(18), None, Some(18)];
             for (((kind, section), wire_type), title) in rows.zip(wire).zip(expected) {
                 assert_eq!(kind.title_in(section, &locale), title);
                 assert_eq!(kind.plex_type(section), wire_type);
@@ -5304,6 +5477,10 @@ mod localized_type_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "browse_section_kind_tests.rs"]
+mod section_kind_tests;
 
 #[cfg(test)]
 #[path = "browse_view_ledger_tests.rs"]

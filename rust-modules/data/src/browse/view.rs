@@ -339,6 +339,18 @@ impl<'a> ListingView<'a> {
     pub fn library_type(self) -> super::LibraryType {
         self.0.data.as_ref().map_or(super::LibraryType::default(), |s| s.library_type)
     }
+    /// Whether this listing asks the server to include inline collections (`includeCollections=1`):
+    /// the library's own primary listing, unfiltered, in title order (ascending, descending, or
+    /// default before the sort menu has landed). Matches [`super::SecState::includes_collections`].
+    pub fn includes_collections(self) -> bool {
+        self.id().is_some()
+            && super::listing_includes_collections(
+                self.library_type(),
+                self.unwatched(),
+                self.genre().is_some(),
+                self.sorts().get(self.sort_index()),
+            )
+    }
     /// Is the A-Z LETTERS rail offered? The sort is the listing's Title entry
     /// ([`SortEntry::is_title_order`]: `titleSort` for the section's own listing, the server's declared
     /// composite for seasons and episodes), ascending (the order the counts sum in), and there are
@@ -459,6 +471,9 @@ struct DirectoryData {
     /// ([`super::source_rank`]) from one input, in one publication.
     verdicts: Vec<(ServerId, super::SourceVerdict)>,
     sections: Vec<SectionView>,
+    /// The pure primary-item count per section (`BrowseSection::count`, fetched without
+    /// `includeCollections=1`); `-1` while unknown. Parallel to `sections`.
+    section_counts: Vec<i64>,
     favorites: Vec<(ServerId, i64, bool)>,
     /// Every `sections` index in the order to PRESENT (the profile's Library order over the
     /// deterministic default). `sections` itself stays in table order: its indices are identities.
@@ -484,6 +499,7 @@ impl Default for DirectoryData {
             sources: Vec::new(),
             verdicts: Vec::new(),
             sections: Vec::new(),
+            section_counts: Vec::new(),
             favorites: Vec::new(),
             order: Vec::new(),
             order_slots: Vec::new(),
@@ -502,8 +518,8 @@ impl Default for DirectoryData {
 /// section changes, not at every prepare/draw split.
 #[derive(Clone)]
 pub struct DirectorySnapshot {
-    preferred: [Option<usize>; 2],
-    kind_fetch: [SecFetch; 2],
+    preferred: [Option<usize>; super::TAB_KINDS.len()],
+    kind_fetch: [SecFetch; super::TAB_KINDS.len()],
     stamp: Option<(u32, u32, usize, usize, ServerId)>,
     data: Arc<DirectoryData>,
     /// The first posters in the widest cache the Browse store holds (the current library's listing,
@@ -515,7 +531,7 @@ pub struct DirectorySnapshot {
     kind_posters: [Option<PosterAt>; 2],
     /// Whether each kind's preferred library has had its shelves read and committed
     /// ([`DirectoryView::kind_shelves_published`]).
-    kind_shelves: [bool; 2],
+    kind_shelves: [bool; super::TAB_KINDS.len()],
     source: Option<usize>,
     source_fetch: SecFetch,
     discovery: SecFetch,
@@ -569,9 +585,16 @@ fn scan_kind_posters(state: &super::BrowseState) -> ([Option<PosterAt>; 2], Vec<
     let states = state.states();
     for section in std::iter::once(cur).chain((0..states.len()).filter(|i| *i != cur)) {
         let Some(st) = states.get(section) else { continue };
+        let sec_kind = state.sections().get(section).map(|sec| sec.kind);
         // A library lists titles of its own type, so its rows can only be a poster of that kind.
-        if let Some(sec) = state.sections().get(section) {
-            scan_listing(&st.items, if sec.kind == super::SecKind::Show { 1 } else { 0 }, &mut found);
+        // An Other Videos library holds wire-type `movie` clips and never illustrates Movies.
+        let poster_slot = match sec_kind {
+            Some(super::SecKind::Movie) => Some(0),
+            Some(super::SecKind::Show) => Some(1),
+            Some(super::SecKind::Video) | None => None,
+        };
+        if let Some(slot) = poster_slot {
+            scan_listing(&st.items, slot, &mut found);
         }
         for i in 0..st.items.len {
             if sample.len() >= SAMPLE_POSTERS {
@@ -584,7 +607,9 @@ fn scan_kind_posters(state: &super::BrowseState) -> ([Option<PosterAt>; 2], Vec<
         let shelves = &st.hubs.committed;
         for (s, shelf) in shelves.iter().enumerate() {
             for (i, m) in shelf.items.iter().enumerate() {
-                note_poster(&mut found, m, || PosterAt::Shelf(Arc::clone(shelves), s, i));
+                if sec_kind != Some(super::SecKind::Video) {
+                    note_poster(&mut found, m, || PosterAt::Shelf(Arc::clone(shelves), s, i));
+                }
                 if sample.len() < SAMPLE_POSTERS && !m.thumb.is_empty() {
                     sample.push(PosterAt::Shelf(Arc::clone(shelves), s, i));
                 }
@@ -620,13 +645,13 @@ fn note_poster(found: &mut [Option<PosterAt>; 2], m: &PmsMovie, at: impl FnOnce(
 impl Default for DirectorySnapshot {
     fn default() -> Self {
         Self {
-            preferred: [None; 2],
-            kind_fetch: [SecFetch::Loading; 2],
+            preferred: [None; super::TAB_KINDS.len()],
+            kind_fetch: [SecFetch::Loading; super::TAB_KINDS.len()],
             stamp: None,
             data: Arc::default(),
             sample: Vec::new(),
             kind_posters: [None, None],
-            kind_shelves: [false; 2],
+            kind_shelves: [false; super::TAB_KINDS.len()],
             source: None,
             source_fetch: SecFetch::Loading,
             discovery: SecFetch::Loading,
@@ -658,6 +683,9 @@ impl DirectorySnapshot {
                         sid: state.sources().get(section.src).map(|source| source.sid),
                         key: section.key, kind: section.kind, row,
                     }).collect(),
+                section_counts: state.sections().iter()
+                    .map(|section| if section.count_stale { -1 } else { section.count })
+                    .collect(),
                 favorites: state.favorite_sections(),
                 order: state.section_order(),
                 order_slots: state.order_slots(),
@@ -679,7 +707,8 @@ impl DirectorySnapshot {
         self.tabs_gen = state.tabs_gen();
         self.pin_commit = state.pin_commit();
         self.order_write = state.order_write();
-        for (i, kind) in [super::SecKind::Movie, super::SecKind::Show].into_iter().enumerate() {
+        for kind in super::TAB_KINDS {
+            let i = kind.slot();
             self.preferred[i] = state.tab_of_kind(kind).and_then(|_| state.section_of_kind_in(kind, &self.data.order));
             self.kind_fetch[i] = state.kind_state(kind);
             self.kind_shelves[i] = self.preferred[i]
@@ -696,13 +725,14 @@ impl DirectorySnapshot {
         fetch: SecFetch,
     ) -> Self {
         Self {
-            preferred: [None; 2],
-            kind_fetch: [fetch; 2],
+            preferred: [None; super::TAB_KINDS.len()],
+            kind_fetch: [fetch; super::TAB_KINDS.len()],
             stamp: Some((epoch, 0, 0, 1, sid)),
             data: Arc::new(DirectoryData {
                 sources: vec![(sid, source)],
                 verdicts: Vec::new(),
                 sections: Vec::new(),
+                section_counts: Vec::new(),
                 favorites: Vec::new(),
                 order: Vec::new(),
                 order_slots: Vec::new(),
@@ -715,7 +745,7 @@ impl DirectorySnapshot {
             }),
             sample: Vec::new(),
             kind_posters: [None, None],
-            kind_shelves: [false; 2],
+            kind_shelves: [false; super::TAB_KINDS.len()],
             source: Some(0),
             source_fetch: fetch,
             discovery: fetch,
@@ -746,7 +776,7 @@ impl DirectorySnapshot {
     /// This directory with `kind`'s library's shelves read and committed.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_kind_shelves_published(mut self, kind: super::SecKind) -> Self {
-        self.kind_shelves[if kind == super::SecKind::Show { 1 } else { 0 }] = true;
+        self.kind_shelves[kind.slot()] = true;
         self
     }
 
@@ -803,7 +833,7 @@ impl DirectorySnapshot {
         sources: Vec<(ServerId, super::SrcGroup)>,
         sections: Vec<SectionView>,
     ) -> Self {
-        let preferred = [super::SecKind::Movie, super::SecKind::Show]
+        let preferred = super::TAB_KINDS
             .map(|kind| sections.iter().position(|s| s.kind == kind && s.row.pinned));
         let favorites = sections.iter().filter_map(|section| {
             section.sid.map(|sid| (sid, section.key, section.row.pinned))
@@ -812,12 +842,13 @@ impl DirectorySnapshot {
         let order = (0..sections.len()).collect();
         Self {
             preferred,
-            kind_fetch: [SecFetch::Ready; 2],
+            kind_fetch: [SecFetch::Ready; super::TAB_KINDS.len()],
             stamp: Some((epoch, 0, current, source_count, ServerId::UNSET)),
             data: Arc::new(DirectoryData {
                 sources,
                 verdicts: Vec::new(),
                 sections,
+                section_counts: Vec::new(),
                 favorites,
                 order,
                 order_slots: Vec::new(),
@@ -830,7 +861,7 @@ impl DirectorySnapshot {
             }),
             sample: Vec::new(),
             kind_posters: [None, None],
-            kind_shelves: [false; 2],
+            kind_shelves: [false; super::TAB_KINDS.len()],
             source: None,
             source_fetch: SecFetch::Ready,
             discovery: SecFetch::Ready,
@@ -858,6 +889,15 @@ impl DirectorySnapshot {
         data.live_tv_channels = channels;
         data.live_tv_source = None;
         data.live_tv_pinned = pinned;
+        self.data = Arc::new(data);
+        self
+    }
+
+    /// This directory with known pure primary-item counts per section (`-1` = unknown).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_section_counts(mut self, counts: Vec<i64>) -> Self {
+        let mut data = (*self.data).clone();
+        data.section_counts = counts;
         self.data = Arc::new(data);
         self
     }
@@ -931,10 +971,7 @@ impl<'a> DirectoryView<'a> {
     /// is in and stops asking. False while the read is out, staged or has failed, and for a kind with
     /// no library.
     pub fn kind_shelves_published(self, kind: super::SecKind) -> bool {
-        self.0.kind_shelves[match kind {
-            super::SecKind::Movie => 0,
-            super::SecKind::Show => 1,
-        }]
+        self.0.kind_shelves[kind.slot()]
     }
     #[allow(dead_code)]
     pub fn source_list_gen(self) -> u32 { self.0.stamp.map_or(0, |stamp| stamp.1) }
@@ -1004,7 +1041,7 @@ impl<'a> DirectoryView<'a> {
     }
     #[allow(dead_code)]
     pub fn tab_kind(self, tab: usize) -> Option<super::SecKind> {
-        [super::SecKind::Movie, super::SecKind::Show].into_iter()
+        super::TAB_KINDS.into_iter()
             .filter(|kind| self.preferred(*kind).is_some()).nth(tab)
     }
     #[allow(dead_code)] // Consumed by the UI lane's explicit Chrome refresh signature.
@@ -1014,12 +1051,12 @@ impl<'a> DirectoryView<'a> {
     }
     #[allow(dead_code)]
     pub fn tab_count(self) -> usize {
-        [super::SecKind::Movie, super::SecKind::Show].into_iter()
+        super::TAB_KINDS.into_iter()
             .filter(|kind| self.preferred(*kind).is_some()).count()
     }
     #[allow(dead_code)]
     pub fn tab_of_kind(self, kind: super::SecKind) -> Option<usize> {
-        [super::SecKind::Movie, super::SecKind::Show].into_iter()
+        super::TAB_KINDS.into_iter()
             .filter(|candidate| self.preferred(*candidate).is_some())
             .position(|candidate| candidate == kind)
     }
@@ -1029,10 +1066,7 @@ impl<'a> DirectoryView<'a> {
             .map(|section| section.row.title.as_str())
     }
     pub fn preferred(self, kind: super::SecKind) -> Option<usize> {
-        self.0.preferred[match kind {
-            super::SecKind::Movie => 0,
-            super::SecKind::Show => 1,
-        }]
+        self.0.preferred[kind.slot()]
     }
     /// **Where the store goes to show a library of `kind`:** the reader's preferred library of
     /// that kind, addressed in this epoch. The one rule the Library page (from its first tick) and
@@ -1042,10 +1076,7 @@ impl<'a> DirectoryView<'a> {
         Some(crate::stores::browse::SectionAddress { epoch: self.epoch()?, sid: section.sid?, section: section.key })
     }
     pub fn kind_fetch(self, kind: super::SecKind) -> SecFetch {
-        self.0.kind_fetch[match kind {
-            super::SecKind::Movie => 0,
-            super::SecKind::Show => 1,
-        }]
+        self.0.kind_fetch[kind.slot()]
     }
     pub fn epoch(self) -> Option<u32> {
         self.0.stamp.map(|s| s.0)
@@ -1061,6 +1092,11 @@ impl<'a> DirectoryView<'a> {
     }
     pub fn sections(self) -> &'a [SectionView] {
         &self.0.data.sections
+    }
+    /// The pure primary-item count of section `index` (from discovery's `size=0` probe, without
+    /// `includeCollections=1`), or `None` while unknown.
+    pub fn section_item_count(self, index: usize) -> Option<i64> {
+        self.0.data.section_counts.get(index).copied().filter(|&count| count >= 0)
     }
     pub fn source(self) -> Option<&'a (ServerId, super::SrcGroup)> {
         self.sources().get(self.0.source?)

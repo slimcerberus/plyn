@@ -10,9 +10,9 @@ use crate::acb_envelope::Ls2VideoInfo;
 use crate::uri_protocol::{AbrBps, AcbSource, Ev, Message, Method, SourceAudioTrack, UriCall};
 use plx_base::task::MainThread;
 use plx_os::devcaps::audio_codec_id;
-use plx_os::tv::plane::{Refusal, Shown};
-use plx_os::tv::sink::{DisplaySink, VP_ACB, VP_EXPORTED};
-use plx_os::tv::uri::{Shape, UriMedia};
+use plx_acb::plane::{Refusal, Shown};
+use plx_acb::sink::{DisplaySink, VP_ACB, VP_EXPORTED};
+use plx_acb::uri::{Shape, UriMedia};
 use plx_playback_contract::tracks::lang_matches;
 use plx_playback_contract::uri::DisplayEvidence;
 use plx_playback_contract::{AttemptId, BackendEvent, BackendKind, Capabilities, CommandId,
@@ -206,7 +206,7 @@ pub struct Config {
     pub transport: &'static dyn UriMedia,
     pub display: &'static dyn DisplaySink,
     /// The process's plane owner: grants the one ACB binding and releases it.
-    pub plane: &'static plx_os::tv::plane::PlaneOwner,
+    pub plane: &'static plx_acb::plane::PlaneOwner,
     pub clock: Box<dyn MonotonicClock>,
     pub app_id: String,
     /// Live URL authorization, evaluated when a Load is sent.
@@ -266,6 +266,9 @@ pub struct UriBackend {
     tracks: Vec<NativeTrackIndex>,
     checks: Vec<(TrackSelection, NativeTrackCheck)>,
     native_audio_tracks: Option<Vec<SourceAudioTrack>>,
+    /// The play stands only while the service reports the picture as Dolby Vision
+    /// ([`UriSource::expecting_dolby_vision`]).
+    dolby_vision_expected: bool,
     /// The audio track the service last reported selected (`audioInfo.track`, or a
     /// `trackSelected`): a selection of exactly that track changes nothing, so the service never
     /// confirms it and none is sent.
@@ -283,7 +286,7 @@ pub struct UriBackend {
     played_once: bool,
     subscribed: bool,
     dispatching: Option<PendingControl>,
-    controls: BTreeMap<plx_os::tv::uri::RequestId, PendingControl>,
+    controls: BTreeMap<plx_acb::uri::RequestId, PendingControl>,
     pending: VecDeque<DriverEvent>,
     close_reported: bool,
     quarantine_reported: bool,
@@ -318,7 +321,7 @@ impl UriBackend {
         assert!(!config.capabilities.audio_off,
             "URI transport has no confirmed audio-disable operation");
         Self { config, lifecycle: Lifecycle::new(), staged: None, active: None,
-            last_started: None, url: None, tracks: Vec::new(), checks: Vec::new(),
+            last_started: None, url: None, tracks: Vec::new(), checks: Vec::new(), dolby_vision_expected: false,
             native_audio_tracks: None, audio_current: None,
             window: false, window_id: None, window_coded: None,
             start_deadline_ms: None, loaded: false, ready_held: false,
@@ -448,6 +451,7 @@ impl UriBackend {
         self.last_started = Some(attempt);
         self.active = Some(attempt);
         let checks = staged.source.checks().to_vec();
+        self.dolby_vision_expected = staged.source.dolby_vision_expected();
         let (url, tracks) = staged.source.into_parts();
         self.url = Some(url);
         self.tracks = tracks;
@@ -696,7 +700,7 @@ impl UriBackend {
     /// `seekDone`): the startup plan's wait is over. It lands on the event alone, in whatever order
     /// the call's own reply came (first, later or, for all this knows, never), and one that already
     /// refused is gone from the ledger, so a `seekDone` after a refusal lands nothing.
-    fn land_seek(&mut self, request: plx_os::tv::uri::RequestId, acknowledged: bool,
+    fn land_seek(&mut self, request: plx_acb::uri::RequestId, acknowledged: bool,
         current_time: Option<i64>) {
         if !self.controls.get(&request).is_some_and(|pending| matches!(pending.kind, ControlKind::Seek)) {
             return;
@@ -717,7 +721,7 @@ impl UriBackend {
         }
     }
 
-    fn retire_control(&mut self, request: plx_os::tv::uri::RequestId) {
+    fn retire_control(&mut self, request: plx_acb::uri::RequestId) {
         // A confirmed request cannot correlate a later selection of the same native index.
         // Keep the lifecycle's request set aligned with the interactive command ledger.
         self.lifecycle.step(LifeEvent::Retire { request }, &mut Vec::new());
@@ -844,7 +848,18 @@ impl UriBackend {
                 }
                 Ev::TrackSelected => None,
                 Ev::VideoInfo => {
-                    self.replace_window(message.dims, mt);
+                    // The service names what its demuxer carries. A Profile 7 it reads as its base layer
+                    // alone is Standard's to play; before the first Play nothing has been shown yet.
+                    let other = message.hdr_type.as_deref()
+                        .filter(|hdr| self.dolby_vision_expected && !self.played_once && *hdr != "DolbyVision");
+                    if let Some(hdr) = other {
+                        plx_base::eventlog::log(&format!(
+                            "uri: the TV's own player reports hdrType={hdr} for a file expected as Dolby Vision; Standard plays it"));
+                        self.observe(Observation::Failed(Failure::Backend));
+                        ended = true;
+                    } else {
+                        self.replace_window(message.dims, mt);
+                    }
                     None
                 }
                 _ => None,
@@ -1101,9 +1116,6 @@ fn canonical_audio_codec(raw: &str) -> String {
     {
         return "aac".to_owned();
     }
-    if matches!(lower.as_str(), "dca" | "dts-hd" | "dtshd" | "dts-ma" | "dts:x") {
-        return "dts".to_owned();
-    }
     if matches!(lower.as_str(), "true-hd" | "mlp") {
         return "truehd".to_owned();
     }
@@ -1113,8 +1125,47 @@ fn canonical_audio_codec(raw: &str) -> String {
     if lower == "ac-3" {
         return "ac3".to_owned();
     }
+    // webOS `libpf` (`mediapipeline::Pipeline::handleGstMediaInfoAudio`, verified on
+    // `HE_DTV_W24H_AFADATAA`) builds `sourceInfo` codec names from `mime-type.substr(8)`
+    // (`dtsh`/`dtsl`/`dtse`/`private1-dts`) and `libomx_adec.so` `codec-name`
+    // (`dts_hd_ma`/`dts_express`/`dts_x_p1`/`dts_x_p2`).
+    if matches!(
+        lower.as_str(),
+        "dtsh"
+            | "dtsl"
+            | "dtse"
+            | "private1-dts"
+            | "dts_hd_ma"
+            | "dts-hd-ma"
+            | "dts_express"
+            | "dts_x_p1"
+            | "dts_x_p2"
+    ) {
+        return "dts".to_owned();
+    }
     let mapped = audio_codec_id(&lower);
     mapped.chars().filter(|c| !matches!(c, '.' | '-')).collect()
+}
+
+const CODEC_LOG_WORD_CHARS: usize = 32;
+
+/// A `sourceInfo` audio codec token safe for a diagnostic log line: short ASCII codec-shaped text
+/// (at least one ASCII letter, only letters/digits/`.``-``_`, up to [`CODEC_LOG_WORD_CHARS`] bytes),
+/// `"<none>"` when absent, or `"<other>"` for anything longer or non-codec-shaped.
+fn log_codec_word(raw: Option<&str>) -> &str {
+    match raw {
+        None => "<none>",
+        Some(text) => {
+            let trimmed = text.trim();
+            let plain = !trimmed.is_empty()
+                && trimmed.len() <= CODEC_LOG_WORD_CHARS
+                && trimmed.bytes().any(|b| b.is_ascii_alphabetic())
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'));
+            if plain { trimmed } else { "<other>" }
+        }
+    }
 }
 
 fn choose_audio_index(
@@ -1147,15 +1198,26 @@ fn choose_audio_index(
     }
     if !codec.trim().is_empty() && candidates.iter().any(|&i| native[i].codec.is_some()) {
         let want = canonical_audio_codec(codec);
-        candidates.retain(|&i| {
-            native[i]
-                .codec
-                .as_deref()
-                .map_or(true, |nc| canonical_audio_codec(nc) == want)
-        });
-        if candidates.is_empty() {
-            return Err(format!("no sourceInfo audio track matches codec {codec:?}"));
+        let matched: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&i| {
+                native[i]
+                    .codec
+                    .as_deref()
+                    .map_or(true, |nc| canonical_audio_codec(nc) == want)
+            })
+            .collect();
+        if matched.is_empty() {
+            let got: Vec<&str> = candidates
+                .iter()
+                .map(|&i| log_codec_word(native[i].codec.as_deref()))
+                .collect();
+            return Err(format!(
+                "no sourceInfo audio track matches codec {codec:?} (got: {got:?})"
+            ));
         }
+        candidates = matched;
     }
     if candidates.len() > 1
         && channels > 0
@@ -1412,7 +1474,7 @@ impl DriverSet for UriBackend {
         }).collect()
     }
 
-    fn discard_staged(&mut self, backend: BackendKind, attempt: AttemptId, key: SourceKey) {
+    fn discard_staged(&mut self, backend: BackendKind, _mt: &MainThread, attempt: AttemptId, key: SourceKey) {
         if backend == BackendKind::Uri
             && self.staged.as_ref().is_some_and(|staged| staged.attempt == attempt && staged.key == key) {
             self.staged = None;
@@ -1462,7 +1524,7 @@ mod tests {
     /// with a real canvas; an unbound executor never; and no path places a preview rectangle.
     #[test]
     fn the_display_a_driver_reports_follows_its_binding_and_the_display_mode() {
-        use plx_os::tv::sink::VP_NONE;
+        use plx_acb::sink::VP_NONE;
         use plx_playback_contract::uri::{DisplayReadiness, UriNotReady};
         let modes = [VP_ACB, VP_EXPORTED, VP_NONE];
         for mode in modes {
@@ -1501,7 +1563,7 @@ mod tests {
 
     #[test]
     fn composition_selects_the_acb_plane_on_an_acb_display_before_its_handle_exists() {
-        use plx_os::tv::sink::{VP_ACB, VP_NONE};
+        use plx_acb::sink::{VP_ACB, VP_NONE};
         // The URI engine's handle is created when the first source is offered (#1394), so an ACB
         // display is able to take URI plays at composition: "not created yet" is not "unbound". The
         // gate the Start re-checks decides each play. The exported-window table has no say on an
@@ -1517,7 +1579,7 @@ mod tests {
     /// (production's is `EXPORTED_STRATA`; a test passes its own, so no table forks the build).
     #[test]
     fn the_exported_window_is_selected_only_for_a_listed_firmware_major() {
-        use plx_os::tv::sink::{VP_ACB, VP_NONE};
+        use plx_acb::sink::{VP_ACB, VP_NONE};
         let exported = Binding::Exported { canvas: EXPORTED_CANVAS };
         assert_eq!(EXPORTED_CANVAS, (1_920, 1_080));
         let at = |mode, major, strata: &[u32]| product_binding(mode, major, strata);
@@ -1533,8 +1595,8 @@ mod tests {
     }
 
     use super::*;
-    use plx_os::tv::sink::{NoSink, PlaneUnload, ScriptedPlaneSink, ScriptedWindowSink, WindowCall};
-    use plx_os::tv::uri::{CloseStatus, RequestId, SessionId, UriPoll, UriReply};
+    use plx_acb::sink::{NoSink, PlaneUnload, ScriptedPlaneSink, ScriptedWindowSink, WindowCall};
+    use plx_acb::uri::{CloseStatus, RequestId, SessionId, UriPoll, UriReply};
     use plx_playback_contract::{BackendState, Event as ContractEvent, Fidelity,
         Fx as ContractFx, InitialPlayback, Intent, Requirements, SourceKind, StopReason};
     use std::sync::{atomic::{AtomicU64, Ordering}, Mutex};
@@ -1623,24 +1685,24 @@ mod tests {
     impl Rig {
         fn new() -> Self {
             Self::with(Binding::Unbound, Box::leak(Box::new(NoSink)),
-                Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new())))
+                Box::leak(Box::new(plx_acb::plane::PlaneOwner::new())))
         }
         /// An ACB-bound backend over a scripted sink and its own plane owner with both handles already
         /// made: Feed's (player type 10, a boot's) and the URI engine's (player type 0, the measured
         /// sequence, which an offer would otherwise create on demand), each confirmed initialized.
-        fn acb() -> (Self, &'static ScriptedPlaneSink, &'static plx_os::tv::plane::PlaneOwner) {
+        fn acb() -> (Self, &'static ScriptedPlaneSink, &'static plx_acb::plane::PlaneOwner) {
             let sink: &'static ScriptedPlaneSink =
                 Box::leak(Box::new(ScriptedPlaneSink::new(PlaneUnload { rv: 1, task: 5 })));
-            let plane: &'static plx_os::tv::plane::PlaneOwner =
-                Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new()));
-            plane.boot(plx_os::tv::plane::PlaneFacts { handle: true, player_type: 10 });
-            plane.boot_handle(plx_os::tv::plane::PlaneHandle::Uri,
-                plx_os::tv::plane::PlaneFacts { handle: true, player_type: 0 },
-                plx_os::tv::plane::HandleSeat { id: 0, initialized: true });
+            let plane: &'static plx_acb::plane::PlaneOwner =
+                Box::leak(Box::new(plx_acb::plane::PlaneOwner::new()));
+            plane.boot(plx_acb::plane::PlaneFacts { handle: true, player_type: 10 });
+            plane.boot_handle(plx_acb::plane::PlaneHandle::Uri,
+                plx_acb::plane::PlaneFacts { handle: true, player_type: 0 },
+                plx_acb::plane::HandleSeat { id: 0, initialized: true });
             (Self::with(Binding::Acb, sink, plane), sink, plane)
         }
         fn with(binding: Binding, display: &'static dyn DisplaySink,
-            plane: &'static plx_os::tv::plane::PlaneOwner) -> Self {
+            plane: &'static plx_acb::plane::PlaneOwner) -> Self {
             let clock = std::sync::Arc::new(AtomicU64::new(0));
             let bus = Box::leak(Box::new(Bus::new()));
             let driver = UriBackend::new(Config { transport: bus, display, plane,
@@ -2527,7 +2589,7 @@ mod tests {
     /// The firmware's completion callbacks of the bind's window and PLAYING calls (the ids the
     /// scripted sink answered `plane_finish` with).
     fn plane_tasks() -> (i64, i64) {
-        use plx_os::tv::sink::{SCRIPTED_DISPLAY_TASK, SCRIPTED_PLAYING_TASK};
+        use plx_acb::sink::{SCRIPTED_DISPLAY_TASK, SCRIPTED_PLAYING_TASK};
         (i64::from(SCRIPTED_DISPLAY_TASK), i64::from(SCRIPTED_PLAYING_TASK))
     }
 
@@ -2681,9 +2743,9 @@ mod tests {
         let (display, playing) = plane_tasks();
         let sink: &'static ScriptedPlaneSink =
             Box::leak(Box::new(ScriptedPlaneSink::new(PlaneUnload { rv: 1, task: 5 })));
-        let plane: &'static plx_os::tv::plane::PlaneOwner =
-            Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new()));
-        plane.boot(plx_os::tv::plane::PlaneFacts { handle: true, player_type: 0 });
+        let plane: &'static plx_acb::plane::PlaneOwner =
+            Box::leak(Box::new(plx_acb::plane::PlaneOwner::new()));
+        plane.boot(plx_acb::plane::PlaneFacts { handle: true, player_type: 0 });
         let mut rig = Rig::with(Binding::Unbound, sink, plane);
         rig.opened();
         assert_eq!(presented(&rig.service_plays()), 0);
@@ -2696,17 +2758,17 @@ mod tests {
     #[test]
     fn acb_start_refuses_unless_every_gate_fact_holds() {
         // The URI engine's handle as the boot recorded it; Feed's is irrelevant to this gate.
-        let boot = |handle, player_type, initialized| -> &'static plx_os::tv::plane::PlaneOwner {
-            let plane = Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new()));
-            plane.boot_handle(plx_os::tv::plane::PlaneHandle::Uri,
-                plx_os::tv::plane::PlaneFacts { handle, player_type },
-                plx_os::tv::plane::HandleSeat { id: 0, initialized });
+        let boot = |handle, player_type, initialized| -> &'static plx_acb::plane::PlaneOwner {
+            let plane = Box::leak(Box::new(plx_acb::plane::PlaneOwner::new()));
+            plane.boot_handle(plx_acb::plane::PlaneHandle::Uri,
+                plx_acb::plane::PlaneFacts { handle, player_type },
+                plx_acb::plane::HandleSeat { id: 0, initialized });
             plane
         };
         let scripted = || -> &'static ScriptedPlaneSink {
             Box::leak(Box::new(ScriptedPlaneSink::new(PlaneUnload { rv: 1, task: 5 })))
         };
-        let cases: [(&str, &'static ScriptedPlaneSink, &'static dyn DisplaySink, &'static plx_os::tv::plane::PlaneOwner); 4] = {
+        let cases: [(&str, &'static ScriptedPlaneSink, &'static dyn DisplaySink, &'static plx_acb::plane::PlaneOwner); 4] = {
             let (a, b, c, d) = (scripted(), scripted(), scripted(), scripted());
             [("a created handle is not an initialized one", a, a, boot(true, 0, false)),
              ("the measured sequence initialized player type 0", b, b, boot(true, 10, true)),
@@ -2726,13 +2788,13 @@ mod tests {
     /// What a normal boot leaves: Feed's handle (player type 10) booted and the URI engine's NOT. The
     /// sink answers `ids` to the creates it is asked for.
     fn boot_without_the_uri_handle(ids: &[std::os::raw::c_long])
-        -> (&'static ScriptedPlaneSink, &'static plx_os::tv::plane::PlaneOwner) {
+        -> (&'static ScriptedPlaneSink, &'static plx_acb::plane::PlaneOwner) {
         let sink: &'static ScriptedPlaneSink =
             Box::leak(Box::new(ScriptedPlaneSink::new(PlaneUnload { rv: 1, task: 5 })));
         sink.create_ids.lock().unwrap().extend(ids.iter().copied());
-        let plane: &'static plx_os::tv::plane::PlaneOwner =
-            Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new()));
-        plane.boot(plx_os::tv::plane::PlaneFacts { handle: true, player_type: 10 });
+        let plane: &'static plx_acb::plane::PlaneOwner =
+            Box::leak(Box::new(plx_acb::plane::PlaneOwner::new()));
+        plane.boot(plx_acb::plane::PlaneFacts { handle: true, player_type: 10 });
         (sink, plane)
     }
 
@@ -2749,7 +2811,7 @@ mod tests {
             std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default()
         });
         assert_eq!(sink.created_player_types(), [0], "player type 0, once");
-        assert!(plane.initialized(plx_os::tv::plane::PlaneHandle::Uri));
+        assert!(plane.initialized(plx_acb::plane::PlaneHandle::Uri));
         assert!(log.contains("acb handle=uri ptype=0 create=22 initialized=true\n"), "{log}");
         let mut second = Rig::with(Binding::Acb, sink, plane);
         assert_eq!(second.start(A), DispatchResult::Queued);
@@ -2866,7 +2928,7 @@ mod tests {
         assert!(events.iter().any(|event| matches!(event, DriverEvent::Observation { observation:
             Observation::Playback(Observed { value: Playback::ReadyAwaitPlay, .. }), .. })));
         assert_eq!(sink.calls(), ["plane_media_id m1"]);
-        assert_eq!(plane.phase(), plx_os::tv::plane::Phase::Bound);
+        assert_eq!(plane.phase(), plx_acb::plane::Phase::Bound);
         assert!(rig.driver.plane_owned(), "from the owner's grant on, the plane is this attempt's");
         for (t, expect) in [(199, 1), (200, 2), (399, 2), (400, 2), (599, 2), (600, 3), (899, 3), (900, 4)] {
             rig.at(t);
@@ -2926,7 +2988,7 @@ mod tests {
         assert!(sink.calls().is_empty(), "nothing binds before the service has loaded the media");
         rig.subscription_says(CAPTURED_LOAD_COMPLETED);
         assert_eq!(sink.calls(), ["plane_media_id m1"]);
-        assert_eq!(plane.phase(), plx_os::tv::plane::Phase::Bound);
+        assert_eq!(plane.phase(), plx_acb::plane::Phase::Bound);
         for t in [200, 400, 600, 900] { rig.at(t); rig.driver.poll(&rig.mt); }
         let len = captured_envelope().to_string().len();
         assert_eq!(sink.calls(), ["plane_media_id m1", "plane_loaded",
@@ -3018,9 +3080,9 @@ mod tests {
     fn acb_a_refused_bind_is_a_typed_failure_that_unloads_nothing() {
         let (mut rig, sink, plane) = Rig::acb();
         // Another backend (Feed, over its own handle) already holds the plane.
-        assert_eq!(plane.bind(sink, &rig.mt, plx_os::tv::plane::PlaneHandle::Feed,
-            plx_os::tv::plane::BindPolicy::Rebind, "other"),
-            plx_os::tv::plane::BindVerdict::Granted);
+        assert_eq!(plane.bind(sink, &rig.mt, plx_acb::plane::PlaneHandle::Feed,
+            plx_acb::plane::BindPolicy::Rebind, "other"),
+            plx_acb::plane::BindVerdict::Granted);
         rig.acb_loading();
         rig.bus.say("subscribe", ENVELOPE);
         let events = rig.driver.poll(&rig.mt);
@@ -3036,8 +3098,8 @@ mod tests {
         let (mut rig, sink, plane) = Rig::acb();
         // Feed's handle held the plane and is being released: the URI engine's bind waits for that
         // handle's UNLOADED.
-        plane.bind(sink, &rig.mt, plx_os::tv::plane::PlaneHandle::Feed,
-            plx_os::tv::plane::BindPolicy::Rebind, "previous");
+        plane.bind(sink, &rig.mt, plx_acb::plane::PlaneHandle::Feed,
+            plx_acb::plane::BindPolicy::Rebind, "previous");
         plane.unload(sink, &rig.mt);
         rig.acb_loading();
         rig.bus.say("subscribe", ENVELOPE);
@@ -3069,11 +3131,11 @@ mod tests {
         // The firmware's callback for the UNLOADED task (and another task's, which is no fence).
         sink.mailbox.push(4, 1);
         rig.driver.poll(&rig.mt);
-        assert_ne!(plane.phase(), plx_os::tv::plane::Phase::Released);
+        assert_ne!(plane.phase(), plx_acb::plane::Phase::Released);
         sink.mailbox.push(5, 1);
         let events = rig.driver.poll(&rig.mt);
         assert!(events.contains(&DriverEvent::Release { attempt: A, status: ReleaseStatus::Released }), "{events:?}");
-        assert_eq!(plane.phase(), plx_os::tv::plane::Phase::Released);
+        assert_eq!(plane.phase(), plx_acb::plane::Phase::Released);
         assert_eq!(rig.driver.exit_disposition(), ExitDisposition::Clean);
         assert!(!rig.driver.plane_owned());
     }
@@ -3111,12 +3173,12 @@ mod tests {
         rig.driver.poll(&rig.mt);
         rig.driver.dispatch(&rig.mt, A, rig.command, Operation::Stop(StopReason::Stop));
         rig.driver.poll(&rig.mt);
-        assert_eq!(plane.phase(), plx_os::tv::plane::Phase::Releasing);
+        assert_eq!(plane.phase(), plx_acb::plane::Phase::Releasing);
         // The owner measures its deadline on its own monotonic clock.
-        std::thread::sleep(std::time::Duration::from_millis(plx_os::tv::plane::RELEASE_FENCE_MS + 100));
+        std::thread::sleep(std::time::Duration::from_millis(plx_acb::plane::RELEASE_FENCE_MS + 100));
         let events = rig.driver.poll(&rig.mt);
         assert!(events.contains(&DriverEvent::Release { attempt: A, status: ReleaseStatus::Quarantined }), "{events:?}");
-        assert_eq!(plane.phase(), plx_os::tv::plane::Phase::Quarantined(plx_os::tv::plane::Why::Deadline));
+        assert_eq!(plane.phase(), plx_acb::plane::Phase::Quarantined(plx_acb::plane::Why::Deadline));
         assert_eq!(rig.driver.exit_disposition(), ExitDisposition::PreserveNativeOwnership);
         assert_eq!(sink.unload_count(), 1);
     }
@@ -3172,7 +3234,7 @@ mod tests {
         /// `VP_EXPORTED`) over a sink that records every window verb and accepts every placement.
         fn exported() -> (Self, &'static ScriptedWindowSink) {
             let sink: &'static ScriptedWindowSink = Box::leak(Box::new(ScriptedWindowSink::new(1)));
-            let plane = Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new()));
+            let plane = Box::leak(Box::new(plx_acb::plane::PlaneOwner::new()));
             (Self::with(Binding::Exported { canvas: FULL }, sink, plane), sink)
         }
     }
@@ -3191,7 +3253,7 @@ mod tests {
             display_evidence(Binding::Exported { canvas: FULL }, sink.window_mode()));
         assert!(exported.driver.display().is_ready(), "the scripted window sink is in the exported mode");
         assert!(!Rig::new().driver.display().is_ready(), "an unbound driver shows nothing");
-        let plane = Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new()));
+        let plane = Box::leak(Box::new(plx_acb::plane::PlaneOwner::new()));
         let elsewhere = Rig::with(Binding::Exported { canvas: FULL }, Box::leak(Box::new(NoSink)), plane);
         assert!(!elsewhere.driver.display().is_ready(),
             "an exported binding over a display that is not in the exported mode shows nothing");
@@ -3224,6 +3286,25 @@ mod tests {
             assert!(log.contains("uri: exported window placed src=1280x720 rv=1"), "{log}");
             assert!(log.contains("uri: exported window placed src=3840x2160 rv=1"), "{log}");
         });
+    }
+
+    /// A source good only as Dolby Vision (a Profile 7 whose demuxer may be patched) fails before the
+    /// first Play when the service reads it as anything else, so the route plays it on Standard; the
+    /// same report leaves an ordinary source alone.
+    #[test]
+    fn a_source_expected_as_dolby_vision_fails_when_the_service_reports_another_range() {
+        let failed = |expected: bool, hdr: &str| {
+            let (mut rig, _) = Rig::exported();
+            rig.opened();
+            rig.driver.dolby_vision_expected = expected;
+            rig.bus.say("subscribe", &CAPTURED_VIDEO_INFO.replace(r#""hdrType":"none""#, &format!(r#""hdrType":"{hdr}""#)));
+            rig.driver.poll(&rig.mt).contains(&DriverEvent::Observation { attempt: A,
+                observation: Observation::Failed(Failure::Backend) })
+        };
+        assert!(failed(true, "HDR10"));
+        assert!(failed(true, "none"));
+        assert!(!failed(true, "DolbyVision"));
+        assert!(!failed(false, "HDR10"));
     }
 
     #[test]
@@ -3271,7 +3352,7 @@ mod tests {
     #[test]
     fn only_the_exported_binding_creates_or_places_a_window() {
         let sink: &'static ScriptedWindowSink = Box::leak(Box::new(ScriptedWindowSink::new(1)));
-        let plane = Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new()));
+        let plane = Box::leak(Box::new(plx_acb::plane::PlaneOwner::new()));
         let mut rig = Rig::with(Binding::Unbound, sink, plane);
         rig.opened();
         rig.subscription_says(CAPTURED_VIDEO_INFO);
@@ -3284,7 +3365,7 @@ mod tests {
         fn with_caps(caps: Capabilities) -> Self {
             let clock = std::sync::Arc::new(AtomicU64::new(0));
             let bus = Box::leak(Box::new(Bus::new()));
-            let plane = Box::leak(Box::new(plx_os::tv::plane::PlaneOwner::new()));
+            let plane = Box::leak(Box::new(plx_acb::plane::PlaneOwner::new()));
             let driver = UriBackend::new(Config {
                 transport: bus,
                 display: Box::leak(Box::new(NoSink)),
@@ -3637,10 +3718,15 @@ mod tests {
     #[test]
     fn resolve_audio_handles_codec_aliases_channels_disambiguation_and_sole_tolerance() {
         assert_eq!(canonical_audio_codec("dca"), "dts");
+        assert_eq!(canonical_audio_codec("dca-ma"), "dts");
+        assert_eq!(canonical_audio_codec("dca_ma"), "dts");
         assert_eq!(canonical_audio_codec("dts-hd"), "dts");
+        assert_eq!(canonical_audio_codec("dts_hd"), "dts");
         assert_eq!(canonical_audio_codec("dtshd"), "dts");
         assert_eq!(canonical_audio_codec("dts-ma"), "dts");
+        assert_eq!(canonical_audio_codec("dts_ma"), "dts");
         assert_eq!(canonical_audio_codec("dts:x"), "dts");
+        assert_eq!(canonical_audio_codec("dtsx"), "dts");
         assert_eq!(canonical_audio_codec("ec-3"), "eac3");
         assert_eq!(canonical_audio_codec("e-ac3"), "eac3");
         assert_eq!(canonical_audio_codec("e-ac-3"), "eac3");
@@ -3719,6 +3805,132 @@ mod tests {
             SourceAudioTrack { language: Some("eng".into()), codec: Some("ac3".into()), channels: Some(6), sample_rate: None },
         ];
         assert!(choose_audio_index(13, 0, "eng", "aac", 2, &confirmed_lang_wrong_codec).is_err());
+    }
+
+    #[test]
+    fn canonical_audio_codec_and_choose_audio_index_handle_webos_dts_sourceinfo_variants() {
+        for raw in [
+            "dtsh",
+            "dtsl",
+            "dtse",
+            "private1-dts",
+            "dts_hd_ma",
+            "dts-hd-ma",
+            "dts_express",
+            "dts_x_p1",
+            "dts_x_p2",
+            "DTS_HD_MA",
+            "DTSL",
+            "DTSH",
+            "DTSE",
+            "PRIVATE1-DTS",
+            "DTS_EXPRESS",
+            "DTS_X_P1",
+            "DTS_X_P2",
+        ] {
+            assert_eq!(canonical_audio_codec(raw), "dts", "raw codec {raw:?} must map to dts");
+        }
+
+        for native_codec in [
+            "dts_hd_ma",
+            "dtsl",
+            "dtsh",
+            "dtse",
+            "dts_express",
+            "dts_x_p1",
+            "dts_x_p2",
+            "private1-dts",
+        ] {
+            let tracks = vec![
+                SourceAudioTrack {
+                    language: Some("eng".into()),
+                    codec: Some(native_codec.into()),
+                    channels: Some(6),
+                    sample_rate: Some(48),
+                },
+                SourceAudioTrack {
+                    language: Some("eng".into()),
+                    codec: Some("ac3".into()),
+                    channels: Some(6),
+                    sample_rate: Some(48),
+                },
+            ];
+            assert_eq!(
+                choose_audio_index(15540, 0, "eng", "dca", 6, &tracks),
+                Ok(0),
+                "PMS dca must match sourceInfo {native_codec:?}"
+            );
+            assert_eq!(
+                choose_audio_index(15541, 0, "eng", "dca-ma", 6, &tracks),
+                Ok(0),
+                "PMS dca-ma must match sourceInfo {native_codec:?}"
+            );
+        }
+
+        // Codec mismatch error includes received sourceInfo codecs from pre-codec candidates only.
+        let mismatch_tracks = vec![
+            SourceAudioTrack {
+                language: Some("jpn".into()),
+                codec: Some("ac3".into()),
+                channels: Some(6),
+                sample_rate: Some(48),
+            },
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some("aac".into()),
+                channels: Some(2),
+                sample_rate: Some(48),
+            },
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some("eac3".into()),
+                channels: Some(6),
+                sample_rate: Some(48),
+            },
+        ];
+        let err = choose_audio_index(15542, 0, "eng", "dca", 6, &mismatch_tracks).unwrap_err();
+        assert_eq!(
+            err,
+            "no sourceInfo audio track matches codec \"dca\" (got: [\"aac\", \"eac3\"])"
+        );
+
+        // Overlong or non-codec-shaped service text is replaced with "<other>" before logging.
+        let overlong = "a".repeat(CODEC_LOG_WORD_CHARS + 1);
+        assert_eq!(log_codec_word(None), "<none>");
+        assert_eq!(log_codec_word(Some("  mp4a.40.2  ")), "mp4a.40.2");
+        assert_eq!(log_codec_word(Some("dts_hd_ma")), "dts_hd_ma");
+        assert_eq!(log_codec_word(Some("")), "<other>");
+        assert_eq!(log_codec_word(Some("   ")), "<other>");
+        assert_eq!(log_codec_word(Some(&overlong)), "<other>");
+        assert_eq!(log_codec_word(Some("203.0.113.10")), "<other>");
+        assert_eq!(log_codec_word(Some("http://example.invalid/path?X-Plex-Token=abc")), "<other>");
+        assert_eq!(log_codec_word(Some("unexpected error text")), "<other>");
+
+        let tainted_tracks = vec![
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some("http://example.invalid:32400/library?X-Plex-Token=redacted".into()),
+                channels: Some(2),
+                sample_rate: Some(48),
+            },
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some(overlong),
+                channels: Some(6),
+                sample_rate: Some(48),
+            },
+            SourceAudioTrack {
+                language: Some("eng".into()),
+                codec: Some("aac".into()),
+                channels: Some(2),
+                sample_rate: Some(48),
+            },
+        ];
+        let err = choose_audio_index(15543, 0, "eng", "dca", 6, &tainted_tracks).unwrap_err();
+        assert_eq!(
+            err,
+            "no sourceInfo audio track matches codec \"dca\" (got: [\"<other>\", \"<other>\", \"aac\"])"
+        );
     }
 
     #[test]

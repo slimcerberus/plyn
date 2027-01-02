@@ -479,7 +479,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.plex"
   },
   "settings.legal.privacy.plex_body": {
-    "value": "Plyn is an independent client for Plex. To sign you in, discover servers and provide Plex account features, the app communicates directly with Plex services. Plex processes information received by those services under Plex’s own Privacy Policy. Plyn’s developer does not receive that information.\n\nContinue Watching artwork. For each title in a Continue Watching row, Plyn asks Plex’s catalog (discover.provider.plex.tv) for the title’s own cover artwork. The request carries the title’s Plex catalog identifier (which your Plex Media Server lists with the title), the language of the app, the app’s client identifier and, only when the profile has one, its Plex account token, so it tells Plex which titles are in the Continue Watching row of the profile in use. Your Plex Media Server then fetches the picture itself from the image host that Plex’s answer names. The request is made when a title’s card is first shown and this television has no saved answer for it; again when the saved answer is more than a day old and the card is shown; again on a later start or after a profile switch when an earlier attempt saved nothing, and when the card is shown again after Plex’s catalog could not be reached (at most once every 45 seconds while it cannot be reached); and again after the saved artwork was removed to make room, by signing out, or by changing the app’s language. Plyn’s developer does not receive these requests.",
+    "value": "Plyn is an independent client for Plex. To sign you in, discover servers and provide Plex account features, the app communicates directly with Plex services. Plex processes information received by those services under Plex’s own Privacy Policy. Plyn’s developer does not receive that information.\n\nContinue Watching artwork. For each title in a Continue Watching row, Plyn asks Plex’s catalog (discover.provider.plex.tv) for the title’s own cover artwork. The request carries the title’s Plex catalog identifier (which your Plex Media Server lists with the title), the language of the app, the app’s client identifier and, only when the profile has one, its Plex account token, so it tells Plex which titles are in the Continue Watching row of the profile in use. Your Plex Media Server then fetches the picture itself from the image host that Plex’s answer names. The request is made when a title’s card is first shown and this television has no saved answer for it; again when the saved answer is more than a day old and the card is shown; again on a later start or after a profile switch when an earlier attempt saved nothing, and when the card is shown again after Plex’s catalog could not be reached (at most once every 45 seconds while it cannot be reached); and again after the saved artwork was removed to make room, by signing out, or by changing the app’s language. Plyn’s developer does not receive these requests.\n\nSearch. While a profile with a Plex account is in use, Plyn also asks Plex’s catalog (discover.provider.plex.tv) for movies and shows matching what you type in Search, so it can show titles that are not on your servers. The request is made once you stop typing and carries the search text, the app’s client identifier and the profile’s Plex account token, so it tells Plex what the profile searched for. One of the Plex Media Servers that answered the search, which can be a server shared with you, then fetches the posters of the titles shown itself, from the image hosts that Plex’s answer names. Nothing is sent for a profile without a Plex account. Plyn’s developer does not receive these requests.\n\nTitles not on your servers. When you open the page of a movie or show that none of your servers holds, Plyn asks Plex’s catalog (discover.provider.plex.tv) for that title’s details. The request carries the title’s catalog identifier, the app’s client identifier and the profile’s Plex account token, so it tells Plex which title was opened. One of your Plex Media Servers, which can be a server shared with you, then fetches the title’s pictures (its artwork, logo and cast photos) itself, from the image hosts that Plex’s answer names. Nothing is sent for a profile without a Plex account. Plyn’s developer does not receive these requests.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.plex_body"
   },
   "settings.legal.privacy.plex_link": {
@@ -1014,6 +1014,26 @@
   "settings.audio.prefer_forced.short": {
     "value": "Prefer forced",
     "description": "Settings, consent or sign-in UI: a SHORT trailing value shown beside the 'Forced Subtitles' row label (not the picker, which still uses the long settings.audio.prefer_forced string). Keep it a few words in the same grammatical form as its sibling Forced Subtitles values."
+  },
+  "settings.audio.group_profile": {
+    "value": "This profile",
+    "description": "Header for the local playback settings of the current profile, separate from the Plex account settings."
+  },
+  "settings.audio.automatic_forced": {
+    "value": "Forced subtitles by audio",
+    "description": "Local per-profile setting; short row label for automatically selecting only a forced subtitle matching the current audio."
+  },
+  "settings.audio.automatic_forced.copy": {
+    "value": "Uses forced subtitles matching the playing audio language, or none if no match exists (never full subtitles). Applies only on this TV without changing your Plex account. Explicit picks in the player, pre-play selections, remembered show choices, and selected external subtitles take priority.",
+    "description": "Settings explanation under the Automatic forced subtitles picker title."
+  },
+  "settings.audio.local_override_detail": {
+    "value": "Not used here",
+    "description": "Short, single-line status under Subtitle mode when the local forced-subtitles-by-audio setting is on. The focused row explains why."
+  },
+  "settings.audio.local_override_focus": {
+    "value": "These values still sync with Plex for other apps. On this TV, Forced subtitles by audio takes priority over Plex’s automatic settings.",
+    "description": "Focus description for the three Plex subtitle settings while the local override is active. The rows remain editable."
   },
   "settings.audio.only_forced": {
     "value": "Only forced subtitles",
@@ -1776,7 +1796,7 @@
     "description": "Playback settings row for sending DTS 5.1 core or high-bitrate eARC audio to a compatible receiver."
   },
   "settings.playback.receiver_audio.copy": {
-    "value": "Requires Direct Play Auto and Standard. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC (DTS-HD MA/DTS:X, TrueHD/Atmos): rooted webOS 6 with earc_route. Stops and reopens if sound output changes.",
+    "value": "Requires Direct Play Auto and Standard. DTS 5.1 core: webOS 5/6 ARC or optical. High-bitrate eARC (DTS-HD MA/DTS:X, TrueHD/Atmos): rooted webOS 6 (26: TrueHD only) with earc_route. Stops and reopens if sound output changes.",
     "description": "Explanation shown for the receiver audio passthrough setting."
   },
   "settings.playback.receiver_audio.off": {
@@ -1832,7 +1852,7 @@
     "description": "Trailing value of the Default quality row while Force Direct Play is on: the choice is overridden. One short word."
   },
   "settings.audio.page_copy": {
-    "value": "Audio and subtitle language preferences sync with your Plex account. Playback settings belong to each profile.",
-    "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, the Style group belongs to each profile. Two sentences."
+    "value": "Audio and subtitle language preferences sync with your Plex account. This profile and Style apply only on this TV.",
+    "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, This profile and Style belong to each profile. Two sentences."
   }
 }

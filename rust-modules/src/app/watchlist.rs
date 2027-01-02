@@ -271,6 +271,7 @@ impl Bridge<'_> {
         match out {
             CatalogOut::Add { hex } => self.watchlist_add(hex),
             CatalogOut::Remove { hex } => self.watchlist_press(hex, Intent::Remove),
+            CatalogOut::Reread { hex } => self.catalog_reread(hex),
         }
     }
 
@@ -381,6 +382,30 @@ impl Bridge<'_> {
             catalog: Some(catalog),
             watchlist,
         })
+    }
+
+    /// The hold menu of a Search catalog title (`hit`, drawn at `rect` on the page `entry`): the
+    /// catalog rows, as a Watchlist tile with no playable copy gets them (`ItemMenuKind::Catalog`, no
+    /// PMS identity), the title's state the catalog lane's ("Not on your servers" when every server
+    /// answered without it), and the membership row the Watchlist store's answer for its catalog id
+    /// (`Self::watchlist_face`: none while the list cannot be read).
+    pub(crate) fn search_catalog_menu_arg(
+        &mut self, hit: &plx_data::search::catalog::CatalogHit, entry: EntryId, focus: Option<FocusKey<u32>>,
+        rect: Option<plx_ui::Rect>,
+    ) -> plx_screens::registry::ItemMenuArg {
+        self.watchlist_open_if_idle();
+        plx_screens::registry::ItemMenuArg {
+            sid: plx_plex::plex::ServerId::UNSET,
+            rk: String::new(),
+            kind: ItemMenuKind::Catalog { state: hit.state },
+            host: entry,
+            focus,
+            anchor: anchor_bits(rect),
+            loaded_episode: false,
+            from_home: false,
+            catalog: Some(plx_screens::registry::CatalogRef { guid: hit.guid.clone(), kind: hit.kind, title: hit.title.clone() }),
+            watchlist: self.watchlist_face(Some(hit.hex), hit.kind, false),
+        }
     }
 
     /// The catalog row the PMS item menu is built over for a tile whose copy is `copy`: identity
@@ -515,7 +540,11 @@ impl Bridge<'_> {
         };
         let Some(inst) = d.nav.entry_mut(id).and_then(|e| e.inst.as_mut()) else { return };
         let instance = inst.id;
-        let Some(screen) = inst.screen.as_any_mut().and_then(|a| a.downcast_mut::<plx_screens::catalog::CatalogScreen>())
+        // The catalog page is the regular Detail page of a title no server holds (discussion #1659):
+        // it reads the record and load from `AppViews::catalog`, and this feed opens the read on a new
+        // mount and hands it the membership its pill wears.
+        let Some(screen) = inst.screen.as_any_mut().and_then(|a| a.downcast_mut::<plx_screens::detail::DetailScreen>())
+            .filter(|page| page.catalog() == Some(hex))
             else { return };
         if self.retained.catalog_seat != Some(instance) {
             self.retained.catalog_seat = Some(instance);
@@ -523,19 +552,10 @@ impl Bridge<'_> {
             // The page's membership needs the list: read it again on every mount, like the tab does.
             self.stores.watchlist.run_with_input(WatchlistCmd::Open, &Self::watchlist_input());
         }
-        // The status line follows the title's tile on the Watchlist (a match landing or a server
-        // going offline moves it), the record's date rule only for a title not on the list read.
-        let mut load: plx_screens::catalog::Load = (&self.stores.catalog.load).into();
-        if let (plx_screens::catalog::Load::Loaded { status, .. }, Some(tile)) =
-            (&mut load, self.stores.catalog.tile_status(&self.stores.watchlist))
-        {
-            *status = tile.into();
-        }
-        let mut changed = screen.input(plx_screens::catalog::CatalogViewModel {
-            load,
-            membership: self.stores.catalog.membership(&self.stores.watchlist).into(),
-        });
-        changed |= screen.set_art_server(self.stores.watchlist.view().art_server());
+        // The record, its load and the title's status are the page's reads of the catalog view, so a
+        // landing reaches it as the catalog store's own notice (`Stores::take_notices`); the
+        // membership the pill wears is the one value fed here.
+        let changed = screen.set_watchlist(self.stores.catalog.membership(&self.stores.watchlist));
         if changed { note_feed_landing(d, StoreId::Catalog); }
     }
 

@@ -16,7 +16,7 @@
 //! HTTP, deadline and transport causes for route policy.
 use super::client::{Client, JsonDeadlineOutcome, JsonStatusOutcome, QueryBuilder, StreamUrl};
 use super::models::MediaContainer;
-use super::params::{Ceiling, TranscodeDelivery, TranscodeSource, TranscodeSpec};
+use super::params::{Ceiling, TranscodeDelivery, TranscodeSource, TranscodeSpec, TranscodeSubtitles};
 use super::probe::Location;
 
 // `DP_AUDIO_CODECS` — the AUDIO codec set the buffer-feed pipeline decodes — is defined in
@@ -170,7 +170,28 @@ pub fn direct_play_video_codecs(caps: &plx_os::devcaps::Caps) -> Vec<&'static st
     v
 }
 
-/// Capability profile (X-Plex-Client-Profile-Extra, raw form — the QueryBuilder encodes it),
+/// PMS scopes audio carried by a video profile as `videoAudioCodec` (Plex-for-Kodi's
+/// `plexplayer.py` uses this scope for `audio.channels` too); `audioCodec` is not a valid scope.
+pub(super) fn audio_limit(codec: &str, name: &str, value: u32) -> String {
+    format!(
+        "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name={name}&value={value}&replace=true)"
+    )
+}
+
+/// Companion to an `audio.samplingRate` bound on an encode target (#1822): PMS 1.43.6.11212
+/// treats an omitted `samplingRate` as passing a plain `upperBound`, then encodes AAC at its
+/// table top (96 kHz), which LG sets refuse (`pipeline_error=100`). `isRequired=true` makes an
+/// unstated rate violate the bound; `onlyTranscodes=true` keeps it off direct play and audio copy
+/// (matching `devcaps::audio_track_fits`); omitting `replace=true` skips PMS dedup so this rule
+/// sits beside the base `replace=true` bound and never replaces it.
+pub(super) fn unstated_rate_bound(codec: &str) -> String {
+    format!(
+        "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name=audio.samplingRate&value={}&isRequired=true&onlyTranscodes=true)",
+        plx_os::devcaps::AUDIO_RATE_CEILING
+    )
+}
+
+/// Capability profile (raw X-Plex-Client-Profile-Extra, encoded only when sent in the query),
 /// as a PURE function of the device's decode capabilities: direct-play an MKV or MP4 whose video
 /// the SoC decodes (H264 everywhere; HEVC when its table says so, VP9 / AV1 when the table lists
 /// their rows) and audio is in the caps subset, subs SRT/ASS — plus a transcode target so a source we
@@ -204,9 +225,11 @@ pub fn direct_play_video_codecs(caps: &plx_os::devcaps::Caps) -> Vec<&'static st
 /// * **`audio.samplingRate` upper bound** — `devcaps::AUDIO_RATE_CEILING` (48 kHz, #951) on each
 ///   codec of the target's `audioCodec` list and each lossy app-decoded row that
 ///   `devcaps::audio_rate_bounded` names (all but DTS, TrueHD and FLAC, ALAC and LPCM, which the app
-///   resamples itself, `devcaps::pcm_load_rate`), so PMS converts a faster track.
-///   `devcaps::audio_track_fits` is the local counterpart: a path that skips `/decision` cannot
-///   direct-play what this has the server convert.
+///   resamples itself, `devcaps::pcm_load_rate`), so PMS converts a faster track. Each rate-bounded
+///   encode target also carries an `isRequired=true&onlyTranscodes=true` companion without `replace`
+///   (#1822), so an unstated source rate is held to the ceiling when encoding while direct play and
+///   audio copy stay untouched (`devcaps::audio_track_fits` is the local counterpart and passes an
+///   unstated rate too).
 ///
 /// The target's codec lists are FALLBACK CHAINS, not single choices, and the order encodes the
 /// whole free-vs-Plex-Pass story (issue #22, found on a reviewer's server):
@@ -225,16 +248,27 @@ pub fn direct_play_video_codecs(caps: &plx_os::devcaps::Caps) -> Vec<&'static st
 ///   decode — the same wrong-side failure #22 was, pointed the other way. With a VP9 or AV1 row the
 ///   chain also ends in trailing copy lanes (`hevc,h264,vp9,av1`, or `h264,vp9,av1` on a SoC
 ///   without HEVC): vp9 and av1 are only ever copy lanes, never the encode head.
-/// * `audioCodec=ac3,eac3,aac` (the caps subset, ac3-preferred order) — same rule on the audio
-///   lane: MDE logged "Cannot direct stream audio stream due to codec aac when profile only
-///   allows ac3" and re-encoded audio that the pipeline decodes natively. The list is exactly
-///   the caps audio subset, so anything copied is something we both feed and decode; a track
-///   that genuinely needs encoding (TrueHD or unsupported DTS) goes to the first entry.
+/// * `audioCodec=ac3,eac3,aac` (the caps subset, ac3-first order) — same rule on the audio copy
+///   lane: MDE logged "Cannot direct stream audio stream due to codec aac when profile only allows
+///   ac3" and re-encoded audio that the pipeline decodes natively. The list is exactly the caps
+///   audio subset, so anything copied is something we both feed and decode. For a track that
+///   genuinely needs encoding, PMS 1.43.6.11212's encoder rank (`0x100d17b34`) scores `aac` above
+///   `ac3`/`eac3`, so an unknown-channel source picks `aac` regardless of list order.
 ///
 /// The Load payload cannot drift whatever PMS chooses: `route.rs` reads the OUTPUT codecs off
 /// the /decision response (`decision_codecs`) and describes those, not the profile's wish.
 fn profile_for_delivery(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery) -> String {
-    profile_with(caps, delivery, false)
+    profile_with(caps, delivery, false, false)
+}
+
+/// The text subtitle codecs a remux may carry INSIDE its MKV ([`TranscodeSubtitles::Embedded`]).
+/// SubRip only: an ASS track needs the fonts attached to the original file, which a remux drops,
+/// and the picture formats have not been measured on this path.
+const EMBED_SUBTITLE_CODECS: &str = "srt,subrip";
+
+/// [`profile_for_delivery`] for one transcode request: a remux that carries its subtitle says so.
+fn profile_for_spec(s: &TranscodeSpec) -> String {
+    profile_with(s.caps, s.contract.delivery, false, s.subtitles.is_embedded())
 }
 
 /// [`profile_for_delivery`], with `dts_fed_as_core` saying whether a DTS track the server leaves alone
@@ -242,7 +276,14 @@ fn profile_for_delivery(caps: &plx_os::devcaps::Caps, delivery: TranscodeDeliver
 /// DTS-family width ([`plx_os::devcaps::profile_audio_channels`], #1537). Only the direct-play ask
 /// says so ([`profile_for`]): an encoder session's output may go to the TV's own player (the URI
 /// backend's server legs), which reads a copied DTS-HD stream whole, so it keeps the row as it is.
-fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_fed_as_core: bool) -> String {
+///
+/// `embed_subtitle` asks PMS to carry the selected text subtitle in the progressive MKV. Both halves
+/// of the target matter (docs/pms-api.md M11): PMS copies the subtitle only for `container=mkv` WITH
+/// a `subtitleCodec`; `container=matroska` answers `unavailable` whatever codecs are listed. Every
+/// other request keeps the `matroska` spelling it always sent.
+fn profile_with(
+    caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_fed_as_core: bool, embed_subtitle: bool,
+) -> String {
     let dp_video = direct_play_video_codecs(caps).join(",");
     // The table-gated copy codecs, in list order. Each one is advertised only when the table
     // carries ITS row, and each brings the row's own bound (see `row_limits`).
@@ -304,7 +345,7 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
     }
     let mut dp_audio = caps.audio.split(',').map(profile_codec_name).collect::<Vec<_>>().join(",");
     let receiver_only_dts =
-        dts_fed_as_core && (caps.receiver.dts_core || caps.receiver.hbr) && !caps.audio_has("dts");
+        dts_fed_as_core && (caps.receiver.dts_core || caps.receiver.hbr_dts) && !caps.audio_has("dts");
     if receiver_only_dts {
         if !dp_audio.is_empty() {
             dp_audio.push(',');
@@ -318,9 +359,10 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
         }
         dp_audio.push_str("truehd");
     }
-    // ac3 first — the preferred ENCODE target — then the rest of the caps subset as copy lanes.
-    // opus is only ever a copy lane: last, so it can never be the encode head. The fixed HLS
-    // rendition is AAC whatever the caps list, so its rate bound below must not depend on them.
+    // ac3 first, then the rest of the caps subset as copy lanes (note: on unknown-channel sources
+    // PMS 1.43.6.11212's encoder rank still scores `aac` above `ac3`/`eac3`). opus is only ever a
+    // copy lane: last, so it can never be the encode head. The fixed HLS rendition is AAC whatever
+    // the caps list, so its rate bounds below must not depend on them.
     let target_audio_codecs: Vec<&str> = match delivery {
         TranscodeDelivery::ProgressiveMkv => ["ac3", "eac3", "aac", "dts", "opus"]
             .into_iter()
@@ -330,11 +372,6 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
         TranscodeDelivery::FixedHls { .. } => vec!["aac"],
     };
     let target_audio = target_audio_codecs.join(",");
-    // PMS scopes audio carried by a video profile as videoAudioCodec (Plex-for-Kodi's
-    // plexplayer.py uses this scope for audio.channels too); audioCodec is not a valid scope.
-    let audio_limit = |codec: &str, name: &str, value: u32| format!(
-        "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name={name}&value={value}&replace=true)"
-    );
     let audio_limits = caps.audio_channels.iter()
         .filter(|(codec, _)| caps.audio_has(codec))
         .map(|(codec, channels)| {
@@ -344,10 +381,13 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
         .collect::<String>();
     // The rate ceiling (`devcaps::AUDIO_RATE_CEILING`, #951) goes on every codec of the transcode
     // target list and every lossy app-decoded row that `devcaps::audio_rate_bounded` names, the same
-    // set the local gate (`devcaps::audio_track_fits`) holds a track to: PMS converts above it. The
-    // PCM codecs are not in it: the app resamples a faster FLAC, ALAC or LPCM track to the PCM
-    // input's top rate (`devcaps::pcm_load_rate`), so only their channel limit above is sent, and a
-    // PCM rate under the ceiling that is not in the PCM table is refused by the planner instead.
+    // set the local gate (`devcaps::audio_track_fits`) holds a track to: PMS converts above it. Each
+    // rate-bounded encode target then gets [`unstated_rate_bound`] (#1822) beside its `replace=true`
+    // rule so an unstated source rate is held to the ceiling when encoding without touching direct
+    // play or audio copy. The PCM codecs are not in it: the app resamples a faster FLAC, ALAC or
+    // LPCM track to the PCM input's top rate (`devcaps::pcm_load_rate`), so only their channel limit
+    // above is sent, and a PCM rate under the ceiling that is not in the PCM table is refused by the
+    // planner instead.
     let mut audio_limits = audio_limits
         + &plx_os::devcaps::PCM_AUDIO_CODECS
             .split(',')
@@ -357,12 +397,15 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
             .filter(|c| plx_os::devcaps::audio_rate_bounded(c))
             .map(|codec| audio_limit(codec, "audio.samplingRate", plx_os::devcaps::AUDIO_RATE_CEILING))
             .collect::<String>();
+    for codec in target_audio_codecs.iter().copied().filter(|c| plx_os::devcaps::audio_rate_bounded(c)) {
+        audio_limits.push_str(&unstated_rate_bound(codec));
+    }
     // Direct-play-only receiver passthrough: admit DTS (48 kHz for core-only, up to 192 kHz when
     // HBR is admitted) and TrueHD (up to 8 ch when HBR is admitted) in `profile_for` without ever
     // adding them to `add-transcode-target` (`profile_for_delivery` never enters here).
     if receiver_only_dts {
         audio_limits.push_str(&audio_limit("dca", "audio.channels", plx_os::devcaps::DTS_HD_CHANNELS));
-        if caps.receiver.hbr {
+        if caps.receiver.hbr_dts {
             audio_limits.push_str(&audio_limit("dca", "audio.samplingRate", 192_000));
         } else {
             audio_limits.push_str(&format!(
@@ -377,7 +420,13 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
     let target = match delivery {
         TranscodeDelivery::ProgressiveMkv => format!(
             "add-transcode-target(type=videoProfile&context=streaming&protocol=http\
-             &container=matroska&videoCodec={target_video}&audioCodec={target_audio})"
+             &container={container}&videoCodec={target_video}&audioCodec={target_audio}{subtitle})",
+            container = if embed_subtitle { "mkv" } else { "matroska" },
+            subtitle = if embed_subtitle {
+                format!("&subtitleCodec={EMBED_SUBTITLE_CODECS}")
+            } else {
+                String::new()
+            },
         ),
         // This is the exact narrow target measured against the configured PMS. HLS adaptation is
         // encoder-session replacement, so this target intentionally exposes one H.264/AAC
@@ -405,7 +454,7 @@ fn profile_with(caps: &plx_os::devcaps::Caps, delivery: TranscodeDelivery, dts_f
 /// The profile of the direct-play ask ([`Client::mde_decision`]): only the Feed backend direct-plays
 /// what it admits, so a DTS track is fed as its core ([`profile_with`]).
 fn profile_for(caps: &plx_os::devcaps::Caps) -> String {
-    profile_with(caps, TranscodeDelivery::ProgressiveMkv, true)
+    profile_with(caps, TranscodeDelivery::ProgressiveMkv, true, false)
 }
 
 /// The forced-direct-play profile: the engine's own formats, no device limits, no transcode
@@ -580,16 +629,24 @@ impl Client {
         if s.contract.audio.normalize_loudness {
             q = q.int("normalizeLoudness", 1);
         }
-        if s.subtitle_stream_id > 0 {
-            // burned in (Plex's default decision for our profile — no soft-sub support advertised)
-            q = q
-                .int("subtitleStreamID", s.subtitle_stream_id)
-                .int("subtitleSize", 100)
-                .str("subtitles", "burn");
-        } else if s.client_subtitles {
-            // UNMEASURED on a transcode leg (docs/pms-api.md M8): the spelling is the MDE
-            // handshake's client-rendered mode (`mde_decision`), not a value first sent here.
-            q = q.int("subtitleStreamID", 0).str("subtitles", "none");
+        match s.subtitles {
+            TranscodeSubtitles::Burn(id) if id > 0 => {
+                // burned in (Plex's default decision for our profile — no soft-sub support advertised)
+                q = q
+                    .int("subtitleStreamID", id)
+                    .int("subtitleSize", 100)
+                    .str("subtitles", "burn");
+            }
+            TranscodeSubtitles::Embedded(id) if id > 0 => {
+                // carried as a text track inside the remux; the app draws it (docs/pms-api.md M11)
+                q = q.int("subtitleStreamID", id).str("subtitles", "embedded");
+            }
+            _ => {
+                // Measured on PMS 1.43.6 (2026-12-29): `subtitles=none` suppresses burning any
+                // server-selected or auto-selected subtitle across remux, re-encode, and HLS, and
+                // keeps video `copy` on `start.mkv` without needing `PUT subtitleStreamID=0`.
+                q = q.str("subtitles", "none");
+            }
         }
         q = q
             .str("session", s.encoder_session)
@@ -597,7 +654,7 @@ impl Client {
         q = self
             .playback_identity(q)
             .str("X-Plex-Client-Profile-Name", "Generic")
-            .str("X-Plex-Client-Profile-Extra", &profile_for_delivery(s.caps, s.contract.delivery));
+            .str("X-Plex-Client-Profile-Extra", &profile_for_spec(s));
         if let Some(offset) = s.offset.wire_seconds() {
             q = q.str("offset", &offset);
         }
@@ -621,9 +678,8 @@ impl Client {
     ///
     /// `subtitles=none` is the client-rendered mode. Omitting it leaves PMS on `auto`, and
     /// 1.43.4 HTTP 400s `hasMDE`+`directPlay` when the part already has a selected subtitle
-    /// (`invalid subtitle setting 'auto'`). That `None` fail-closes Original into remux and a
-    /// PUT `subtitleStreamID=0` (unless the selected subtitle is a sidecar the app draws, whose
-    /// id the start keeps). `burn` would force a transcode.
+    /// (`invalid subtitle setting 'auto'`). That `None` fail-closes Original into remux.
+    /// `burn` would force a transcode.
     ///
     /// `caps` is the attempt's capability value: the profile the server reads is built from it, so
     /// it is the value the plan that asks this question chose its track from.
@@ -683,14 +739,17 @@ impl Client {
             .opt_int("audioStreamID", audio_stream_id)
             .int("subtitleStreamID", subtitle_stream_id)
             .str("subtitles", "none");
-        let q = self
-            .playback_identity(q)
-            .str("X-Plex-Client-Profile-Name", "Generic")
-            .str(
-                "X-Plex-Client-Profile-Extra",
-                &if forced { forced_direct_profile_for(caps) } else { profile_for(caps) },
-            );
-        match self.get_json_status(&q.build()) {
+        let q = self.playback_identity(q).str("X-Plex-Client-Profile-Name", "Generic");
+        // A full TV profile can push the percent-encoded request line past 4 KiB
+        // and get HTTP 400 before PMS evaluates the item. Send the same raw
+        // profile as a Plex header. Force has a small, separately tested query.
+        let result = if forced {
+            self.get_json_status(&q.str("X-Plex-Client-Profile-Extra", &forced_direct_profile_for(caps)).build())
+        } else {
+            let profile = format!("X-Plex-Client-Profile-Extra: {}", profile_for(caps));
+            self.get_json_status_with_headers(&q.build(), &[&profile])
+        };
+        match result {
             JsonStatusOutcome::Response { parsed: Some(mc), .. } => Some(mc),
             JsonStatusOutcome::Response { status, parsed: None } => {
                 if !(200..300).contains(&status) {
@@ -856,12 +915,32 @@ impl Client {
             _ => None,
         }
     }
+
+    /// Deadline-bounded twin of [`Client::transcode_session_present`]: passes `deadline` down to
+    /// [`Client::get_status_until`] so a slow `/ping` cannot outlast a caller-owned cleanup budget.
+    #[track_caller]
+    pub fn transcode_session_present_until(
+        &self,
+        session: &str,
+        deadline: std::time::Instant,
+    ) -> Option<bool> {
+        if session.is_empty() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let q = QueryBuilder::new("/video/:/transcode/universal/ping").str("session", session);
+        match self.get_status_until(&q.build(), deadline)? {
+            200..=299 => Some(true),
+            404 => Some(false),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         link_policy, Ceiling, Client, LinkPolicy, Location, TranscodeDelivery, TranscodeSource, TranscodeSpec,
+        TranscodeSubtitles,
     };
     use plx_os::devcaps::Caps;
     use crate::plex::{AudioEnhancements, EncodeContract, Origin, ServerId};
@@ -923,8 +1002,7 @@ mod tests {
             },
             caps: assumed_caps(),
             audio_stream_id: 0,
-            subtitle_stream_id: 0,
-            client_subtitles: false,
+            subtitles: TranscodeSubtitles::None,
             offset: crate::plex::TranscodeOffset::Fresh,
         }
     }
@@ -1011,6 +1089,77 @@ mod tests {
             );
         }
         server.join().unwrap();
+    }
+
+    // Dev-only: see the comment on `transcode_ping_distinguishes_present_absent_and_unknown_cleanup_state`.
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn transcode_ping_until_respects_deadline_and_maps_status() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (client, rx, server) =
+            loopback_pms(&["200 OK", "404 Not Found", "500 Internal Server Error"]);
+        let live_deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(client.transcode_session_present_until("", live_deadline), None);
+        assert_eq!(
+            client.transcode_session_present_until("expired", Instant::now()),
+            None,
+            "an already-expired deadline must return None without contacting PMS",
+        );
+        assert_eq!(client.transcode_session_present_until("enc-1", live_deadline), Some(true));
+        assert_eq!(client.transcode_session_present_until("enc-2", live_deadline), Some(false));
+        assert_eq!(client.transcode_session_present_until("enc-3", live_deadline), None);
+        for expected in ["enc-1", "enc-2", "enc-3"] {
+            let line = rx.recv().expect("captured ping");
+            assert!(
+                line.contains(&format!(
+                    "/video/:/transcode/universal/ping?session={expected}&X-Plex-Token=tok"
+                )),
+                "{line}",
+            );
+        }
+        server.join().unwrap();
+
+        // A stalled `/ping` must abort at the caller deadline instead of waiting out the default timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port() as i32;
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let stalled_server = std::thread::spawn(move || {
+            let (stream, _) = plx_base::testnet::accept_within(
+                &listener,
+                plx_base::testnet::CLIENT_WAIT,
+            )
+            .expect("accept");
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+        let slow_client = Client::new(
+            ServerId::from_raw(2),
+            "mach",
+            Origin::http("127.0.0.1", port),
+            "tok",
+            "cid",
+        );
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(120);
+        assert_eq!(slow_client.transcode_session_present_until("stalled", deadline), None);
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        stalled_server.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled /ping must stop near the 120 ms deadline, took {elapsed:?}",
+        );
     }
 
     /// A physical `/stop` is not enough to return the bandwidth PMS charged to this playback.
@@ -1146,22 +1295,44 @@ mod tests {
         assert!(!q.contains("directStream=0"), "{q}");
     }
 
-    /// A remux whose subtitle the app draws names none: `subtitleStreamID=0&subtitles=none` (the
-    /// MDE handshake's client-rendered spelling) and never `burn`. A burn keeps its id.
+    /// `TranscodeSubtitles::None` always says `subtitles=none` (never omits it, and never sends
+    /// `subtitleStreamID=0` on the transcode query), suppressing any server-selected burn across
+    /// remux, re-encode, and HLS; `Burn(id)` keeps its id and `subtitles=burn`.
     #[test]
-    fn a_client_drawn_subtitle_over_a_remux_says_none_and_a_burn_still_burns() {
-        let mut s = spec(true, false);
-        s.client_subtitles = true;
-        let q = a_client().transcode_query(&s);
-        assert!(q.contains("subtitleStreamID=0"), "{q}");
+    fn transcode_subtitles_none_says_none_and_burn_still_burns() {
+        let q = a_client().transcode_query(&spec(true, false));
         assert!(q.contains("subtitles=none"), "{q}");
+        assert!(!q.contains("subtitleStreamID="), "{q}");
         assert!(!q.contains("subtitles=burn"), "{q}");
         let mut b = spec(false, false);
-        b.subtitle_stream_id = 77;
+        b.subtitles = TranscodeSubtitles::Burn(77);
         let q = a_client().transcode_query(&b);
         assert!(q.contains("subtitleStreamID=77") && q.contains("subtitles=burn"), "{q}");
-        let q = a_client().transcode_query(&spec(true, false));
-        assert!(!q.contains("subtitleStreamID") && !q.contains("subtitles="), "no subtitle, no params: {q}");
+        assert!(!q.contains("subtitles=none"), "{q}");
+        // Non-positive Burn id normalizes to None (`subtitles=none`).
+        let mut zero = spec(false, false);
+        zero.subtitles = TranscodeSubtitles::Burn(0);
+        let q = a_client().transcode_query(&zero);
+        assert!(q.contains("subtitles=none") && !q.contains("subtitleStreamID="), "{q}");
+    }
+
+    /// A remux that carries its subtitle names the track, asks for `embedded` and advertises the
+    /// one profile spelling PMS honours: `container=mkv` plus a `subtitleCodec`. Any other remux
+    /// keeps the `matroska` target without one.
+    #[test]
+    fn a_remux_that_carries_its_subtitle_asks_for_it_embedded_in_an_mkv() {
+        let mut s = spec(true, false);
+        let target = |s: &TranscodeSpec| {
+            super::profile_for_spec(s).split("add-transcode-target").nth(1).unwrap().to_string()
+        };
+        let plain = target(&s);
+        assert!(plain.contains("&container=matroska&") && !plain.contains("subtitleCodec"), "{plain}");
+        s.subtitles = TranscodeSubtitles::Embedded(77);
+        let q = a_client().transcode_query(&s);
+        assert!(q.contains("subtitleStreamID=77") && q.contains("subtitles=embedded"), "{q}");
+        assert!(!q.contains("subtitles=none") && !q.contains("subtitles=burn"), "{q}");
+        let carried = target(&s);
+        assert!(carried.contains("&container=mkv&") && carried.contains("&subtitleCodec=srt,subrip)"), "{carried}");
     }
 
     /// **The Dolby Vision refusal, and the reason this flag exists.** `route::video_direct_plays`
@@ -1614,6 +1785,71 @@ mod tests {
         assert!(!assumed.contains(&rate_bound("opus")) && !assumed.contains(&rate_bound("dca")), "{assumed}");
     }
 
+    /// Issue #1822: PMS 1.43.6.11212 skips an ordinary `upperBound` when the scanner omitted
+    /// `samplingRate`, then encodes AAC at 96 kHz — which LG refuses (`pipeline_error=100`). Every
+    /// rate-bounded encode target carries a companion `isRequired=true&onlyTranscodes=true` rule
+    /// WITHOUT `replace=true` beside the base `replace=true` bound.
+    #[test]
+    fn an_unstated_source_rate_is_held_to_the_ceiling_on_every_encode_target() {
+        use plx_os::devcaps::{audio_rate_bounded, AUDIO_RATE_CEILING, DP_AUDIO_CODECS, PCM_AUDIO_CODECS};
+        let companion = |codec: &str| {
+            format!(
+                "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name=audio.samplingRate&value={AUDIO_RATE_CEILING}&isRequired=true&onlyTranscodes=true)"
+            )
+        };
+        let base_bound = |codec: &str| {
+            format!(
+                "+add-limitation(scope=videoAudioCodec&scopeName={codec}&type=upperBound&name=audio.samplingRate&value={AUDIO_RATE_CEILING}&replace=true)"
+            )
+        };
+        let mut full = Caps {
+            audio: format!("{DP_AUDIO_CODECS},{PCM_AUDIO_CODECS}"),
+            ..Caps::assumed().with_app_lossy()
+        };
+        full.audio_channels.insert("dts".into(), 6);
+        let hls_no_aac = Caps { audio: "ac3,eac3".into(), ..Caps::assumed() };
+
+        for profile in [
+            super::profile_for(&Caps::assumed()),
+            super::profile_for(&full),
+            super::profile_for_delivery(&full, TranscodeDelivery::ProgressiveMkv),
+            hls_profile_for(&full),
+            hls_profile_for(&hls_no_aac),
+        ] {
+            let targets = list_of(target_of(&profile), "audioCodec=");
+            for codec in &targets {
+                let c = companion(codec);
+                let count = profile.matches(&c).count();
+                if audio_rate_bounded(codec) {
+                    assert_eq!(count, 1, "{codec} must have exactly one companion rule: {profile}");
+                    assert!(
+                        profile.contains(&base_bound(codec)),
+                        "{codec} must keep its base replace=true bound: {profile}"
+                    );
+                } else {
+                    assert_eq!(count, 0, "{codec} is not rate-bounded and must have no companion: {profile}");
+                }
+            }
+            for lim in profile.split("+add-limitation(").filter(|l| l.contains("isRequired=true")) {
+                assert!(!lim.contains("replace="), "companion rule must never carry replace=: {lim}");
+                assert!(lim.contains("onlyTranscodes=true"), "companion rule must stay encode-only: {lim}");
+            }
+            for excluded in ["dca", "flac", "alac", "pcm", "mp3", "vorbis"] {
+                assert!(
+                    !profile.contains(&companion(excluded)),
+                    "{excluded} must never get an unstated-rate companion: {profile}"
+                );
+            }
+        }
+        assert_eq!(hls_profile_for(&hls_no_aac).matches(&companion("aac")).count(), 1);
+    }
+
+    #[test]
+    fn the_forced_profile_carries_no_rate_rule() {
+        let p = super::forced_direct_profile_for(&Caps::assumed());
+        assert!(!p.contains("isRequired") && !p.contains("samplingRate"), "{p}");
+    }
+
     /// **Hi-res lossless is the app's, not the server's**: the app resamples a FLAC, ALAC or LPCM track faster
     /// than the PCM input names (`devcaps::pcm_load_rate`), so the profile no longer asks PMS to convert one
     /// (exactly the three `audio.samplingRate` limitations on `flac`, `alac` and `pcm` are gone), while every
@@ -1907,6 +2143,9 @@ mod tests {
              +add-limitation(scope=videoAudioCodec&scopeName=ac3&type=upperBound&name=audio.samplingRate&value=48000&replace=true)\
              +add-limitation(scope=videoAudioCodec&scopeName=eac3&type=upperBound&name=audio.samplingRate&value=48000&replace=true)\
              +add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&name=audio.samplingRate&value=48000&replace=true)\
+             +add-limitation(scope=videoAudioCodec&scopeName=ac3&type=upperBound&name=audio.samplingRate&value=48000&isRequired=true&onlyTranscodes=true)\
+             +add-limitation(scope=videoAudioCodec&scopeName=eac3&type=upperBound&name=audio.samplingRate&value=48000&isRequired=true&onlyTranscodes=true)\
+             +add-limitation(scope=videoAudioCodec&scopeName=aac&type=upperBound&name=audio.samplingRate&value=48000&isRequired=true&onlyTranscodes=true)\
              +add-transcode-target(type=videoProfile&context=streaming&protocol=http\
              &container=matroska&videoCodec=hevc,h264&audioCodec=ac3,eac3,aac)"
         );
@@ -2218,6 +2457,41 @@ mod tests {
         server.join().unwrap();
     }
 
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn auto_mde_keeps_the_full_device_profile_out_of_the_request_line() {
+        use plx_base::testnet::{self, CLIENT_WAIT};
+        use std::io::{BufRead, BufReader, Write};
+
+        let mut caps = Caps::assumed();
+        caps.av1 = true;
+        caps.vp9 = true;
+        caps.audio = "aac,ac3,eac3,dts,opus,flac,alac,pcm".into();
+        caps.audio_channels = caps.audio.split(',').map(|codec| (codec.into(), 6)).collect();
+        let profile = super::profile_for(&caps);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = testnet::serve_once(listener, CLIENT_WAIT, move |mut socket| {
+            let lines = BufReader::new(&socket).lines()
+                .map(Result::unwrap).take_while(|line| !line.is_empty()).collect::<Vec<_>>();
+            let status = if lines[0].len() >= 4096 { "400 Bad Request" } else { "200 OK" };
+            tx.send(lines).unwrap();
+            let body = r#"{"MediaContainer":{"size":0}}"#;
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = Client::new(ServerId::from_raw(1), "mach", Origin::http("127.0.0.1", port.into()),
+            "test-token", "12345678-1234-1234-1234-123456789012");
+        let result = client.mde_decision("123456", 1, "12345678-1234-1234-1234-123456789012", 9876543, 0, &caps);
+        let lines = rx.recv().unwrap();
+        server.join().unwrap();
+        assert!(result.is_some(), "decision failed, request line {} bytes", lines[0].len());
+        assert!(!lines[0].contains("X-Plex-Client-Profile-Extra"));
+        assert!(lines[0].contains("mediaIndex=1&") && lines[0].contains("audioStreamID=9876543&"));
+        let header = format!("X-Plex-Client-Profile-Extra: {profile}");
+        assert_eq!(lines.iter().filter(|line| **line == header).count(), 1);
+    }
+
     /// A picked version is addressed by its position on both the decision and the start URL, which
     /// share this query; the default stays the `mediaIndex=0` it always sent.
     #[test]
@@ -2269,7 +2543,7 @@ mod tests {
         let base = Caps::assumed();
         let admitted = base
             .clone()
-            .with_receiver_admission(plx_os::devcaps::ReceiverAdmission { dts_core: true, hbr: false });
+            .with_receiver_admission(plx_os::devcaps::ReceiverAdmission { dts_core: true, hbr: false, hbr_dts: false });
         let dp = super::profile_for(&admitted);
         let delivery = super::profile_for_delivery(&admitted, super::TranscodeDelivery::ProgressiveMkv);
         let forced = super::forced_direct_profile_for(&admitted);
@@ -2291,7 +2565,7 @@ mod tests {
         let base = Caps::assumed();
         let admitted = base
             .clone()
-            .with_receiver_admission(plx_os::devcaps::ReceiverAdmission { dts_core: false, hbr: true });
+            .with_receiver_admission(plx_os::devcaps::ReceiverAdmission { dts_core: false, hbr: true, hbr_dts: true });
         let dp = super::profile_for(&admitted);
         let delivery = super::profile_for_delivery(&admitted, super::TranscodeDelivery::ProgressiveMkv);
         let forced = super::forced_direct_profile_for(&admitted);

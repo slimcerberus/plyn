@@ -17,6 +17,8 @@ pub use hero::{face as hero_face, HeroCtl};
 mod related;
 mod season;
 mod section;
+mod source;
+pub use source::Page;
 mod trailer;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -29,6 +31,11 @@ mod geometry_tests;
 mod identity_tests;
 #[cfg(test)]
 mod placeholder_tests;
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod catalog_page_tests;
+#[cfg(test)]
+pub(crate) use catalog_page_tests::catalog_page_conforms;
 
 use plx_data::metadata::{Detail, Extra, Spot};
 use crate::registry::{key_cap, unlive_excess, EvictOrder, PlayIntent};
@@ -357,6 +364,9 @@ pub struct DetailScreen {
     /// [`selected`](Self::selected)'s callers); it is never re-read from the catalog afterward, so
     /// a hub republish while this page is open does not change what it reports.
     selected: Option<plx_data::pms::PmsMovie>,
+    /// Backdrop from the exact opener, including items absent from Home.
+    pub(crate) opener_art: String,
+    backdrop_phase: Cell<plx_ui::card_motion::ArtPhase>,
     /// Skeleton spinner clock, in ms — cached each tick from [`spin_phase`](Self::spin_phase)'s
     /// `advance`. Render-only, never hashed.
     spin_ms: f32,
@@ -411,14 +421,15 @@ pub struct SpotFacts {
 
 impl SpotFacts {
     #[cfg(test)]
-    fn of(screen: &DetailScreen, meta: plx_data::metadata::MetadataView<'_>) -> SpotFacts {
+    fn of<'p>(screen: &DetailScreen, meta: impl Into<Page<'p>>) -> SpotFacts {
+        let meta: Page<'p> = meta.into();
         let mut facts = SpotFacts::default();
         facts.refresh(screen, meta);
         facts
     }
 
     /// In place, so the per-frame refresh allocates nothing once the position list has its room.
-    fn refresh(&mut self, screen: &DetailScreen, meta: plx_data::metadata::MetadataView<'_>) {
+    fn refresh(&mut self, screen: &DetailScreen, meta: Page<'_>) {
         let d = screen.detail(meta);
         self.detail = d.is_some();
         self.tracks = screen.tracks_available(meta);
@@ -545,6 +556,16 @@ impl Drop for LayoutPin<'_> {
     }
 }
 
+/// The same key for speculative loading, the opening card and a hub fallback.
+/// Episode thumbs are show posters in a listing. Only the still is episode-specific.
+pub fn card_backdrop(item: &plx_data::pms::PmsMovie) -> &str {
+    match item.kind {
+        3 if !item.still.is_empty() => &item.still,
+        0..=3 => &item.art,
+        _ => "",
+    }
+}
+
 impl DetailScreen {
     /// The loaded item's catalog id, once the page has loaded one with a `plex://movie|show` guid.
     /// The app reads it to look up the membership it hands back through [`Self::set_watchlist`].
@@ -629,6 +650,8 @@ impl DetailScreen {
             season_metrics: season::Metrics::new(),
             about_rows: about::Rows::new(),
             ground,
+            opener_art: String::new(),
+            backdrop_phase: Default::default(),
             selected,
             spin_ms: 0.0,
             spin_phase: plx_machine::motion::Phase::default(),
@@ -641,13 +664,25 @@ impl DetailScreen {
         }
     }
 
-    fn refresh_spot_facts(&mut self, meta: plx_data::metadata::MetadataView<'_>) {
+    fn refresh_spot_facts(&mut self, meta: Page<'_>) {
         let mut facts = std::mem::take(&mut self.spot_facts);
         facts.refresh(self, meta);
         self.spot_facts = facts;
     }
 
     pub fn restore_memory(&mut self, memory: &DetailMemory, meta: plx_data::metadata::MetadataView<'_>) {
+        self.restore_memory_on(memory, Page::from(meta));
+    }
+
+    pub fn restore(&mut self, spot: &Spot, meta: plx_data::metadata::MetadataView<'_>) {
+        self.restore_on(spot, Page::from(meta));
+    }
+
+    pub fn restore_episode(&mut self, spot: &Spot, episode: Option<&str>, meta: plx_data::metadata::MetadataView<'_>) {
+        self.restore_episode_on(spot, episode, Page::from(meta));
+    }
+
+    fn restore_memory_on(&mut self, memory: &DetailMemory, meta: Page<'_>) {
         // A covered live body may have interned a landing after the request snapshot. Never
         // rewind its registry/counter: those integers still belong to the identities it minted.
         for saved in &memory.keys {
@@ -664,7 +699,7 @@ impl DetailScreen {
         // and `reveal_focus` holds off while the return waits, so the page would run to the top
         // and back once the re-read lands. A rebuilt body starts at 0 anyway.
         let scroll_target = self.scroll_target;
-        self.restore(&memory.spot, meta);
+        self.restore_on(&memory.spot, meta);
         self.scroll_target = scroll_target;
         if let Some(newer_restore) = newer_restore {
             // The entry memory is the request-time navigation snapshot. A ViewState completion
@@ -700,7 +735,8 @@ impl DetailScreen {
         self.engine_key(located.local_key()?)
     }
 
-    fn sync_keys(&mut self, meta: plx_data::metadata::MetadataView<'_>) {
+    fn sync_keys<'p>(&mut self, meta: impl Into<Page<'p>>) {
+        let meta: Page<'p> = meta.into();
         self.layout.set(None);
         let pending_key = self.pending_season.and_then(season::elem).and_then(|local| self.engine_key(local));
         let mut identities = Vec::new();
@@ -816,7 +852,7 @@ impl DetailScreen {
     /// held, clamped to the shelf's new length (an episode: the nearest loaded one, on the same
     /// row). `None` for any other element, and for a shelf that is now empty or gone, which fall
     /// to the page's own fallback.
-    fn shelf_recovery(&self, elem: u32, meta: plx_data::metadata::MetadataView<'_>) -> Option<u32> {
+    fn shelf_recovery(&self, elem: u32, meta: Page<'_>) -> Option<u32> {
         let d = self.detail(meta)?;
         let local = match Self::locate_local(*self.gone.get(&elem)?, false)? {
             Located::Related(i) => related::elem(ui_cards::clamp_slot(i, d.related.len())?),
@@ -829,11 +865,11 @@ impl DetailScreen {
         self.engine_key(local)
     }
 
-    pub fn restore(&mut self, spot: &Spot, meta: plx_data::metadata::MetadataView<'_>) {
-        self.restore_episode(spot, None, meta);
+    fn restore_on(&mut self, spot: &Spot, meta: Page<'_>) {
+        self.restore_episode_on(spot, None, meta);
     }
 
-    pub fn restore_episode(&mut self, spot: &Spot, episode: Option<&str>, meta: plx_data::metadata::MetadataView<'_>) {
+    fn restore_episode_on(&mut self, spot: &Spot, episode: Option<&str>, meta: Page<'_>) {
         self.sync_keys(meta);
         self.return_pending = false;
         self.restore_intent = Some(RestoreIntent {
@@ -882,12 +918,13 @@ impl DetailScreen {
     /// Delete addresses this PAGE's item (the show, not its next-up episode), captured here as the
     /// menu opens. `None` unless focus is on the … button.
     /// A new hero action is one more arm in the `match` below.
-    pub fn hero_overflow(
+    pub fn hero_overflow<'a>(
         &self,
         focus: Option<FocusKey<u32>>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: impl Into<Page<'a>>,
         opener: plx_machine::machine::InstanceId,
     ) -> Option<(String, crate::registry::ItemMenuKind)> {
+        let meta: Page<'_> = meta.into();
         let key = focus.filter(|key| key.entry == self.entry)?;
         if key.elem != hero::ELEM_MORE {
             return None;
@@ -915,11 +952,12 @@ impl DetailScreen {
             .map(|(rk, rows)| (rk, crate::registry::ItemMenuKind::HeroOverflow { rows, opener, page: d.rk.clone(), delete }))
     }
 
-    pub fn focused_episode(
+    pub fn focused_episode<'a>(
         &self,
         focus: Option<FocusKey<u32>>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: impl Into<Page<'a>>,
     ) -> Option<(String, PosterMark)> {
+        let meta: Page<'_> = meta.into();
         if meta.season_loading() {
             return None;
         }
@@ -931,11 +969,12 @@ impl DetailScreen {
         Some((ep.rk.clone(), episodes::watch_state(ep)))
     }
 
-    pub fn focused_season(
+    pub fn focused_season<'a>(
         &self,
         focus: Option<FocusKey<u32>>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: impl Into<Page<'a>>,
     ) -> Option<(String, String, i64, PosterMark)> {
+        let meta: Page<'_> = meta.into();
         if meta.season_loading() {
             return None;
         }
@@ -950,13 +989,38 @@ impl DetailScreen {
     pub fn focused_related<'a>(
         &self,
         focus: Option<FocusKey<u32>>,
-        meta: plx_data::metadata::MetadataView<'a>,
+        meta: impl Into<Page<'a>>,
     ) -> Option<&'a plx_data::pms::PmsMovie> {
+        let meta: Page<'a> = meta.into();
         let key = focus.filter(|k| k.entry == self.entry)?.elem;
         let d = self.detail(meta)?;
         match self.locate(key, meta)? {
             located @ Located::Related(_) => related::item(d, located.local_key()?),
             located @ Located::Collection(_) => collection::item(d, located.local_key()?),
+            _ => None,
+        }
+    }
+
+    /// The episode caption opens details for the still above it. Keep the
+    /// caption as the return focus and leave the still's Play action alone.
+    pub fn child_opener<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(
+        &self, focus: Option<FocusKey<u32>>, cx: &Cx<'_, H>, target: &ContentArg,
+    ) -> Option<(Rect, String)> {
+        let meta = Page::of(cx);
+        let key = focus.filter(|k| k.entry == self.entry)?;
+        let d = self.detail(meta)?;
+        match (self.locate(key.elem, meta)?, target) {
+            (Located::Episode(i, episodes::Row::Text), ContentArg::Detail { sid, rk })
+                if *sid == d.sid && !meta.season_loading() => {
+                let ep = d.episodes.get(i).filter(|ep| ep.rk == *rk)?;
+                let still = self.key_of(Located::Episode(i, episodes::Row::Still))?;
+                Some((self.place(&still, cx, At::Drawn)?.rect, ep.thumb.clone()))
+            }
+            (Located::Cast(i), ContentArg::Person { sid, key, guid, .. }) if *sid == d.sid => {
+                let credit = d.credit(i)?;
+                if credit.person_key() != *key || credit.tag_key != *guid { return None; }
+                Some((self.focused_rect(focus, cx, At::Drawn)?, String::new()))
+            }
             _ => None,
         }
     }
@@ -976,7 +1040,7 @@ impl DetailScreen {
         f: &mut DrawFrame<'_, '_, H>,
         focus: Option<FocusKey<u32>>,
     ) {
-        let meta = H::metadata(f.cx);
+        let meta = Page::of(f.cx);
         let measure = f.cx.measure;
         let Some(d) = self.detail(meta) else { return };
         match focus.and_then(|k| self.locate(k.elem, meta)) {
@@ -1056,23 +1120,48 @@ impl DetailScreen {
         cards::Cards::new(which, d, policy, key_by_local, local_by_key)
     }
 
-    fn detail<'a>(&self, meta: plx_data::metadata::MetadataView<'a>) -> Option<&'a Detail> {
-        meta.current().filter(|d| {
-            plx_plex::plex::same_item((d.sid, d.rk.as_str()), (self.sid, self.rk.as_str()))
-        })
+    fn detail<'a>(&self, meta: impl Into<Page<'a>>) -> Option<&'a Detail> {
+        let meta: Page<'a> = meta.into();
+        meta.item(self.sid, &self.rk)
     }
 
     /// Did this page's fetch settle without an item ([`failed`])? The store's word for the page's
     /// own `(sid, rk)`, so a covered page never reads the failure of the one over it.
-    fn failed(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+    fn failed<'p>(&self, meta: impl Into<Page<'p>>) -> bool {
+        let meta: Page<'p> = meta.into();
         matches!(meta.detail_slot(self.sid, &self.rk), plx_data::metadata::DetailSlot::Failed)
+    }
+
+    fn logo_path<'a>(&self, d: &'a Detail) -> &'a str {
+        d.logo.as_deref().unwrap_or(&d.rk)
+    }
+
+    /// The title logo's `(server, path)`. A catalog page's clearLogo is an absolute catalog URL its
+    /// ranked art server fetches; with none reachable, or no logo in the record, the path is empty and
+    /// the title is set in type (never asked for with `UNSET`, nor by the catalog id as a path).
+    /// The server whose photo transcoder renders this page's images: its own server, or a catalog
+    /// page's ranked art server (`None` when none is reachable).
+    fn image_source(&self, meta: Page<'_>) -> Option<ServerId> {
+        meta.image_source(self.sid, &self.rk)
+    }
+
+    fn logo_identity<'a>(&self, d: &'a Detail, meta: Page<'_>) -> (ServerId, &'a str) {
+        if self.catalog().is_some() {
+            let logo = d.logo.as_deref().unwrap_or("");
+            return match meta.image_source(self.sid, &self.rk) {
+                Some(source) => (source, logo),
+                None => (self.sid, ""),
+            };
+        }
+        (d.sid, self.logo_path(d))
     }
 
     fn selected(&self) -> Option<&plx_data::pms::PmsMovie> {
         self.selected.as_ref()
     }
 
-    fn hero_chain(&self, measure: &dyn plx_machine::machine::Measure, meta: plx_data::metadata::MetadataView<'_>) -> plx_ui::detail_layout::HeroChain {
+    fn hero_chain<'p>(&self, measure: &dyn plx_machine::machine::Measure, meta: impl Into<Page<'p>>) -> plx_ui::detail_layout::HeroChain {
+        let meta: Page<'p> = meta.into();
         if let Some(d) = self.detail(meta) {
             return self.ensure_layout(d, measure).chain;
         }
@@ -1097,7 +1186,7 @@ impl DetailScreen {
 
     /// Pin [`layout`](Self::layout) for one walk ([`LayoutPin`]). Validates first, so a pinned
     /// read can never serve geometry measured from an item the walk is not drawing.
-    fn pin_layout(&self, meta: plx_data::metadata::MetadataView<'_>, measure: &dyn plx_machine::machine::Measure) -> LayoutPin<'_> {
+    fn pin_layout(&self, meta: Page<'_>, measure: &dyn plx_machine::machine::Measure) -> LayoutPin<'_> {
         let was = self.layout_pinned.get();
         if !was {
             if let Some(d) = self.detail(meta) {
@@ -1225,7 +1314,8 @@ impl DetailScreen {
         }
     }
 
-    fn content_top(&self, measure: &dyn plx_machine::machine::Measure, meta: plx_data::metadata::MetadataView<'_>) -> f32 {
+    fn content_top<'p>(&self, measure: &dyn plx_machine::machine::Measure, meta: impl Into<Page<'p>>) -> f32 {
+        let meta: Page<'p> = meta.into();
         if let Some(d) = self.detail(meta) {
             self.ensure_layout(d, measure).content_top
         } else {
@@ -1344,7 +1434,8 @@ impl DetailScreen {
         Self::section_block_h(section, d, measure) + self.band_open(section)
     }
 
-    fn locate(&self, elem: u32, meta: plx_data::metadata::MetadataView<'_>) -> Option<Located> {
+    fn locate<'p>(&self, elem: u32, meta: impl Into<Page<'p>>) -> Option<Located> {
+        let meta: Page<'p> = meta.into();
         self.locate_with(elem, self.detail(meta).is_some(), self.tracks_available(meta))
     }
 
@@ -1396,7 +1487,7 @@ impl DetailScreen {
         about::locate(elem, tracks).map(Located::About)
     }
 
-    fn focused_index(&self, focus: Option<FocusKey<u32>>, group: GroupId, meta: plx_data::metadata::MetadataView<'_>) -> Option<usize> {
+    fn focused_index(&self, focus: Option<FocusKey<u32>>, group: GroupId, meta: Page<'_>) -> Option<usize> {
         let key = focus.filter(|k| k.entry == self.entry)?;
         let located = self.locate(key.elem, meta)?;
         (located.group() == group).then(|| located.index())
@@ -1405,7 +1496,7 @@ impl DetailScreen {
     fn focused_episode_index(
         &self,
         focus: Option<FocusKey<u32>>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: Page<'_>,
     ) -> Option<(usize, episodes::Row)> {
         match focus
             .filter(|k| k.entry == self.entry)
@@ -1456,13 +1547,13 @@ impl DetailScreen {
     }
 
     /// Whether the restore under way waits for a Related window to open.
-    fn restore_related_pending(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+    fn restore_related_pending(&self, meta: Page<'_>) -> bool {
         self.restore_intent.as_ref().zip(self.detail(meta)).is_some_and(|(intent, d)| Self::related_pending(d, intent))
     }
 
     /// The Related card a restore onto the tail seats on once its window is open, for a page whose
     /// focus the engine still holds on a card the fresh window may not contain.
-    fn related_restore_elem(&self, meta: plx_data::metadata::MetadataView<'_>) -> Option<u32> {
+    fn related_restore_elem(&self, meta: Page<'_>) -> Option<u32> {
         let intent = self.restore_intent.as_ref()?;
         let d = self.detail(meta)?;
         let position = intent.spot.tail_position()?;
@@ -1476,7 +1567,7 @@ impl DetailScreen {
     /// ([`Self::default_elem`]). Full-trailer mode is not read here, it is `reconcile`'s own first check.
     fn restore_focus<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, cx: &Cx<'_, H>) -> Option<u32> {
         if self.return_pending { return None; }
-        let meta = <H as crate::registry::MetadataLike>::metadata(cx);
+        let meta = Page::of::<H>(cx);
         let intent = self.restore_intent.as_ref()?;
         let d = self.detail(meta)?;
         if season::restore_step(
@@ -1553,11 +1644,11 @@ impl DetailScreen {
     /// waits or retires all leave the toggle without any one of them having to fire, and a reflex OK
     /// on a page that has just appeared never writes to someone's account.
     fn default_elem<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, cx: &Cx<'_, H>) -> u32 {
-        if self.failed(<H as crate::registry::MetadataLike>::metadata(cx)) {
+        if self.failed(Page::of::<H>(cx)) {
             return failed::RETRY_ELEM;
         }
         let stops = self.stops(cx);
-        let set = self.hero_set(<H as crate::registry::MetadataLike>::metadata(cx));
+        let set = self.hero_set(Page::of::<H>(cx));
         if let Some(ctl) = hero::default_stop(set, stops) {
             return ctl.elem();
         }
@@ -1574,7 +1665,7 @@ impl DetailScreen {
 
 impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> for DetailScreen {
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         let measure = cx.measure;
         // A page whose item will not come has one lone stop, *Try again*, and no hero row to
         // declare ([`failed`]).
@@ -1589,6 +1680,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
                 len: 1,
                 elem: ElemKind::Control,
             });
+            return;
+        }
+        // A catalog page whose record has not landed yet has no row to declare: its one control
+        // writes to the account for a title the catalog has to know first.
+        if self.catalog().is_some() && self.detail(meta).is_none() {
             return;
         }
         let set = self.hero_set(meta);
@@ -1766,13 +1862,13 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     }
 
     fn group_of(&self, key: &u32, cx: &Cx<'_, H>) -> Option<GroupId> {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         let located = self.locate(*key, meta)?;
         self.valid(located, meta, self.stops(cx)).then(|| located.group())
     }
 
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, H>) -> Step<u32> {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         let stops = self.stops(cx);
         let Some(located) = self.locate(key.elem, meta).filter(|l| self.valid(*l, meta, stops)) else {
             return Step::Edge;
@@ -1844,7 +1940,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     }
 
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         let measure = cx.measure;
         let located = self.locate(*key, meta).filter(|l| self.valid(*l, meta, self.stops(cx)))?;
         let d = self.detail(meta);
@@ -1965,7 +2061,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     }
 
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         // A page whose item will not come seats on *Try again*, and this is the FIRST check: the
         // `return_pending` hold and the `provisional` seat below can each keep focus on a hero
         // control, and the failed page has none, so a press could otherwise commit on the watched
@@ -2024,8 +2120,10 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         if known && (self.return_pending || self.restore_intent.is_some())
             && (self.refresh != DetailRefreshPhase::None
                 || meta.detail_request_status(self.sid, &self.rk) == Some(true)
-                || self.detail(meta).is_some() && (meta.season_loading() || self.return_waiting(meta)
-                    || self.restore_related_pending(meta))) {
+                // Enter(Restored) also queues an ordinary re-read after a
+                // child replaced the metadata slot. Its effect has not run yet.
+                || self.return_waiting(meta)
+                || self.detail(meta).is_some() && (meta.season_loading() || self.restore_related_pending(meta))) {
             return want;
         }
         if self.detail(meta).is_some() {
@@ -2084,7 +2182,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
 
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
         let measure = cx.measure;
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         let d = self.detail(meta);
         let from_i = from.index.unwrap_or(0) as usize;
         let (set, stops) = (self.hero_set(meta), self.stops(cx));
@@ -2176,7 +2274,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     /// on-deck episode, not the page's. A control whose target the page fixes (it only navigates or opens
     /// a menu) has none.
     fn a11y(&self, key: &u32, cx: &Cx<'_, H>) -> Option<A11y<'_>> {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         let located = self.locate(*key, meta).filter(|l| self.valid(*l, meta, self.stops(cx)))?;
         let d = self.detail(meta);
         let named = |section: &'static str| A11yPath::new().name(section);
@@ -2186,7 +2284,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         Some(match located {
             Located::Retry => A11y::new(named("status").name("retry"), A11yRole::Button),
             Located::Hero(ctl) => {
-                let a = A11y::new(named("hero").name(ctl.a11y_name()), A11yRole::Button);
+                let mut a = A11y::new(named("hero").name(ctl.a11y_name()), A11yRole::Button);
+                // The catalog page's pill is a word, not a glyph: it reads the face it wears.
+                if ctl == hero::HeroCtl::Watchlist && self.catalog().is_some() {
+                    a = a.with_label(hero::catalog_pill_label(self.watchlist.membership()).to_string_lossy().into_owned());
+                }
                 match d.and_then(|d| hero_control_subject(ctl, d, self.selected())) {
                     Some(rk) => with_subject(a, rk),
                     None => a,
@@ -2224,12 +2326,13 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     /// holds a key: the page's `GroupSpec::len` counts the slots of one that has not, which the
     /// listing cannot name.
     fn a11y_elems(&self, g: GroupId, cx: &Cx<'_, H>, out: &mut Vec<u32>) {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         if g == failed::RETRY_GROUP {
             out.push(failed::RETRY_ELEM);
             return;
         }
         if g == hero::HERO_GROUP {
+            if self.catalog().is_some() && self.detail(meta).is_none() { return; }
             let (ctls, n) = hero::visible_ctls(self.hero_set(meta), self.stops(cx));
             out.extend(ctls[..n].iter().map(|ctl| ctl.elem()));
             return;
@@ -2288,7 +2391,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
                     "cast" => (cards::Which::Cast, Located::Cast),
                     _ => return None,
                 };
-                let d = self.detail(H::metadata(cx))?;
+                let d = self.detail(Page::of(cx))?;
                 at(self.cards(which, d).window_index::<H>(n)?)
             }
             (Some(Seg::Name("collection")), Some(Seg::Name("heading")), None, _) => Located::CollectionHeading,
@@ -2302,7 +2405,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
 }
 
 impl DetailScreen {
-    fn valid(&self, located: Located, meta: plx_data::metadata::MetadataView<'_>, stops: hero::Stops) -> bool {
+    fn valid(&self, located: Located, meta: Page<'_>, stops: hero::Stops) -> bool {
         // The failed page has one stop and no other control is valid on it: the hero's controls act
         // on an item that is not there (a Play that plays nothing, a watched toggle with nothing to
         // mark), and `Retry` is valid nowhere else.
@@ -2316,6 +2419,9 @@ impl DetailScreen {
             // row to its anchor, and a control that plays is never valid while no driver is
             // composed — `hero::focusable` is the same predicate `reconcile` and
             // `hero::visible_ctls` gate on.
+            // A catalog page's pill writes to the account for a title the catalog has to know first:
+            // it is there once the record has landed, as on the catalog page it replaces.
+            Located::Hero(_) if self.catalog().is_some() && d.is_none() => false,
             Located::Hero(c) => {
                 hero::focusable(c, stops) && hero::index_of(self.hero_set(meta), c).is_some()
             }
@@ -2360,7 +2466,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
     type Ev = ScreenEvent<H>;
 
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         // Related and the collection's members are POSTER shelves: they follow the Under posters
         // setting, so the band each reserves and the caption `cards::label` builds cannot disagree.
         // Extras (landscape stills) and Cast (headshots) are not posters and keep the legacy block.
@@ -2414,7 +2520,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                 Handled::Yes
             }
             ScreenEvent::RestoreMemory(PageMemory::Detail(memory)) => {
-                self.restore_memory(memory, meta);
+                self.restore_memory_on(memory, meta);
                 Handled::Yes
             }
             ScreenEvent::Tick(t) => {
@@ -2455,7 +2561,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                     || refresh == DetailRefreshPhase::None
                         && request_status != Some(true)
                         && (fresh_open || self.detail(meta).is_none());
-                if request && refresh == DetailRefreshPhase::None {
+                // A catalog page's read is the catalog store's (the app opens it on mount): it
+                // asks the metadata store for nothing.
+                if request && refresh == DetailRefreshPhase::None && self.catalog().is_none() {
                     fx.push(Fx::App(AppFx::Store(
                         StoreId::Metadata,
                         StoreCmd::Metadata(MetadataCmd::RequestDetail {
@@ -2473,7 +2581,12 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
             }
             ScreenEvent::StoreChanged(ord, _) => {
                 self.layout.set(None);
-                if *ord == StoreId::Metadata.ord() {
+                // A catalog page's title lands from the catalog store, not the metadata store
+                // (`Page`): its landing must intern the cards' keys the same way, or the record's
+                // Cast & Crew is drawn with no key to focus and DOWN from the pill goes nowhere.
+                let landing = *ord == StoreId::Metadata.ord()
+                    || (*ord == StoreId::Catalog.ord() && self.catalog().is_some());
+                if landing {
                     // A landing is the answer to the page the shelf asked for; a page the store
                     // never answered leaves no landing, so focus moving below lets go as well.
                     self.related.reset_page_requests();
@@ -2797,7 +2910,7 @@ self.color_hint.show(
             // The deliberate re-seat after playback: focus and spot only. A server obligation is
             // `DetailReconcile`'s alone.
             ScreenEvent::App(AppMsg::DetailRestore { spot, episode }) => {
-                self.restore_episode(spot, episode.as_deref(), meta);
+                self.restore_episode_on(spot, episode.as_deref(), meta);
                 fx.invalidate(Provenance::Landing(fx.from()));
                 Handled::Yes
             }
@@ -2832,10 +2945,10 @@ self.color_hint.show(
                 // shrank, a resume point that finished) may have taken the control away, and a row of a
                 // menu that outlived it acts on nothing. The ONE check, at the one door the overflow
                 // uses, against the same list the row's buttons and … menu are built from.
-                let set = self.hero_set(H::metadata(cx));
+                let set = self.hero_set(Page::of(cx));
                 let (actions, n) = hero::actions(set);
                 if actions[..n].contains(ctl) || (*ctl == hero::HeroCtl::Trailer && set.play_trailer) {
-                    self.activate_hero(*ctl, Some(*anchor), cx, fx, H::metadata(cx));
+                    self.activate_hero(*ctl, Some(*anchor), cx, fx, Page::of(cx));
                 }
                 Handled::Yes
             }
@@ -2843,7 +2956,7 @@ self.color_hint.show(
                 // The panel's rows are disabled with no driver composed (`versions_panel`) and send
                 // nothing; a message that arrives anyway selects nothing.
                 if H::screen_inputs(cx).can_play() {
-                    self.select_version(*media, fx, H::metadata(cx));
+                    self.select_version(*media, fx, Page::of(cx));
                 }
                 Handled::Yes
             }
@@ -2855,10 +2968,13 @@ self.color_hint.show(
             // slot: its body keeps drawing it for the close fade.
             ScreenEvent::Closing => {
                 self.withdrawn = true;
-                fx.push(Fx::App(AppFx::Store(
-                    StoreId::Metadata,
-                    StoreCmd::Metadata(MetadataCmd::Withdraw { sid: self.sid, rk: self.rk.clone() }),
-                )));
+                // A catalog page holds no metadata request to withdraw.
+                if self.catalog().is_none() {
+                    fx.push(Fx::App(AppFx::Store(
+                        StoreId::Metadata,
+                        StoreCmd::Metadata(MetadataCmd::Withdraw { sid: self.sid, rk: self.rk.clone() }),
+                    )));
+                }
                 Handled::Yes
             }
             ScreenEvent::WillLeave(Leave::ForGood) | ScreenEvent::Unmount => {
@@ -2880,7 +2996,7 @@ self.color_hint.show(
                 // field. One teardown, one `ClearItem`, even though §3.4 delivers this arm twice.
                 // A page that withdrew at dismissal sends nothing if its address is awaited again:
                 // see `withdrawn`.
-                if !self.teardown_cleared {
+                if !self.teardown_cleared && self.catalog().is_none() {
                     self.teardown_cleared = true;
                     let reasked = self.withdrawn
                         && meta.detail_request_status(self.sid, &self.rk).is_some();
@@ -2921,7 +3037,7 @@ impl DetailScreen {
     fn start_reconciliation<H: crate::registry::MetadataLike>(
         &mut self,
         fx: &mut Effects<'_, H>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: Page<'_>,
     ) {
         // T2: record the generation that already exists BEFORE this request is admitted (the
         // queued `RequestDetail` below is only admitted later, when the drain reaches it). Any
@@ -2940,7 +3056,7 @@ impl DetailScreen {
     /// Record a server obligation the sender has already backed (`Requested`) or that must wait
     /// for this page to own the Metadata slot again (`Deferred`). The one place the phase is set
     /// from outside, by `DetailReconcile`.
-    fn owe_refresh(&mut self, refresh: DetailRefreshPhase, meta: plx_data::metadata::MetadataView<'_>) {
+    fn owe_refresh(&mut self, refresh: DetailRefreshPhase, meta: Page<'_>) {
         match refresh {
             DetailRefreshPhase::None => {}
             DetailRefreshPhase::Deferred => self.refresh = DetailRefreshPhase::Deferred,
@@ -2957,15 +3073,61 @@ impl DetailScreen {
     }
 
     fn restore_target_matches<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, located: Located, cx: &Cx<'_, H>) -> bool {
-        let meta = <H as crate::registry::MetadataLike>::metadata(cx);
+        let meta = Page::of::<H>(cx);
         self.restore_focus(cx).and_then(|elem| self.locate(elem, meta)) == Some(located)
     }
 }
 
 impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for DetailScreen {
+    fn return_ready(&self, cx: &Cx<'_, H>) -> bool {
+        let meta = Page::of(cx);
+        self.failed(meta) || (self.detail(meta).is_some() && !self.return_waiting(meta))
+    }
+
+    fn card_readiness(&self, cx: &Cx<'_, H>) -> plx_ui::containers::transition::CardReadiness {
+        use plx_ui::containers::transition::CardReadiness;
+        let meta = Page::of(cx);
+        if self.failed(meta) || self.scroll.pos > 0.0 || self.full_trailer() {
+            CardReadiness::Bypass
+        } else if self.detail(meta).is_some() {
+            CardReadiness::Ready
+        } else {
+            CardReadiness::Loading
+        }
+    }
+
+    fn transition_art(&self, cx: &Cx<'_, H>, keep_opener: bool) -> (plx_ui::tex::ArtTex, plx_ui::containers::transition::CardReadiness) {
+        use plx_ui::containers::transition::CardReadiness;
+        let meta = Page::of(cx);
+        if self.card_readiness(cx) == CardReadiness::Bypass { return Default::default(); }
+        let d = self.detail(meta);
+        let (sid, path) = self.art_identity_on(d, meta);
+        let art = plx_ui::tex::resolve_art_on(sid.raw(), path, 1920, 1080, false, None);
+        let readiness = if let Some(item) = d {
+            // Kick off the clearLogo fetch during card expansion without blocking reveal. A
+            // catalog title's logo is fetched through its art server, never `sid` UNSET.
+            let (logo_sid, logo) = self.logo_identity(item, meta);
+            if !logo.is_empty() {
+                let _ = plx_ui::tex::logo_src(logo_sid.raw(), logo);
+            }
+            CardReadiness::Ready
+        } else {
+            CardReadiness::Loading
+        };
+        // A show's on-deck episode may differ from the pressed card. Keep
+        // the already visible image under the page for the whole crossfade.
+        // Look up its key every frame so eviction cannot leave a stale GL id.
+        let (source, initial) = self.art_identity_on(None, meta);
+        let opener = if keep_opener && !initial.is_empty() && (source, initial) != (sid, path) {
+            let old = plx_ui::tex::resolve_art_on(source.raw(), initial, 1920, 1080, false, None);
+            if old.id != 0 { old } else { art }
+        } else { art };
+        (opener, readiness)
+    }
+
     /// The Related / collection shelf card only; a season tab or an episode is not a catalog item.
     fn focused_card<'a>(&self, cx: &Cx<'a, H>, focus: Option<plx_machine::machine::FocusKey<u32>>, at: Option<At>) -> Option<plx_ui::screen::FocusedCard<'a>> {
-        let item = self.focused_related(focus, <H as crate::registry::MetadataLike>::metadata(cx))?;
+        let item = self.focused_related(focus, Page::of::<H>(cx))?;
         let placed = focus.zip(at).and_then(|(key, at)| Focusable::<H>::place(self, &key.elem, cx, at));
         Some(plx_ui::screen::FocusedCard::new(item, placed))
     }
@@ -2973,8 +3135,16 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         DetailScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
-    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
+    /// None in full-trailer mode: a held direction there scrubs the trailer, whose transport holds
+    /// the key itself, as the player's does.
+    fn held_step_ms(&self) -> Option<u32> {
+        (!self.full_trailer()).then_some(crate::registry::CARD_REPEAT_MS)
+    }
     fn name(&self) -> &'static str {
+        // A catalog page keeps its route's heartbeat word (`route_word`); its ids are Detail's.
+        if self.catalog().is_some() { crate::registry::word::CATALOG } else { "detail" }
+    }
+    fn a11y_ns(&self) -> &'static str {
         "detail"
     }
 
@@ -2989,7 +3159,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
     fn prepare(&mut self, _budget: &mut Budget, _cx: &Cx<'_, H>) {}
 
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
-        let meta = H::metadata(f.cx);
+        let meta = Page::of(f.cx);
         self.refresh_spot_facts(meta);
         let measure = f.cx.measure;
         let _layout = self.pin_layout(meta, measure);
@@ -3006,7 +3176,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
             return;
         }
         let d = self.detail(meta);
-        self.draw_backdrop(p, d, f.measure, preview, meta);
+        self.draw_backdrop(f, d, preview, meta);
         let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
         if hero_vis > 0.01 {
             // A hero control a surface lifts (the `…` a menu grew out of, the disc a panel did) is
@@ -3021,7 +3191,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
             self.draw_hero(p.translate(0.0, -self.scroll.pos).alpha(hero_vis), f, d, nav_page_alpha, lifted);
         }
         if let Some(d) = d {
-            self.draw_compact_title(p, d, hero_vis, f.measure);
+            self.draw_compact_title(p, d, hero_vis, f.measure, meta);
             let focus = f
                 .focus
                 .current
@@ -3131,7 +3301,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
                         self.cast.draw(
                             f,
                             below_hero,
-                            &self.cards(cards::Which::Cast, d).drawn_at(row_y, self.entry, f.press),
+                            &self.cards(cards::Which::Cast, d)
+                                .images_from(self.image_source(meta))
+                                .drawn_at(row_y, self.entry, f.press),
                             self.shelf_frame(4, d, row_y),
                         );
                     }
@@ -3248,7 +3420,16 @@ impl DetailScreen {
         self.return_waiting(plx_data::stores::metadata::MetadataStore::default().view())
     }
 
-    fn art_identity<'a>(&'a self, d: Option<&'a Detail>) -> (ServerId, &'a str) {
+    /// The backdrop's `(server, path)`. A catalog page's art is an absolute catalog URL its ranked art
+    /// server fetches (`Page::image_source`); with none reachable the path is empty, so no image is
+    /// asked for with `UNSET` and the page stands on its neutral ground.
+    fn art_identity_on<'a>(&'a self, d: Option<&'a Detail>, meta: Page<'_>) -> (ServerId, &'a str) {
+        if self.catalog().is_some() {
+            return match (d, self.image_source(meta)) {
+                (Some(d), Some(source)) => (source, d.art.as_str()),
+                _ => (self.sid, ""),
+            };
+        }
         if let Some(d) = d {
             let path = if d.is_show {
                 d.resume_episode()
@@ -3266,46 +3447,104 @@ impl DetailScreen {
             };
             return (d.sid, path);
         }
+        if !self.opener_art.is_empty() { return (self.sid, &self.opener_art); }
         self.selected()
-            .map(|m| (m.sid, m.art.as_str()))
+            .map(|m| (m.sid, card_backdrop(m)))
             .unwrap_or((self.sid, ""))
     }
 
-    fn draw_backdrop(
+    /// [`Self::art_identity_on`] for a server page, which needs no catalog view (the tests' form).
+    #[cfg(test)]
+    fn art_identity<'a>(&'a self, d: Option<&'a Detail>) -> (ServerId, &'a str) {
+        let meta = Page::from(super::detail::tests::test_store().view());
+        self.art_identity_on(d, meta)
+    }
+
+    fn backdrop_arrival(&self, resident: bool) -> f32 {
+        let (phase, alpha) = self
+            .backdrop_phase
+            .get()
+            .arrival_over(resident, plx_ui::containers::transition::BACKDROP_ARRIVAL_MS);
+        self.backdrop_phase.set(phase);
+        alpha
+    }
+
+    fn draw_backdrop<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(
         &self,
-        p: Painter,
+        f: &DrawFrame<'_, '_, H>,
         d: Option<&Detail>,
-        measure: &dyn plx_machine::machine::Measure,
         preview: plx_media::player::preview::View,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: Page<'_>,
     ) {
+        let p = f.painter;
+        let measure = f.measure;
+        let visible_pass = f.is_visible_pass();
         let sf = (self.scroll.pos / (self.content_top(measure, meta) - plx_ui::detail_layout::TOP_MARGIN))
             .clamp(0.0, 1.0);
-        let art_alpha = (1.0 - sf) * self.preview_art;
-        let (sid, path) = self.art_identity(d);
-        let (texture, width, height) = if art_alpha > 0.01 {
+        let base_art_alpha = (1.0 - sf) * self.preview_art;
+        let (sid, path) = self.art_identity_on(d, meta);
+        let (texture, width, height) = if base_art_alpha > 0.01 {
             plx_ui::widgets::resolve_tex_wh_on(sid.raw(), path, 1920, 1080, 0)
         } else {
             (0, 0.0, 0.0)
         };
-        // The backdrop is DRAWN only when its alpha is visible (`art_alpha`), and a path with no
+        // The backdrop is DRAWN only when its alpha is visible (`base_art_alpha`), and a path with no
         // texture behind it is art that has not arrived: the bare wash is the placeholder.
-        if backdrop_pending(art_alpha, texture, &path) {
+        if backdrop_pending(base_art_alpha, texture, &path) {
             plx_ui::placeholder::note(p, plx_ui::placeholder::Reason::DetailBackdrop, path);
         }
+        let arrival = if visible_pass && base_art_alpha > 0.01 && !path.is_empty() {
+            self.backdrop_arrival(texture != 0)
+        } else {
+            1.0
+        };
+        let art_alpha = base_art_alpha * arrival;
         let ground_flat = self
             .ground
             .is_flat(theme::SURFACE_APP, AmbientWash::FLAT_EPS);
+        let scroll_dim = 1.0 - sf * 0.55;
         let art = plx_ui::widgets::WashArt {
             tex: texture,
             rect: Rect::FULL.cover(width, height),
             uv: plx_gfx::gfx::UV_FULL,
-            tint: theme::with_a(theme::dim(theme::TINT_WHITE, 1.0 - sf * 0.55), art_alpha),
+            tint: theme::with_a(theme::dim(theme::TINT_WHITE, scroll_dim), art_alpha),
         };
-	let ground_vis = if preview.picture { 1.0 } else { art_alpha };
-	let visible = hero_alpha(self.scroll.pos, HERO_FADE) * ground_vis;
-	let shade = ((preview.picture || texture != 0) && visible > 0.01).then(|| self.hero_shade(visible));
-        let shade_in_ground = if keyed_ground_over_plane(preview.picture, texture, art_alpha, ground_flat) {
+        let want_opener_blur =
+            !preview.picture && base_art_alpha > 0.01 && (texture == 0 || arrival < 1.0);
+        let mut drew_ground = false;
+        let opener_blur = if want_opener_blur {
+            let blur_fade = if texture != 0 { (1.0 - arrival).clamp(0.0, 1.0) } else { 1.0 };
+            // Bring the keyed wash smoothly to full strength as either the page scrolls or the
+            // backdrop dissolve completes, so handoff to `keyed_ground_over_plane` at
+            // `arrival == 1.0` lands on the exact same ground color without a 1-frame jump.
+            let wash_alpha = opener_blur_wash_alpha(base_art_alpha, blur_fade);
+            if !ground_flat
+                && wash_alpha > 0.01
+                && !p.is_recording()
+                && f.opener_blur.is_some_and(|b| b.tex != 0 && b.w > 0.0 && b.h > 0.0)
+            {
+                self.ground.draw_ground(p.alpha(wash_alpha), Rect::FULL, None, None, None);
+                drew_ground = true;
+            }
+            f.draw_opener_blur(base_art_alpha * scroll_dim * blur_fade)
+        } else {
+            false
+        };
+        let shade = backdrop_shade_visible(
+            self.scroll.pos,
+            preview.picture,
+            texture,
+            base_art_alpha,
+            art_alpha,
+            opener_blur,
+        )
+        .map(|visible| self.hero_shade(visible));
+        let shade_in_ground = if opener_blur {
+            if texture != 0 && arrival > 0.0 {
+                p.tex_uv(art.tex, art.uv, art.rect, 0.0, art.tint);
+            }
+            false
+        } else if !drew_ground && keyed_ground_over_plane(preview.picture, texture, art_alpha, ground_flat) {
             self.ground.draw_ground(p, Rect::FULL, Some(art), None, shade)
         } else {
             if texture != 0 {
@@ -3324,12 +3563,12 @@ impl DetailScreen {
     }
 
     fn draw_hero<H: ContentLike + crate::registry::MetadataLike>(&self, p: Painter, cx: &Cx<'_, H>, d: Option<&Detail>, nav_page_alpha: f32, lifted: Option<u32>) {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         let measure = cx.measure;
         use plx_ui::detail_layout::HERO_TEXT_W;
 
         let (sid, logo) = if let Some(d) = d {
-            (d.sid, d.logo.as_deref().unwrap_or(&d.rk))
+            self.logo_identity(d, meta)
         } else {
             self.selected()
                 .map(|m| (m.sid, m.logo.as_deref().unwrap_or(&m.rk)))
@@ -3372,8 +3611,9 @@ impl DetailScreen {
             );
         }
         if let Some(d) = d {
-            let picks = H::metadata(cx).picks_of(d.sid, d.play_rk());
-            hero::draw_facts(chrome, d, &picks, H::screen_inputs(cx).can_play(), chain.facts_y, cx.measure);
+            let picks = Page::of(cx).picks_of(d.sid, d.play_rk());
+            let clause = self.catalog_clause(Page::of(cx));
+            hero::draw_facts(chrome, d, &picks, H::screen_inputs(cx).can_play(), clause.as_ref(), chain.facts_y, cx.measure);
             hero::draw_people(chrome, d, chain.btn_y, measure);
         }
         // Full-trailer mode takes the action row with the rest of the page: the viewer asked for
@@ -3417,7 +3657,7 @@ impl DetailScreen {
     /// `draw_backdrop`'s `sf` already computes, so it is fully gone by the time the flow starts
     /// and back once scrolled to the top — and only while shrunk (`t`), so a normal hero (no
     /// preview) is untouched.
-    fn logo_spot(&self, measure: &dyn plx_machine::machine::Measure, meta: plx_data::metadata::MetadataView<'_>) -> LogoSpot {
+    fn logo_spot(&self, measure: &dyn plx_machine::machine::Measure, meta: Page<'_>) -> LogoSpot {
         use plx_ui::detail_layout::{HERO_TEXT_W, TITLE_BOTTOM};
         let hero_band = plx_ui::hero_logo::band_h(LogoRung::Hero);
         let compact_band = plx_ui::hero_logo::band_h(LogoRung::Compact);
@@ -3514,7 +3754,9 @@ impl DetailScreen {
     }
 
     fn draw_buttons<H: ContentLike + crate::registry::MetadataLike>(&self, p: Painter, cx: &Cx<'_, H>, y: f32, nav_page_alpha: f32, pass: ButtonPass) {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
+        // A catalog page draws its pill once the record it writes for has landed.
+        if self.catalog().is_some() && self.detail(meta).is_none() { return; }
         let set = self.hero_set(meta);
         let widths = hero::hero_widths(
             cx.measure,
@@ -3565,6 +3807,20 @@ impl DetailScreen {
             let fill = self.ctl_pop.focus(i);
             let scale = self.ctl_pop.scale(i, cx.press);
             match ctl {
+                // The catalog page's one control is the Watchlist write as the primary pill, in
+                // Play's place, wearing the bookmark the disc would (discussion #1659).
+                hero::HeroCtl::Watchlist if set.is_catalog() => {
+                    // The pill's face is the membership's at rest (the disc's flip is a disc's).
+                    let on = self.watchlist.membership() == plx_data::catalog::Membership::On;
+                    let face = plx_appkit::watchlist_disc::paint(if on { 1.0 } else { 0.0 }).0;
+                    Button::new(hero::catalog_pill_label(self.watchlist.membership()).as_ptr(), theme::size::BODY, rect)
+                        .icon(face)
+                        .focus_mix(fill)
+                        .palette(palette)
+                        .ground(ground)
+                        .scale(scale)
+                        .draw(&Env::inert(), p)
+                }
                 hero::HeroCtl::Play => Button::new(
                     hero::hero_pill_label(set.restart).as_ptr(),
                     theme::size::BODY,
@@ -3621,7 +3877,7 @@ impl DetailScreen {
         }
     }
 
-    fn draw_compact_title(&self, p: Painter, d: &Detail, hero_visible: f32, measure: &dyn plx_machine::machine::Measure) {
+    fn draw_compact_title(&self, p: Painter, d: &Detail, hero_visible: f32, measure: &dyn plx_machine::machine::Measure, meta: Page<'_>) {
         if hero_visible >= 0.99 {
             return;
         }
@@ -3644,7 +3900,8 @@ impl DetailScreen {
             return;
         }
         let band = plx_ui::hero_logo::band_h(LogoRung::Compact);
-        HeroLogo::new(d.sid.raw(), d.logo.as_deref().unwrap_or(&d.rk), &d.title, LogoRung::Compact)
+        let (logo_sid, logo) = self.logo_identity(d, meta);
+        HeroLogo::new(logo_sid.raw(), logo, &d.title, LogoRung::Compact)
             .align(HAlign::Center)
             .draw(
                 p.alpha(alpha),
@@ -3662,13 +3919,13 @@ impl DetailScreen {
     /// it holds the seat, and that one control's stop. Nothing else draws: no backdrop, no hero.
     fn draw_failed<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, f: &mut DrawFrame<'_, '_, H>) {
         let on = f.focus.current.is_some_and(|key| key.entry == self.entry && key.elem == failed::RETRY_ELEM);
-        failed::overlay().focused(on).draw_measured(&Env::inert(), f.painter.alpha(f.page_alpha), f.measure);
+        failed::overlay_for(self.catalog().is_some()).focused(on).draw_measured(&Env::inert(), f.painter.alpha(f.page_alpha), f.measure);
         self.record_stops(f);
     }
 
     fn record_stops<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, f: &mut DrawFrame<'_, '_, H>) {
         if !f.records_stops() { return; }
-        let meta = H::metadata(f.cx);
+        let meta = Page::of(f.cx);
         // Two placements per episode, each reading the section flow: one validation for all.
         let _layout = self.pin_layout(meta, f.cx.measure);
         let mut elems = Vec::new();
@@ -4057,7 +4314,7 @@ impl LogicalState for DetailScreen {
 }
 
 impl DetailScreen {
-    fn reveal_focus(&mut self, focus: Option<FocusKey<u32>>, measure: &dyn plx_machine::machine::Measure, meta: plx_data::metadata::MetadataView<'_>) {
+    fn reveal_focus(&mut self, focus: Option<FocusKey<u32>>, measure: &dyn plx_machine::machine::Measure, meta: Page<'_>) {
         if self.return_waiting(meta) { return; }
         let Some(located) = focus.filter(|key| key.entry == self.entry).and_then(|key| self.locate(key.elem, meta)) else { return };
         let Some(detail) = self.detail(meta) else { return };
@@ -4067,7 +4324,7 @@ impl DetailScreen {
     /// **The pointer's sideways glide over the page** (`InputKind::Pan`): the section drawn at
     /// screen `y` moves by `dx` px if it is a row (Related, a collection, Extras, Cast or the
     /// episode strip).
-    fn pan_row(&mut self, dx: f32, y: f32, meta: plx_data::metadata::MetadataView<'_>, measure: &dyn plx_machine::machine::Measure) {
+    fn pan_row(&mut self, dx: f32, y: f32, meta: Page<'_>, measure: &dyn plx_machine::machine::Measure) {
         use section::SectionId;
         let Some(d) = self.detail(meta) else { return };
         let (sections, n) = self.sections(Some(d));
@@ -4100,7 +4357,7 @@ impl DetailScreen {
 
     /// The furthest the page scrolls: the scroll the last section's reveal takes (what a key can
     /// reach, and the end of a wheel's travel).
-    fn max_scroll(&self, meta: plx_data::metadata::MetadataView<'_>, measure: &dyn plx_machine::machine::Measure) -> f32 {
+    fn max_scroll(&self, meta: Page<'_>, measure: &dyn plx_machine::machine::Measure) -> f32 {
         self.detail(meta).map_or(0.0, |d| {
             let (sections, n) = self.sections(Some(d));
             if n == 0 { 0.0 } else { self.reveal_target(sections[n - 1], d, measure) }
@@ -4128,20 +4385,29 @@ impl DetailScreen {
         (self.section_top_settled(anchor, d, measure) - plx_ui::detail_layout::TOP_MARGIN).max(0.0)
     }
 
-    fn return_waiting(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+    fn return_waiting<'p>(&self, meta: impl Into<Page<'p>>) -> bool {
+        let meta: Page<'p> = meta.into();
         self.return_pending && self.restore_intent.as_ref().is_some_and(|intent| {
-            self.refresh != DetailRefreshPhase::None || self.detail(meta).is_none()
+            // The store view can change before StoreChanged rebuilds the
+            // page's key map. An unprojected row is not a removed card.
+            let unprojected = self.local_by_key.is_empty() && self.detail(meta).is_some_and(|d| {
+                !d.seasons.is_empty() || d.episodes.iter_loaded().next().is_some()
+                    || !d.related.is_empty() || !d.extras.is_empty()
+                    || collection::len(d) > 0 || d.credits_len() > 0
+            });
+            self.refresh != DetailRefreshPhase::None || self.detail(meta).is_none() || unprojected
                 || season::restore_step(self.detail(meta), intent.spot.season,
                 intent.season_requested, meta.season_loading()) != season::RestoreStep::Ready
                 || self.restore_related_pending(meta)
         })
     }
 
-    fn pump_restore<H: crate::registry::MetadataLike>(
+    fn pump_restore<'p, H: crate::registry::MetadataLike>(
         &mut self,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: impl Into<Page<'p>>,
         fx: &mut Effects<'_, H>,
     ) {
+        let meta: Page<'p> = meta.into();
         // Consume terminal reconciliation even after directional input cancelled restoration.
         match (self.refresh, meta.detail_request_status(self.sid, &self.rk)) {
             (DetailRefreshPhase::Deferred, _) | (DetailRefreshPhase::Requested, None | Some(true)) => return,
@@ -4200,7 +4466,7 @@ impl DetailScreen {
     /// per window identity and again on the [`ui_cards::Retry`] ladder while it has not opened. The
     /// ask never gives up and focus stays held on the saved card's place meanwhile; a key press ends
     /// the restore (`FocusMoved`), and the answer that the position is gone ends the wait.
-    fn pump_seek<H: crate::registry::MetadataLike>(&mut self, meta: plx_data::metadata::MetadataView<'_>, now: u32, fx: &mut Effects<'_, H>) {
+    fn pump_seek<H: crate::registry::MetadataLike>(&mut self, meta: Page<'_>, now: u32, fx: &mut Effects<'_, H>) {
         let Some(d) = self.detail(meta) else { return };
         let Some(intent) = self.restore_intent.as_mut() else { return };
         if !Self::related_pending(d, intent) { return; }
@@ -4319,7 +4585,7 @@ impl DetailScreen {
     }
 
     fn tick<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&mut self, t: Tick, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         self.refresh_spot_facts(meta);
         self.layout.set(None);
         let dt = t.dt();
@@ -4549,7 +4815,7 @@ impl DetailScreen {
                     return none;
                 }
                 let has_menu = self
-                    .focused_related(Some(key), <H as crate::registry::MetadataLike>::metadata(cx))
+                    .focused_related(Some(key), Page::of::<H>(cx))
                     .is_some_and(crate::registry::item_has_menu);
                 if !has_menu {
                     return none;
@@ -4567,7 +4833,7 @@ impl DetailScreen {
                     return none;
                 }
                 let has_menu = self
-                    .focused_episode(Some(key), <H as crate::registry::MetadataLike>::metadata(cx))
+                    .focused_episode(Some(key), Page::of::<H>(cx))
                     .is_some_and(|(rk, _)| !rk.is_empty());
                 if !has_menu {
                     return none;
@@ -4589,7 +4855,7 @@ impl DetailScreen {
                 if !self.hold_hint.wants_input_on(Surface::SeasonPill, ok_held, cx.hold_hint) {
                     return none;
                 }
-                let menu = self.focused_season(Some(key), <H as crate::registry::MetadataLike>::metadata(cx)).is_some();
+                let menu = self.focused_season(Some(key), Page::of::<H>(cx)).is_some();
                 let ready = menu && (self.scroll.pos - self.scroll_target).abs() < PILL_PAGE_PX;
                 let settled = !plx_machine::motion::phase_clocks_held();
                 plx_ui::hold_hint::HintInput::new(Some(key.elem), settled, cx.press.held_ms)
@@ -4601,7 +4867,7 @@ impl DetailScreen {
     }
 
     #[cfg(test)]
-    fn preview_tick<H: ContentLike>(
+    fn preview_tick<'p, H: ContentLike>(
         &mut self,
         now: u32,
         dt: f32,
@@ -4609,8 +4875,9 @@ impl DetailScreen {
         duration_ns: Option<i64>,
         preview_paused: bool,
         fx: &mut Effects<'_, H>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: impl Into<Page<'p>>,
     ) {
+        let meta: Page<'p> = meta.into();
         self.preview_tick_with_allow(now, dt, focused, duration_ns, preview_paused, true, fx, meta);
     }
 
@@ -4623,7 +4890,7 @@ impl DetailScreen {
         preview_paused: bool,
         allow_preview: bool,
         fx: &mut Effects<'_, H>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: Page<'_>,
     ) {
         let hero = matches!(focused, Some(Located::Hero(_)));
         let view = plx_media::player::preview::view();
@@ -4740,7 +5007,7 @@ impl DetailScreen {
     /// `request_preview` (what to actually start) and `preview_cache_rk` (what key the started
     /// session's facts get recorded under) must agree on, or the negative-fact cache writes under
     /// one rk and reads under another and never actually blocks a known-bad trailer.
-    fn preview_extra<'a>(&self, meta: plx_data::metadata::MetadataView<'a>) -> Option<&'a Extra> {
+    fn preview_extra<'a>(&self, meta: Page<'a>) -> Option<&'a Extra> {
         self.detail(meta).and_then(|d| d.trailer()).filter(|e| e.playable())
     }
 
@@ -4750,11 +5017,11 @@ impl DetailScreen {
     /// which fires before any extra-specific session exists). `preview_tick`'s dwell gate must
     /// check `blocked` against this, not `self.rk` unconditionally, or a refused trailer's cache
     /// entry is written under a key nothing ever looks up again.
-    fn preview_cache_rk(&self, meta: plx_data::metadata::MetadataView<'_>) -> String {
+    fn preview_cache_rk(&self, meta: Page<'_>) -> String {
         self.preview_extra(meta).map(|e| e.rk.clone()).unwrap_or_else(|| self.rk.clone())
     }
 
-    fn request_preview<H: ContentLike>(&mut self, fx: &mut Effects<'_, H>, meta: plx_data::metadata::MetadataView<'_>) {
+    fn request_preview<H: ContentLike>(&mut self, fx: &mut Effects<'_, H>, meta: Page<'_>) {
         self.preview_started_for = Some(self.preview_cache_rk(meta));
         let extra = self.preview_extra(meta);
         let (rk, part, vcodec, acodec, title) = match extra {
@@ -4912,7 +5179,12 @@ impl DetailScreen {
         true
     }
 
-    fn hero_set(&self, meta: plx_data::metadata::MetadataView<'_>) -> hero::HeroSet {
+    fn hero_set<'p>(&self, meta: impl Into<Page<'p>>) -> hero::HeroSet {
+        let meta: Page<'p> = meta.into();
+        // A title no server holds has one control, the Watchlist pill (discussion #1659).
+        if self.catalog().is_some() {
+            return hero::HeroSet::CATALOG;
+        }
         let (restart, mark) = self
             .detail(meta)
             .map(|d| {
@@ -4938,7 +5210,36 @@ impl DetailScreen {
             alt: self.alt_available(meta),
             mark,
             watchlist: self.detail(meta).is_some_and(|d| plx_plex::plex::catalog_hex_of_guid(&d.guid).is_some()),
+            catalog: false,
         }
+    }
+
+    /// **The catalog id of a page about a title no server holds** (discussion #1659): the page's
+    /// address is `(ServerId::UNSET, hex)` ([`source::catalog_hex`]). `None` for every page of a
+    /// server item. What this answers is fixed at mount, so every press, request and draw that is a
+    /// server's alone can ask it without reading a store.
+    pub fn catalog(&self) -> Option<[u8; 12]> {
+        source::catalog_hex(self.sid, &self.rk)
+    }
+
+    /// The facts line's status clause of a catalog page (`hero::CatalogClause`): the title's status as
+    /// the catalog view says it (the Watchlist tile's word, else the record's date rule), with its icon
+    /// and words. `None` on a server page and for a catalog title with nothing to say.
+    fn catalog_clause(&self, meta: Page<'_>) -> Option<hero::CatalogClause> {
+        let hex = self.catalog()?;
+        let view = meta.catalog()?;
+        let status: crate::registry::CatalogStatusWord = view.status(&hex).into();
+        let release = view.record(&hex).and_then(|r| r.release_date.as_deref());
+        Some(hero::CatalogClause {
+            icon: crate::registry::catalog_status_icon(status)?,
+            words: crate::registry::catalog_status_text(status, release)?,
+        })
+    }
+
+    /// The catalog page of `hex`, as `ContentArg::Catalog` mounts it: a Detail page addressed by the
+    /// title's catalog id, which [`Page`] answers from the catalog store.
+    pub fn catalog_page(entry: EntryId, hex: [u8; 12], hubs: plx_data::pms::HubsView<'_>) -> Self {
+        Self::new(entry, ServerId::UNSET, plx_data::watchlist::encode_hex(&hex), hubs)
     }
 
     /// **Is a second pinned source holding THIS page's item?** — the *Also available* pill's gate,
@@ -4950,7 +5251,8 @@ impl DetailScreen {
     /// thing to keep in step with the same landing, and the failure mode of that (a hero row with
     /// four controls' worth of geometry and three drawn) is exactly the class of bug this
     /// publication exists to remove.
-    pub fn alt_available(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+    pub fn alt_available<'a>(&self, meta: impl Into<Page<'a>>) -> bool {
+        let meta: Page<'_> = meta.into();
         meta.alt_available(self.sid, &self.rk)
     }
 
@@ -4969,16 +5271,18 @@ impl DetailScreen {
     /// still false. The column does not appear or vanish with the answer — it is always the third
     /// of four — so a press that arrives early is refused rather than landing on a control that has
     /// moved.
-    pub fn tracks_available(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+    pub fn tracks_available<'a>(&self, meta: impl Into<Page<'a>>) -> bool {
+        let meta: Page<'_> = meta.into();
         self.detail(meta).is_some_and(plx_data::metadata::Detail::has_own_file)
     }
 
-    fn named_episode(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+    fn named_episode<'p>(&self, meta: impl Into<Page<'p>>) -> bool {
+        let meta: Page<'p> = meta.into();
         self.detail(meta).is_some_and(hero::watch_names_episode)
     }
 
     fn activate<H: ContentLike + crate::registry::MetadataLike>(&mut self, elem: u32, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
-        let meta = H::metadata(cx);
+        let meta = Page::of(cx);
         // The failed page answers *Try again* and nothing else: a press that reaches a hero control
         // in the frame before `reconcile` moved focus off it acts on an item that is not there.
         if self.failed(meta) {
@@ -5070,7 +5374,12 @@ impl DetailScreen {
                     );
                 }
             }
-            Some(Located::About(0)) => self.content(fx, ContentReq::Panel(ContentPanel::About)),
+            // A catalog title's synopsis is the catalog record's: `About` reads the metadata store,
+            // which holds some other title, or none, under this page.
+            Some(Located::About(0)) => {
+                let panel = if self.catalog().is_some() { ContentPanel::CatalogAbout } else { ContentPanel::About };
+                self.content(fx, ContentReq::Panel(panel));
+            }
             Some(Located::About(1)) => {
                 self.content(fx, ContentReq::Panel(ContentPanel::Tracks { page: 1 }))
             }
@@ -5086,6 +5395,13 @@ impl DetailScreen {
     /// the retry's landing must not leave focus there any more than a first open's does.
     fn retry<H: ContentLike>(&mut self, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
         self.provisional = !H::screen_inputs(cx).can_play();
+        // A catalog page's read is the catalog store's: *Try again* asks the app to read the record
+        // again (`CatalogOut::Reread`), and no server is asked.
+        if let Some(hex) = self.catalog() {
+            fx.push(Fx::App(AppFx::Catalog(crate::registry::catalog_reread(hex))));
+            fx.invalidate(Provenance::Input);
+            return;
+        }
         fx.push(Fx::App(AppFx::Store(
             StoreId::Metadata,
             StoreCmd::Metadata(MetadataCmd::RequestDetail { sid: self.sid, rk: self.rk.clone() }),
@@ -5099,13 +5415,16 @@ impl DetailScreen {
         menu_anchor: Option<[u32; 4]>,
         cx: &Cx<'_, H>,
         fx: &mut Effects<'_, H>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: Page<'_>,
     ) {
         let measure = cx.measure;
         // Play, Restart and Trailer start a playback; with no driver composed they are drawn
         // disabled, own no focus stop (`hero::focusable`), and a press that reaches them anyway (a
         // by-id press, a stale click) does nothing.
         if ctl.starts_playback() && !H::screen_inputs(cx).can_play() { return; }
+        // A catalog page's row is its Watchlist pill alone (`HeroSet::CATALOG`): a press that reaches
+        // another control anyway (a by-id press, a stale click) names something the page has not got.
+        if self.catalog().is_some() && ctl != hero::HeroCtl::Watchlist { return; }
         match ctl {
             hero::HeroCtl::Play => {
                 self.play_hero(false, None, fx, meta);
@@ -5184,6 +5503,15 @@ impl DetailScreen {
             // `WatchlistRemove`), identity captured here. The app queues it on the Watchlist store,
             // which flips the face at once through the intent ledger and reverts it if plex.tv
             // refuses. An item with no `plex://movie|show` guid (an episode) presses nothing.
+            // The catalog page's pill writes the membership by the title's catalog id, the request
+            // the catalog page always made (`AppFx::Catalog`): the app queues it on the Watchlist
+            // store, which flips the face at once and reverts it if plex.tv refuses.
+            hero::HeroCtl::Watchlist if self.catalog().is_some() => {
+                if let (Some(hex), Some(_)) = (self.catalog(), self.detail(meta)) {
+                    self.watchlist.press();
+                    fx.push(Fx::App(AppFx::Catalog(crate::registry::catalog_press(self.watchlist.membership(), hex))));
+                }
+            }
             hero::HeroCtl::Watchlist => {
                 if let Some(d) = self.detail(meta) {
                     if let Some(act) = hero::press(&d.guid, self.watchlist.membership()).filter(|_| self.watchlist_hex.is_some()) {
@@ -5232,7 +5560,7 @@ impl DetailScreen {
         &mut self,
         media: plx_plex::plex::MediaId,
         fx: &mut Effects<'_, H>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: Page<'_>,
     ) {
         let Some(d) = self.detail(meta) else { return };
         let rk = d.play_rk();
@@ -5250,7 +5578,7 @@ impl DetailScreen {
         from_start: bool,
         version: Option<plx_plex::plex::MediaId>,
         fx: &mut Effects<'_, H>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: Page<'_>,
     ) -> bool {
         let Some(d) = self.detail(meta) else { return false };
         if d.is_show {
@@ -5294,7 +5622,7 @@ impl DetailScreen {
         from_start: bool,
         version: Option<plx_plex::plex::MediaId>,
         fx: &mut Effects<'_, H>,
-        meta: plx_data::metadata::MetadataView<'_>,
+        meta: Page<'_>,
     ) -> bool {
         if meta.season_loading() {
             return false;
@@ -5455,9 +5783,39 @@ fn keyed_ground_over_plane(picture: bool, texture: u32, art_alpha: f32, ground_f
     !picture && (texture == 0 || art_alpha < 0.99) && !ground_flat
 }
 
+/// Effective hero-shade visibility (`None` when no shade should draw) for Detail's backdrop pass.
+/// When `opener_blur` stands in for a missing or dissolving backdrop, the shade stays at full
+/// `base_art_alpha` strength continuously from card expansion through the 300 ms dissolve.
+fn backdrop_shade_visible(
+    scroll_pos: f32,
+    preview_picture: bool,
+    texture: u32,
+    base_art_alpha: f32,
+    art_alpha: f32,
+    opener_blur: bool,
+) -> Option<f32> {
+    let ground_vis = if preview_picture {
+        1.0
+    } else if opener_blur {
+        base_art_alpha
+    } else {
+        art_alpha
+    };
+    let visible = hero_alpha(scroll_pos, HERO_FADE) * ground_vis;
+    ((preview_picture || texture != 0 || opener_blur) && visible > 0.01).then_some(visible)
+}
+
+/// Ambient-wash alpha while the blurred opener poster stands in for a pending or dissolving
+/// backdrop: `0` at the top of the page while pending, rising smoothly to `1` as the page scrolls
+/// or the backdrop dissolve completes (`blur_fade -> 0`) so handoff to `keyed_ground_over_plane`
+/// has no 1-frame background jump.
+fn opener_blur_wash_alpha(base_art_alpha: f32, blur_fade: f32) -> f32 {
+    (1.0 - base_art_alpha * blur_fade).clamp(0.0, 1.0)
+}
+
 #[cfg(test)]
 mod preview_plane_tests {
-    use super::{keyed_ground_over_plane, preview_punch_through};
+    use super::{keyed_ground_over_plane, opener_blur_wash_alpha, preview_punch_through};
 
     /// `view.field` (the player's `PREVIEW_FIELD`) is what the hero scrim is multiplied by, and the
     /// scrim curve's own bound is `ui::landing_hero::PREVIEW_FIELD`. Neither layer may name the
@@ -5509,6 +5867,19 @@ mod preview_plane_tests {
             !keyed_ground_over_plane(false, 1, 1.0, false),
             "opaque art covers the wash"
         );
+    }
+
+    #[test]
+    fn opener_blur_wash_reaches_full_strength_at_dissolve_end() {
+        // Top of page while backdrop is still missing: no ambient wash under the blur.
+        assert_eq!(opener_blur_wash_alpha(1.0, 1.0), 0.0);
+        // Partly scrolled while pending: partial wash proportional to scroll.
+        assert!((opener_blur_wash_alpha(0.5, 1.0) - 0.5).abs() < 1e-6);
+        // Partly scrolled mid-dissolve: rises monotonically toward 1.0.
+        assert!((opener_blur_wash_alpha(0.5, 0.5) - 0.75).abs() < 1e-6);
+        // Dissolve completion (`blur_fade == 0`): lands at 1.0 to match `keyed_ground_over_plane`.
+        assert_eq!(opener_blur_wash_alpha(0.5, 0.0), 1.0);
+        assert_eq!(opener_blur_wash_alpha(1.0, 0.0), 1.0);
     }
 }
 

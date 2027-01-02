@@ -22,6 +22,9 @@ pub mod test_support;
 pub mod uri_conformance;
 #[cfg(any(test, feature = "test-support"))]
 pub mod feed_fake;
+pub mod packet_sink;
+#[cfg(any(test, feature = "test-support"))]
+pub mod packet_sink_fake;
 pub mod video;
 pub use state::{BackendState, Event, Fx, Intent, Phase, Snapshot, TrackFact};
 
@@ -287,7 +290,8 @@ pub trait DriverSet {
     fn dispatch(&mut self, backend: BackendKind, ctx: &Self::Context, attempt: AttemptId,
         command: CommandId, operation: Operation) -> DispatchResult;
     fn poll(&mut self, ctx: &Self::Context) -> Vec<BackendEvent>;
-    fn discard_staged(&mut self, backend: BackendKind, attempt: AttemptId, key: SourceKey);
+    fn discard_staged(&mut self, backend: BackendKind, ctx: &Self::Context, attempt: AttemptId,
+        key: SourceKey);
     fn exit_disposition(&self) -> ExitDisposition;
 }
 
@@ -310,7 +314,7 @@ mod backend_set_tests {
         fn dispatch(&mut self, _: BackendKind, _: &(), _: AttemptId, _: CommandId, _: Operation)
             -> DispatchResult { DispatchResult::Refused(Failure::Unavailable) }
         fn poll(&mut self, _: &()) -> Vec<BackendEvent> { Vec::new() }
-        fn discard_staged(&mut self, _: BackendKind, _: AttemptId, _: SourceKey) {}
+        fn discard_staged(&mut self, _: BackendKind, _: &(), _: AttemptId, _: SourceKey) {}
         fn exit_disposition(&self) -> ExitDisposition { ExitDisposition::Clean }
     }
 

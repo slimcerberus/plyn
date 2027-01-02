@@ -23,7 +23,7 @@ use super::track_memory::{blank_lang, match_audio, memory_subtitle, Miss, SubMod
 #[path = "plan_memory.rs"]
 mod memory;
 pub(super) use memory::external_on_part;
-use memory::{consulted_memory, landed_sub_mode, memory_log, memory_subtitle_id, show_memory, write_back_of};
+use memory::{consulted_memory, landed_sub_mode, memory_log, memory_subtitle_id, server_sidecar_stands, show_memory, write_back_of};
 use plx_plex::plex::ServerId;
 use std::sync::atomic::Ordering;
 
@@ -444,22 +444,32 @@ pub(super) fn transcode_spec<'a>(
     offset: plx_plex::plex::TranscodeOffset,
     aud: i64,
     sub: i64,
+    // `sub` is a track INSIDE the film's file, not a sidecar the app fetches itself, and the server is
+    // known to hold it as the Part's selection (`ServerSelection::holds_subtitle`).
+    embedded: bool,
     contract: plx_plex::plex::EncodeContract,
 ) -> plx_plex::plex::TranscodeSpec<'a> {
-    // **The one wire rule for a remux's subtitle.** PMS cannot carry a subtitle in a remux (M4/M7):
-    // any `subtitleStreamID=<id>&subtitles=burn` turns the copy into a re-encode. A remux contract
-    // therefore never names one — whatever subtitle is on screen over it, the app draws it — and
-    // says so (`client_subtitles`) so the server does not fall back to burning the part's own
-    // selection. Every burn is a `remux: false` contract and keeps its id. (A cold start that
-    // CARRIES a burn into a remux-shaped plan asks for it explicitly: [`transcode_spec_carrying_burn`].)
-    let (sub, client_subtitles) = if contract.remux { (0, sub != 0) } else { (sub, false) };
-    transcode_spec_carrying_burn(caps, rk, media_index, session, encoder_session, offset, aud, sub, client_subtitles, contract)
+    // **The one wire rule for a remux's subtitle.** A remux never BURNS one (M4/M7): any
+    // `subtitleStreamID=<id>&subtitles=burn` turns the copy into a re-encode. A remux contract
+    // therefore carries an EMBEDDED track inside the MKV when requested (`Embedded`, M11) and
+    // otherwise suppresses server-side burning (`None` → `subtitles=none`). Every burn is a
+    // `remux: false` contract (`Burn(id)` when positive, else `None` → `subtitles=none`).
+    let subtitles = if contract.remux {
+        if embedded {
+            plx_plex::plex::TranscodeSubtitles::embedded_or_none(sub)
+        } else {
+            plx_plex::plex::TranscodeSubtitles::None
+        }
+    } else {
+        plx_plex::plex::TranscodeSubtitles::burn_or_none(sub)
+    };
+    transcode_spec_with_subtitles(caps, rk, media_index, session, encoder_session, offset, aud, subtitles, contract)
 }
 
-/// [`transcode_spec`] without the remux rule: the subtitle id is sent as given. The cold start's
-/// `ResolveEnv::sub_sid` is a burn the session was already carrying (`build_stream` keeps its
-/// remux-shaped contract and the server re-encodes for the burn), which the rule must not erase.
-pub(super) fn transcode_spec_carrying_burn<'a>(
+/// [`transcode_spec`] with an explicit [`plx_plex::plex::TranscodeSubtitles`] directive.
+/// The cold start's `ResolveEnv::sub_sid` may carry a burn into a remux-shaped plan, and
+/// `live_plan` / `measure_remote_remux` pass `TranscodeSubtitles::None` directly.
+pub(super) fn transcode_spec_with_subtitles<'a>(
     caps: &'a plx_os::devcaps::Caps,
     rk: &'a str,
     media_index: usize,
@@ -467,8 +477,7 @@ pub(super) fn transcode_spec_carrying_burn<'a>(
     encoder_session: &'a str,
     offset: plx_plex::plex::TranscodeOffset,
     aud: i64,
-    sub: i64,
-    client_subtitles: bool,
+    subtitles: plx_plex::plex::TranscodeSubtitles,
     contract: plx_plex::plex::EncodeContract,
 ) -> plx_plex::plex::TranscodeSpec<'a> {
     plx_plex::plex::TranscodeSpec {
@@ -479,9 +488,63 @@ pub(super) fn transcode_spec_carrying_burn<'a>(
         contract,
         caps,
         audio_stream_id: aud,
-        subtitle_stream_id: sub,
-        client_subtitles,
+        subtitles,
         offset,
+    }
+}
+
+/// Did an actual explicit Off decide this landing (viewer's preplay/retry Off, or an applied
+/// remembered `SubtitleMemo::Off` clearing a server-selected subtitle on a Part with no external
+/// streams — W5/W7)? Shared by both the URI Original landing and the Feed/transcode branch so a
+/// URI-to-Feed retry or native audio pick never drops a remembered Off (#1908).
+fn start_explicit_subtitle_off(
+    playing: Option<&plx_data::metadata::PlayingItem>,
+    env: &ResolveEnv,
+    sub_decision: Option<&SubDecision>,
+    sub_mode: SubMode,
+) -> bool {
+    if sub_mode != SubMode::Off {
+        return false;
+    }
+    let viewer_explicit_off = match env.subtitle_override_put {
+        Some(put) => put == plx_plex::plex::SubtitleSelection::Off,
+        None => {
+            env.subtitle_override == Some(0)
+                || (env.subtitle_override.is_none()
+                    && playing.is_some_and(|item| item.sub_choice == plx_data::metadata::SubPick::Off))
+        }
+    };
+    let memory_explicit_off = playing.is_some_and(|item| {
+        sub_decision.is_some_and(|d| d.source == SubPickSource::Memory && d.pick.is_none())
+            && !external_on_part(&item.subs)
+            && item.subs.iter().any(|s| s.selected)
+    });
+    viewer_explicit_off || memory_explicit_off
+}
+
+/// What subtitle selection a cold transcode / remux start PUT (and the landed session's
+/// `cur_sub_put`) should carry.
+///
+/// - `preserve_external` protects a selected external subtitle from an automatic forced pick.
+/// - Positive `target_sub_sid` selects that stream (`Stream(id)`).
+/// - Zero sends `Off` (`subtitleStreamID=0`) ONLY when an explicit Off is in force (viewer's
+///   preplay/retry Off, or an applied remembered Off over a Part with a selected subtitle and no
+///   external streams — W5/W7); otherwise `Unchanged` (omits `subtitleStreamID`), letting
+///   `TranscodeSubtitles::None` (`subtitles=none`) suppress any burn without persisting a spurious
+///   manual Off on PMS or Ether (#1908).
+pub(super) fn encode_start_subtitle_selection(
+    target_sub_sid: i64,
+    preserve_external: bool,
+    explicit_off: bool,
+) -> plx_plex::plex::SubtitleSelection {
+    if preserve_external {
+        plx_plex::plex::SubtitleSelection::Unchanged
+    } else if target_sub_sid > 0 {
+        plx_plex::plex::SubtitleSelection::Stream(target_sub_sid)
+    } else if explicit_off {
+        plx_plex::plex::SubtitleSelection::Off
+    } else {
+        plx_plex::plex::SubtitleSelection::Unchanged
     }
 }
 
@@ -1033,6 +1096,24 @@ pub(super) fn decision_live_codecs(
     Some((video.codec.to_lowercase(), audio))
 }
 
+/// Output `(width, height)` of the selected `Media` (falling back to its video `Part.Stream` when
+/// `Media` omits dimensions) in a `/decision` response when both axes are positive. Used for Live
+/// TV sessions (whose tune has no library metadata item) so `sink_max_raster` declares the
+/// channel's actual raster instead of falling back to 4K60.
+pub(super) fn decision_output_raster(mc: &plx_plex::plex::MediaContainer) -> Option<(i64, i64)> {
+    let media = mc.metadata.first()?.decided_media()?;
+    if media.width > 0 && media.height > 0 {
+        return Some((media.width, media.height));
+    }
+    media
+        .part
+        .first()?
+        .stream
+        .iter()
+        .find(|s| s.stream_type == 1 && s.width > 0 && s.height > 0)
+        .map(|s| (s.width, s.height))
+}
+
 fn decision_pms_output(mc: &plx_plex::plex::MediaContainer, source_has_audio: bool)
     -> Option<(String, super::uri_preflight::PmsAudioOutput, Option<plx_data::metadata::Dovi>)> {
     use super::uri_preflight::PmsAudioOutput;
@@ -1250,16 +1331,44 @@ pub(super) fn copied_video_dv(
 /// rather than another fallback (`refusal` treats it as terminal), except in Force Direct Play
 /// when `directPlayDecisionCode == 1000` and `transcodeDecisionCode == 4005` (`mde_verdict` admits
 /// direct play because conversion failed only for lack of a transcode target).
-pub(super) const DECISION_UNPLAYABLE: i64 = 2000;
+pub(crate) const DECISION_UNPLAYABLE: i64 = 2000;
 /// `generalDecisionCode` 2007 — simultaneous stream limit reached for the user/account.
 /// Treated as an unconditional server refusal (never falls back into conversion/enhancement retry).
-pub(super) const DECISION_STREAM_LIMIT: i64 = 2007;
+pub(crate) const DECISION_STREAM_LIMIT: i64 = 2007;
 /// `directPlayDecisionCode` 1000 — "Direct play OK."
 pub(super) const DECISION_DIRECT_PLAY_OK: i64 = 1000;
 /// `transcodeDecisionCode` 4005 — no conversion profile/encoders found in the client profile
 /// (expected when `forced_direct_profile_for` deliberately omits `add-transcode-target`).
 pub(super) const DECISION_NO_CONVERSION_PROFILE: i64 = 4005;
+/// `transcodeDecisionCode` 4010 — PMS refused video re-encoding because either simultaneous video
+/// transcodes reached the configured cap, or *Disable video stream transcoding*
+/// (`transcoderVideoRemuxOnly` on `GET /`) is enabled on the server.
+pub(crate) const DECISION_VIDEO_TRANSCODE_LIMIT: i64 = 4010;
 
+
+/// Classified cause of a PMS `/decision` refusal for user-facing wording and one-shot logging.
+///
+/// Visibility/wording only — never gates routing, retries, or fallback behavior.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalCause {
+    StreamLimit,
+    VideoTranscodingOff,
+    VideoTranscodingLimit,
+    Enhancement,
+    Unexplained,
+}
+
+impl RefusalCause {
+    pub(super) fn log_name(self) -> &'static str {
+        match self {
+            Self::StreamLimit => "stream_limit",
+            Self::VideoTranscodingOff => "video_transcoding_off",
+            Self::VideoTranscodingLimit => "video_transcoding_limit",
+            Self::Enhancement => "enhancement",
+            Self::Unexplained => "unexplained",
+        }
+    }
+}
 
 /// The two verdict NUMBERS of a `/decision` body — `generalDecisionCode` and `transcodeDecisionCode`
 /// — kept as the integers PMS sent (`None` = the body carried none; never a defaulted 0).
@@ -1281,6 +1390,20 @@ impl DecisionCodes {
         Self {
             general: mc.general_decision_code,
             transcode: mc.transcode_decision_code,
+        }
+    }
+
+    pub fn cause(self, video_remux_only: Option<bool>) -> RefusalCause {
+        if self.general == Some(DECISION_STREAM_LIMIT) {
+            RefusalCause::StreamLimit
+        } else if self.transcode == Some(DECISION_VIDEO_TRANSCODE_LIMIT) {
+            match video_remux_only {
+                Some(true) => RefusalCause::VideoTranscodingOff,
+                Some(false) => RefusalCause::VideoTranscodingLimit,
+                None => RefusalCause::Unexplained,
+            }
+        } else {
+            RefusalCause::Unexplained
         }
     }
 }
@@ -1505,6 +1628,13 @@ pub struct ResolveEnv {
     /// hold while the resolve stays on the Part that selection came from
     /// ([`ResolveEnv::with_selection_for_part`]).
     pub subtitle_override: Option<i64>,
+    /// Wire-level subtitle PUT intent carried alongside [`Self::subtitle_override`] on a retry or
+    /// reconfigure (`apply_retry`), distinguishing an explicit Off (`Some(SubtitleSelection::Off)`)
+    /// from an untouched/unselected landing (`Some(SubtitleSelection::Unchanged)`) so a retry never
+    /// fabricates `subtitleStreamID=0` (#1908). `None` on a fresh play (or direct test override).
+    pub subtitle_override_put: Option<plx_plex::plex::SubtitleSelection>,
+    /// Local profile preference captured with the request.
+    pub automatic_forced_subtitles: bool,
     /// The subtitle MODE the retry's selection was in ([`SubMode`]), so a re-resolve of Forced only
     /// stays Forced only: `subtitle_override` alone is a stream id, which cannot say so. `Track`
     /// for a fresh play, and meaningful only beside an override.
@@ -1607,6 +1737,10 @@ pub struct ResolveEnv {
     /// `serverinfo::subscription_of(sid)` at the request — for the OFFERING of the enhancement only
     /// (I1/I8), never a flavour or profile input.
     pub pass: plx_plex::plex::serverinfo::Subscription,
+    /// `serverinfo::video_remux_only_known_of(sid)` at the request (`None` while `GET /` is
+    /// pending or failed, `Some(bool)` once known) — visibility/UI wording only, never a routing,
+    /// flavour, or profile input.
+    pub video_remux_only: Option<bool>,
     /// **What this profile remembered on this server** (`track_memory`, the whole list for the
     /// profile and server: a play raised off a shelf does not know its show until the item is
     /// fetched, so the worker picks the entry by `playing.show_rk`). Captured on the main thread
@@ -1637,6 +1771,7 @@ pub struct SelectionBeforeRetry {
     pub audio_sid: i64,
     pub sub_sid: i64,
     pub subtitle_override: Option<i64>,
+    pub subtitle_override_put: Option<plx_plex::plex::SubtitleSelection>,
     pub sub_mode: SubMode,
     pub memory: Vec<TrackMemoryEntry>,
 }
@@ -1672,6 +1807,7 @@ impl ResolveEnv {
             audio_sid: before.audio_sid,
             sub_sid: before.sub_sid,
             subtitle_override: before.subtitle_override,
+            subtitle_override_put: before.subtitle_override_put,
             sub_mode: before.sub_mode,
             memory: before.memory.clone(),
             selection_before_retry: None,
@@ -1760,11 +1896,30 @@ pub(super) fn resolve_src_kbps(
 #[derive(Default)]
 pub struct Plan {
     pub direct_play_mode: DirectPlayMode,
+    /// Snapshot of `ResolveEnv::uri_engine` frozen for this attempt alongside `direct_play_mode`.
+    pub uri_engine: plx_plex::plex::session::UriEngine,
+    /// Snapshot of `ResolveEnv::dolby_vision_mode` frozen for this attempt alongside `uri_engine`.
+    pub dolby_vision_mode: plx_plex::plex::session::DolbyVisionMode,
+    /// True when the resolved server link is a Plex Relay (which never carries a URI original).
+    pub uri_link_blocked: bool,
+    /// True when the resolved server link is non-Local on an adaptive-capable host (where Quality::Auto refuses URI original).
+    pub uri_auto_blocked: bool,
+    /// True when the captured EDID DTS probe reported Unsupported (blocking URI DTS on webOS 8+).
+    pub uri_edid_dts_unsupported: bool,
+    /// True when URI video preflight (`video_direct_plays && vp9_bit_depth_allowed`) rejected the
+    /// video (even if Feed's relaxed Forced Direct Play `video_feed_supported` accepted it).
+    pub uri_video_blocked: bool,
+    /// True when this resolve ran under Quality::Auto.
+    pub cur_quality_auto: bool,
     /// The server this plan was resolved against — copied straight from [`ResolveEnv::sid`], so
     /// what `apply_plan` installs as `cur_sid` is the id the request captured and not a re-read of
     /// whatever became current while the worker ran. `UNSET` only on the default `Plan` a panicking
     /// resolve lands, which carries no URL either and so never starts an engine.
     pub sid: ServerId,
+    /// Snapshot of `ResolveEnv::video_remux_only` carried alongside `sid` into `PlaybackSession`
+    /// by `apply_plan` (`None` when the root fetch had not landed) — visibility/UI wording only,
+    /// never routing.
+    pub video_remux_only: Option<bool>,
     pub url: String,
     /// Source intent is shared by URI and Feed; effective Feed streams may differ.
     pub source_selection: Option<SourceSelection>,
@@ -1796,6 +1951,8 @@ pub struct Plan {
     pub tsession: String,
     pub sess: String,
     pub part_id: i64,
+    /// The played Part's key, the path [`part_id`](Self::part_id) is read from.
+    pub part: String,
     /// The played version's `mediaIndex`: 0 for the default, else the picked version's position
     /// in the item this resolve fetched. `part_id` and the source codecs are that version's too.
     pub media_index: usize,
@@ -1892,8 +2049,15 @@ pub struct Plan {
     /// menu checkmark and the timeline report agree with what is on screen — and a later
     /// transcode of this item burns the subtitle the user was already watching.
     pub sub_sid: i64,
+    /// What `PUT /library/parts/{id}` should say for `subtitleStreamID` on this landing and on any
+    /// later retranscode while subtitles remain untouched (`Unchanged` = omit, `Off` = explicit `0`,
+    /// `Stream(id)` = select `id`).
+    pub put_subtitle: plx_plex::plex::SubtitleSelection,
     /// client-renderer ordinal for that subtitle (`metadata::sub_render_ordinal`). None = subs off.
     pub sub_render_ordinal: Option<i32>,
+    /// The film's subtitle track `url` was asked to carry
+    /// ([`PlaybackSession::asked_carried_ordinal`](super::PlaybackSession)).
+    pub(super) asked_carried_ordinal: Option<i32>,
     /// The subtitle-language preference this play resolved under — the SHOW's own pref if it set
     /// one, else the ACCOUNT's — as a BCP-47 code, for the Subtitles menu's "yours" grouping
     /// (`metadata::sub_layout::sub_sections`). `ui/` sees only this code, never a Plex account type.
@@ -1928,12 +2092,19 @@ pub struct Plan {
     /// Q-TOP (b) burns only on a route that already re-encodes video, so no burn rides it. The menu
     /// will say why once C4 reads this; the log says `not shown (copy remux)`.
     pub memory_note: bool,
-    /// **The remembered sidecar this resolve chose to draw** (C5): the stream id of THIS episode's
-    /// same-language external file that the profile's remembered external subtitle meant
-    /// ([`memory_subtitle`]). `None` for every other plan, including a remembered
-    /// embedded track and a server-selected sidecar (which the landing finds on its own). The landing restores it
-    /// exactly as it restores the server's selection (`player::sidecar::restore_selection`: the key
-    /// and codec are looked up in the playing item), on the routes where the app draws a sidecar.
+    /// A subtitle explicitly picked before playback (Detail: `SubPick::Track`) could not be shown
+    /// on this copy remux: the Subtitles menu and player HUD explain why Off is on screen.
+    /// Distinct from [`Self::memory_note`] so track-memory write-back and Forced-only rules remain
+    /// unchanged.
+    pub preselected_sub_note: bool,
+    /// **The sidecar this resolve chose to draw** (C5): the stream id of THIS file's external
+    /// subtitle that the profile's remembered external subtitle, a remembered Forced only or the
+    /// automatic forced rule meant ([`memory_subtitle`]), or the one a retry of Forced only showed. `None`
+    /// for every other plan, including a remembered embedded track and, outside Forced only, a
+    /// server-selected sidecar (which the landing finds on its own). The landing restores it, its key and
+    /// codec looked up in the playing item, on the routes where the app draws a sidecar: in Forced only
+    /// it alone (`player::sidecar::restore_stream`), else after the server's selection
+    /// (`restore_selection`).
     pub memory_sidecar: Option<i64>,
     /// Which of the three subtitle states this landing is in ([`SubMode`]): Forced only when the
     /// profile remembered it for the show (or a retry carried it), so an audio switch re-points it.
@@ -2011,12 +2182,27 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
         // PMS calls through it, and a server that is gone ends either one the same way.
         let client = plx_plex::plex::client_for(env.sid);
         let plan_token_hold = client.map(|c| c.hold_token_for_teardown());
+        let link = client.and_then(|c| c.link());
+        let adaptive_capable = env.backends.feed
+            || env.uri_preflight_port.as_ref().is_some_and(|port| {
+                port.evidence().callable.hls_uri && port.evidence().certified.hls_uri
+            });
         // The caller's Part and codecs are the default candidate. Replace all of them together
         // for a picked version, including the Part used for track selection requests.
         let base_plan = || Plan {
             sid: env.sid,
+            video_remux_only: env.video_remux_only,
             direct_play_mode: env.direct_play_mode,
+            uri_engine: env.uri_engine,
+            dolby_vision_mode: env.dolby_vision_mode,
+            uri_link_blocked: link == Some(plx_plex::plex::probe::Location::Relay),
+            uri_auto_blocked: client.is_some()
+                && link != Some(plx_plex::plex::probe::Location::Local)
+                && adaptive_capable,
+            uri_edid_dts_unsupported: env.edid_dts == plx_os::devcaps::edid::EdidDts::Unsupported,
+            cur_quality_auto: env.quality == Quality::Auto,
             part_id: part_id_of(part),
+            part: part.to_owned(),
             src_vcodec: vcodec.to_string(),
             src_acodec: acodec.to_string(),
             // Early failures carry no negative claim about the decoder.
@@ -2118,6 +2304,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             if let Some(v) = played.as_ref() {
                 plan.media_index = v.index;
                 plan.part_id = part_id_of(part);
+                plan.part = part.to_owned();
                 plan.src_vcodec = vcodec.to_string();
                 plan.src_acodec = acodec.to_string();
             }
@@ -2237,6 +2424,12 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             if let Some(forced) = env.account_subtitles.clone() {
                 account_subtitles = Some(forced);
             }
+            let (language, mode, forced_preference) = account_subtitles.as_ref()
+                .map_or((None, 0, 0), |(language, mode, forced)| (language.as_deref(), *mode, *forced));
+            let account = SubtitleLangPrefs {
+                language, mode, forced: forced_preference, automatic_forced: env.automatic_forced_subtitles && !env.preview,
+            };
+            let forced_memo = SubtitleMemo::ForcedOnly { lang: String::new() };
             // **What this profile remembered for the show** (track memory, the read path): only an episode
             // of a known show has any, and the env of a known retry that stays on its Part carries none
             // (`apply_retry`).
@@ -2254,9 +2447,6 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             let source_audio = pick_source_audio(tracks, acodec, audio_prefs, env.audio_sid);
             let source_audio_lang = playing_audio_language(tracks, source_audio.as_ref(), env.audio_sid, audio_prefs);
             let source_sub_decision = plan.playing.as_ref().map(|p| {
-                let account = account_subtitles.as_ref().map(|(language, mode, forced)| SubtitleLangPrefs {
-                    language: language.as_deref(), mode: *mode, forced: *forced,
-                }).unwrap_or_default();
                 pick_subtitle(p, &show_prefs, account, &source_audio_lang, env.subtitle_override, memory_sub)
             });
             let source_sub_pick = source_sub_decision.as_ref().and_then(|decision| decision.pick);
@@ -2312,8 +2502,11 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 // this offer is made before it.
                 let dovi = plan.playing.as_ref().map_or(plx_data::metadata::Dovi::NONE, |item| item.dovi);
                 let dv_decision = frozen_dv_decision(env.dolby_vision_mode, env.dv_capability, dovi, vcodec);
+                let video_bit_depth = plan.playing.as_ref().and_then(|p| p.video_bit_depth).filter(|&bd| bd > 0);
                 let source_decodable = video_direct_plays(vcodec, width, height,
-                    dv_decision.presentation, &env.caps);
+                    dv_decision.presentation, &env.caps)
+                    && super::uri_preflight::vp9_bit_depth_allowed(vcodec, video_bit_depth, env.caps.vp9_bit_depth);
+                plan.uri_video_blocked = !source_decodable;
                 // The track the URI source would play is the intended one, with no sibling stand-in, and
                 // only the set's own decoder reaches it ([`uri_original_audio_plays`]).
                 let audio_plays = source_audio.as_ref().is_some_and(|(position, codec, _)| {
@@ -2326,6 +2519,15 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                             env.direct_play_mode, codec, 0, 0),
                     }
                 });
+                let adaptive_capable = env.backends.feed
+                    || (port.evidence().callable.hls_uri && port.evidence().certified.hls_uri);
+                // An external text sidecar carried across a retry or foreground restore
+                // (`apply_retry` copies the active subtitle id into both `env.sub_sid` and
+                // `env.subtitle_override`) is drawn by the client (`requires_client_subtitle`),
+                // never a required server burn.
+                let client_drawn_sidecar = env.sub_sid > 0
+                    && source_sub_stream
+                        .is_some_and(|sub| sub.id == env.sub_sid && sub.sidecar_renderable());
                 let audio_codec = source_audio
                     .as_ref()
                     .map_or_else(|| acodec.to_owned(), |(_, codec, _)| codec.clone());
@@ -2335,11 +2537,15 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     source_url: client.direct_play_url(part, &session).to_url(),
                     duration_ms: plan.playing.as_ref().and_then(|p| p.duration_ms),
                     video_codec: vcodec.to_owned(),
+                    video_bit_depth,
                     dolby_vision: dovi,
                     dolby_vision_mode: env.dolby_vision_mode,
                     dolby_vision_base_layer_only: dv_decision.presentation.declared().is_some()
                         && !super::uri_preflight::pipeline_carries_dolby_vision(dovi,
-                            part_file_name(part).ends_with(".mkv"), env.caps.dv_matroska),
+                            part_file_name(part).ends_with(".mkv"), env.caps.dv_matroska,
+                            env.caps.player_may_carry_dv_p7()),
+                    dolby_vision_expected: dv_decision.presentation.declared().is_some()
+                        && dovi.converts_to_p81(),
                     pipeline_drops_dts: super::uri_preflight::pipeline_drops_dts(
                         &audio_codec,
                         env.edid_dts,
@@ -2362,8 +2568,10 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                         .and_then(|(position, _, _)| usize::try_from(*position).ok().and_then(|i| tracks.get(i)))
                         .map_or_else(String::new, |track| track.lang_code.clone()),
                     audio_channels: original_audio_channels(source_audio.as_ref(), tracks),
-                    subtitle_source: source_sub_stream.map(|sub| super::uri_preflight::SourceSubtitle {
-                        codec: sub.codec.to_lowercase(), embedded: !sub.external }),
+                    subtitle_source: source_sub_stream
+                        .filter(|sub| !sub.external || sub.sidecar_renderable())
+                        .map(|sub| super::uri_preflight::SourceSubtitle {
+                            codec: sub.codec.to_lowercase(), embedded: !sub.external }),
                     subtitle_streams: uri_subtitle_streams(plan.playing.as_ref()),
                     subtitle_choice,
                     source_kbps: u32::try_from(source_kbps).ok().filter(|kbps| *kbps > 0),
@@ -2375,8 +2583,9 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                         && env.direct_play_mode != DirectPlayMode::Disabled,
                     link_allows_original: client.link() != Some(plx_plex::plex::probe::Location::Relay),
                     auto_allows_original: quality != Quality::Auto
-                        || client.link() == Some(plx_plex::plex::probe::Location::Local),
-                    requires_subtitle_burn: env.sub_sid > 0,
+                        || client.link() == Some(plx_plex::plex::probe::Location::Local)
+                        || (!adaptive_capable && client.link() != Some(plx_plex::plex::probe::Location::Relay)),
+                    requires_subtitle_burn: env.sub_sid > 0 && !client_drawn_sidecar,
                     requires_client_subtitle,
                     preview: env.preview,
                 };
@@ -2397,6 +2606,37 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     plan.fps = plan.src_fps;
                     plan.audio = plan_track(tracks, source_selection.audio_sid, -1, true);
                     plan.sub_sid = source_selection.subtitle_sid;
+                    let uri_automatic_forced = source_sub_decision.is_some_and(|d| d.source == SubPickSource::AutomaticForced);
+                    let uri_consulted_memo = if uri_automatic_forced {
+                        Some(&forced_memo)
+                    } else {
+                        plan.playing.as_ref().and_then(|p| consulted_memory(p, env.subtitle_override, memory_sub))
+                    };
+                    let uri_sub_mode = landed_sub_mode(source_sub_decision.as_ref(), uri_consulted_memo, env);
+                    if uri_sub_mode == SubMode::ForcedOnly
+                        || (env.subtitle_override.is_some() && env.sub_mode == SubMode::Off)
+                    {
+                        plan.sub_mode = uri_sub_mode;
+                    }
+                    let uri_forced_only = uri_sub_mode == SubMode::ForcedOnly && env.subtitle_override.is_none();
+                    let uri_preserve_external = uri_forced_only
+                        && plan.playing.as_ref().is_some_and(|p| external_on_part(&p.subs));
+                    let uri_explicit_off = start_explicit_subtitle_off(
+                        plan.playing.as_ref(),
+                        env,
+                        source_sub_decision.as_ref(),
+                        uri_sub_mode,
+                    );
+                    plan.put_subtitle = encode_start_subtitle_selection(
+                        source_selection.subtitle_sid,
+                        uri_preserve_external,
+                        uri_explicit_off,
+                    );
+                    if let Some((id, _)) = source_sub_pick
+                        .filter(|&(id, ord)| ord < 0 && id == source_selection.subtitle_sid)
+                    {
+                        plan.memory_sidecar = Some(id);
+                    }
                     // A subtitle the certificate carries is drawn by the APP from the URI driver's
                     // cues (`UriDriver::delivers_captions`; the adapter refuses such an offer on a
                     // driver that delivers none): the landing tells the renderer its ordinal, as an
@@ -2408,6 +2648,15 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                             let i = item.subs.iter().position(|sub|
                                 sub.id == source_selection.subtitle_sid && !sub.external)?;
                             Some(plx_data::metadata::sub_render_ordinal(&item.subs, i)).filter(|ord| *ord >= 0)
+                        });
+                    }
+                    if uri_sub_mode == SubMode::ForcedOnly {
+                        plan.track_ctx = plan.playing.as_ref().map(|p| {
+                            let mut ctx = TrackContext::of_landing(p, &source_audio_lang, uri_consulted_memo);
+                            if env.subtitle_override.is_some() && env.sub_mode == SubMode::ForcedOnly {
+                                ctx.keep_forced_lang(&env.forced_lang);
+                            }
+                            ctx
                         });
                     }
                     plan.src_measure = (ceiling_source_kbps, width, height);
@@ -2611,23 +2860,40 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // ONE subtitle decision for the three places below (MDE handshake, the Original candidate,
             // the direct-play plan), so they cannot disagree about what will be on screen.
             let sub_decision = plan.playing.as_ref().map(|p| {
-                let account = account_subtitles.as_ref().map(|(language, mode, forced)| SubtitleLangPrefs {
-                    language: language.as_deref(), mode: *mode, forced: *forced,
-                }).unwrap_or_default();
                 pick_subtitle(p, &show_prefs, account, &audio_lang, env.subtitle_override, memory_sub)
             });
-            // The ladder's pick is an EMBEDDED track unless its ordinal is negative: a remembered sidecar
-            // (`track_memory::memory_subtitle`). A sidecar is never a `sub_pick` below (it has no container
-            // ordinal): it takes the same road as a sidecar the server selected, `sidecar_id`.
-            let ladder_pick = sub_decision.as_ref().and_then(|d| d.pick);
-            let sub_pick = ladder_pick.filter(|&(_, ord)| ord >= 0);
-            let memory_sidecar = ladder_pick.filter(|&(_, ord)| ord < 0).map(|(id, _)| id);
+            // The ladder's pick is an EMBEDDED track or a sidecar (`track_memory::memory_subtitle`). A
+            // sidecar is never a `sub_pick` below (it has no container ordinal): it takes the same road
+            // as a sidecar the server selected, `sidecar_id`.
+            let (sub_pick, memory_sidecar) = embedded_or_sidecar(sub_decision.as_ref().and_then(|d| d.pick));
             // FO: which of the three subtitle states this landing is in, and what the audio follow
             // and the first-frame names re-match need of the item (neither can read the metadata store).
-            let consulted_memo = plan.playing.as_ref().and_then(|p| {
-                consulted_memory(p, env.subtitle_override, memory_sub)
-            });
+            let automatic_forced = sub_decision.is_some_and(|d| d.source == SubPickSource::AutomaticForced);
+            let consulted_memo = if automatic_forced {
+                Some(&forced_memo)
+            } else {
+                plan.playing.as_ref().and_then(|p| consulted_memory(p, env.subtitle_override, memory_sub))
+            };
             plan.sub_mode = landed_sub_mode(sub_decision.as_ref(), consulted_memo, env);
+            // Forced only, decided by this resolve rather than carried by a retry.
+            let forced_only = plan.sub_mode == SubMode::ForcedOnly && env.subtitle_override.is_none();
+            // A selected external stream can still leave the choice to Forced only (one the app cannot
+            // draw, or a forced sidecar); never replace its PMS selection with what the mode matched.
+            let selected_external = plan.playing.as_ref().filter(|_| forced_only).and_then(|item|
+                item.subs.iter().find(|sub| sub.external && sub.selected)).map(|sub| sub.id);
+            let preserve_external = selected_external.is_some();
+            // The mode names no subtitle to the server, which must not fall back to the selected one.
+            let hides_selection = automatic_forced || preserve_external;
+            // Did an actual explicit Off decide this landing (viewer's preplay/retry Off, or an
+            // applied remembered Off clearing a server-selected subtitle without touching external
+            // streams — W5/W7)? Only then may a start PUT send `subtitleStreamID=0` (#1908).
+            let part_has_external = plan.playing.as_ref().is_some_and(|p| external_on_part(&p.subs));
+            let explicit_off = start_explicit_subtitle_off(
+                plan.playing.as_ref(),
+                env,
+                sub_decision.as_ref(),
+                plan.sub_mode,
+            );
             plan.track_ctx = plan.playing.as_ref().map(|p| {
                 let mut ctx = TrackContext::of_landing(p, &audio_lang, consulted_memo);
                 if env.subtitle_override.is_some() && env.sub_mode == SubMode::ForcedOnly {
@@ -2714,9 +2980,9 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 source_transport_kbps,
                 side_link_kbps,
             );
-            // **A sidecar the app will draw itself** over a remux (the landing's `restore_selection`): the
-            // one the server has selected, or the one the profile's memory chose (`memory_sidecar`; the
-            // ladder consults memory only when the server selected none, so they never both exist). PMS
+            // **A sidecar the app will draw itself** over a remux: the one the profile's
+            // memory or the automatic forced rule chose (`memory_sidecar`), or outside Forced only the one
+            // the server has selected (which the ladder lets stand, so the two never compete). PMS
             // discards a DOWNLOADED subtitle the moment the part's selection moves off it (docs/pms-api.md,
             // 2026-10-06), so the selection PUT must keep naming it; "do not burn" is the wire's
             // `subtitles=none` alone. Not when the viewer's own Off rides this resolve (`subtitle_override`),
@@ -2724,12 +2990,16 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             let sidecar_id = (env.sub_sid == 0 && env.subtitle_override.is_none() && sub_pick.is_none())
                 .then(|| {
                     memory_sidecar.or_else(|| {
-                        plan.playing.as_ref().and_then(plx_data::metadata::server_selected_sidecar).map(|s| s.id)
+                        plan.playing.as_ref().filter(|_| !forced_only)
+                            .and_then(plx_data::metadata::server_selected_sidecar).map(|s| s.id)
                     })
                 })
                 .flatten();
-            // What the landing restores besides the server's own selection.
-            plan.memory_sidecar = memory_sidecar.filter(|&id| sidecar_id == Some(id));
+            // What the landing restores: a retry of Forced only names the subtitle it showed.
+            plan.memory_sidecar = memory_sidecar.filter(|&id| sidecar_id == Some(id)).or_else(|| {
+                let shown = env.subtitle_override.filter(|_| plan.sub_mode == SubMode::ForcedOnly)?;
+                plan.playing.as_ref()?.subs.iter().find(|s| s.id == shown && s.sidecar_renderable()).map(|s| s.id)
+            });
             let probe_drawn_sub_sid = if side_draws { sub_pick.map_or(0, |(id, _)| id) } else { sidecar_id.unwrap_or(0) };
             // Step 2: the server carries the intended track (no direct-play pick), but a remux carries NO
             // subtitle (M4/M7) and the client's renderer is silent while transcoding. When a subtitle is to
@@ -2738,7 +3008,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // the route is known), else the encoder carries the intended track. With only a commentary to
             // stand in, the subtitle is shown by the Burn shape instead — decided below, once the route is
             // known to be the remux it replaces. A sidecar is never a `sub_pick` (it has no container
-            // ordinal, remembered or server-selected), so it stays on the remux path.
+            // ordinal, whoever chose it), so it stays on the remux path.
             let mut stand_in_provisional = false;
             let mut commentary_only_stand_in = false;
             if audio_sel.is_none() && stand_in_retry(copy_blocked, sub_pick.is_some(), side_draws, !tracks.is_empty(), !rk.is_empty()) {
@@ -2754,6 +3024,13 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             let mut audio_id = audio_sel.as_ref().map(|(_, _, id)| *id).unwrap_or(0);
             // What a copy carries: the pick, else the intended track the server converts.
             let carry_audio_id = encode_audio_id(true, audio_id, env.audio_sid, tracks, audio_prefs);
+            // A sidecar in the stand-in's language is shown only where the stand-in is heard: the direct play.
+            let (sub_pick, stand_in_sidecar) = if automatic_forced && stand_in_provisional {
+                let lang = playing_audio_language(tracks, audio_sel.as_ref(), env.audio_sid, audio_prefs);
+                embedded_or_sidecar(plan.playing.as_ref().and_then(|item| automatic_forced_pick(item, &lang)))
+            } else {
+                (sub_pick, None)
+            };
             let subtitle_id = plan
                 .playing
                 .as_ref()
@@ -2956,7 +3233,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             } else if side_draws || plan.memory_sidecar.is_some() {
                 SubtitleEffect::Sidecar
             } else {
-                subtitle_effect_of(plan.playing.as_ref(), sub_pick)
+                subtitle_effect_of(plan.playing.as_ref().filter(|_| !forced_only), sub_pick)
             };
             // A macro, not a closure: a closure whose return type borrows its own parameter fixes one
             // concrete lifetime at its definition site, but this expression is evaluated below against two
@@ -3058,7 +3335,13 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                                 // when it moves) and is told apart from a burn by the wire's `subtitles=none`.
                                 let drawn = env.sub_sid == 0 && probe_drawn_sub_sid != 0;
                                 let probe_sub = if drawn { probe_drawn_sub_sid } else { env.sub_sid };
-                                sent.note(put_selection(off, env.sid, plan.part_id, probe_audio, probe_sub));
+                                let probe_put_sub = encode_start_subtitle_selection(probe_sub, preserve_external, explicit_off);
+                                sent.note(put_selection(off, env.sid, plan.part_id, probe_audio, probe_put_sub));
+                                let probe_wire_subs = if drawn || hides_selection {
+                                    plx_plex::plex::TranscodeSubtitles::None
+                                } else {
+                                    plx_plex::plex::TranscodeSubtitles::burn_or_none(env.sub_sid)
+                                };
                                 let probe = measure_remote_remux(
                                     off,
                                     client,
@@ -3067,8 +3350,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                                     media_index,
                                     &session,
                                     probe_audio,
-                                    if drawn { 0 } else { env.sub_sid },
-                                    drawn,
+                                    probe_wire_subs,
                                     source_transport_kbps,
                                     pre_audio,
                                 );
@@ -3205,7 +3487,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // embedded subtitle the app was drawing (`env.sub_drawn` set) that this plan's link or DV
             // gate rejects (`!carried_draw`) forces the same re-encode even when audio enhancement is
             // off, unsubscribed, or unanalyzed: keeping `remux = true` would drop `plan.sub_sid` to 0
-            // while `transcode_spec_carrying_burn` still puts `subtitles=burn` on a remux wire.
+            // while `transcode_spec_with_subtitles` still puts `subtitles=burn` on a remux wire.
             let carried_burn = env.sub_sid > 0 && env.sub_drawn.is_some() && !carried_draw;
             let remux = remux && !force_burn && !burn_for_audio && !carried_burn;
             // The subtitle the app draws over the remux: no burn rides the wire (`client_draws`), but the
@@ -3221,9 +3503,18 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // (`force_burn`, `burn_for_audio` and `carried_burn` have rebound `remux` above, so they count). It never forces
             // a re-encode for a subtitle: a copy remux the app cannot draw shows nothing and says so below.
             // A remembered pick is the profile's choice, not a burn the session was already carrying
-            // (`env.sub_sid`), and the ladder only reports it when the server has no sidecar selected.
+            // (`env.sub_sid`), and the ladder only reports it when no server-selected sidecar stands.
             let memory_burn = memory_subtitle_id(sub_decision.as_ref()).filter(|_| env.sub_sid == 0 && reencodes);
-            let burn_sub_sid = if let Some(id) = memory_burn {
+            let automatic_encode = automatic_forced && reencodes && !client_draws;
+            let automatic_burn = automatic_encode.then(|| {
+                let audio = encode_audio_id(false, audio_id, env.audio_sid, tracks, audio_prefs);
+                let lang = playing_audio_language(tracks, None, audio, audio_prefs);
+                plan.playing.as_ref().and_then(|item| automatic_forced_pick(item, &lang))
+                    .map_or(0, |(id, _)| id)
+            });
+            let burn_sub_sid = if let Some(id) = automatic_burn {
+                id
+            } else if let Some(id) = memory_burn {
                 // First, ahead of `force_burn`: that arm names the profile-advertised id, 0 for a codec the
                 // app draws but PMS is not told about, which would drop a remembered pick it can burn.
                 id
@@ -3250,10 +3541,10 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // that rides is the session's subtitle: the menu checkmark, the timeline and every later
             // rebuild (a seek, an ABR rung change, a track pick) read it back from the plan (N2: a carried
             // `env.sub_sid` and a remembered burn used to be forgotten by the first rebuild). A copy remux
-            // is excluded: `transcode_spec` rewrites a remux contract's id to `(0, client_subtitles)`, so
+            // is excluded: `transcode_spec` rewrites a remux contract's subtitles to `TranscodeSubtitles::None`, so
             // reporting the id there would make the first rebuild switch the burn off while the menu still
             // named it. That route keeps main's plan; carrying a burn across a remux seek is a follow-up.
-            let burn_rides_wire = burn_sub_sid > 0 && reencodes;
+            let mut burn_rides_wire = burn_sub_sid > 0 && reencodes;
             if burn_for_audio || force_burn || client_draws || reencode_burns_sidecar || burn_rides_wire {
                 plan.sub_sid = burn_sub_sid;
             }
@@ -3291,6 +3582,20 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             if memory_unshown.is_some() {
                 plan.memory_note = true;
             }
+            // A subtitle explicitly selected before playback (Detail: `SubPick::Track`) that a copy
+            // remux cannot draw or carry: distinct from `memory_note` so track-memory write-back and
+            // Forced-only behavior remain untouched while the viewer still gets an explanation.
+            let preselected_unshown = plan
+                .playing
+                .as_ref()
+                .and_then(|p| match p.sub_choice {
+                    plx_data::metadata::SubPick::Track(id) if id > 0 => Some(id),
+                    _ => None,
+                })
+                .filter(|id| env.sub_sid == 0 && !directplay && remux && !rk.is_empty() && plan.sub_sid != *id);
+            if preselected_unshown.is_some() {
+                plan.preselected_sub_note = true;
+            }
             log_memory(memory_unshown.is_some());
             if env.preview {
                 if let Some(reason) = crate::player::preview::refusal(directplay, direct_play_offered, !part.is_empty(), adaptive) {
@@ -3305,6 +3610,12 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 // direct-play: the pipeline decodes the SOURCE codecs natively, so the Load payload uses
                 // them (h264/hevc + the chosen audio track's codec).
                 fill_direct_plan(&mut plan, client, part, &session, vcodec, acodec, audio_sel.as_ref(), dovi, dv_decision, sub_pick);
+                plan.put_subtitle = encode_start_subtitle_selection(
+                    plan.sub_sid.max(sidecar_id.unwrap_or(0)),
+                    preserve_external || (forced_only && part_has_external),
+                    explicit_off,
+                );
+                plan.memory_sidecar = plan.memory_sidecar.or(stand_in_sidecar);
                 // The one route that sends no selection PUT of its own (the others PUT before they start),
                 // so the one where a remembered choice is something the server does not have yet (W3).
                 // The enhancement fallback's direct play below follows that route's PUT and sets nothing.
@@ -3418,7 +3729,9 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // `env.sub_sid` (an already-active burn) unless THIS route is the one that just started one
             // (M7's Burn, forced by an embedded subtitle plus the audio enhancement; rule 3's commentary
             // stand-in; a remembered pick on a route that already re-encodes, Q-TOP (b)).
-            sent.note(put_selection(off, env.sid, plan.part_id, encode_audio, burn_sub_sid));
+            let put_sub = encode_start_subtitle_selection(burn_sub_sid, preserve_external, explicit_off);
+            plan.put_subtitle = put_sub;
+            sent.note(put_selection(off, env.sid, plan.part_id, encode_audio, put_sub));
             plan.selection_sent = sent.sent();
             if remux_probed && adaptive {
                 // Probe registered start.mkv on this playback identity. HLS `/decision` reuses it;
@@ -3427,7 +3740,25 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 // Stay-remux Original does not stop: the play-path decision owns that session.
                 let _ = client.transcode_stop_physical(&session);
             }
-            let mut sp = transcode_spec_carrying_burn(
+            // The app draws an EMBEDDED track over this remux (`sub_render_ordinal` names it): the
+            // server carries it inside the stream when it can. Not asked for when the PUT above failed:
+            // PMS would carry the selection it still holds, and the side reader reads the right one.
+            let embed_sub_sid = if client_draws
+                && plan.sub_render_ordinal.is_some()
+                && sent.holds_subtitle(plan.part_id, burn_sub_sid)
+            {
+                burn_sub_sid
+            } else {
+                0
+            };
+            let transcode_subtitles = if embed_sub_sid > 0 {
+                plx_plex::plex::TranscodeSubtitles::Embedded(embed_sub_sid)
+            } else if client_draws {
+                plx_plex::plex::TranscodeSubtitles::None
+            } else {
+                plx_plex::plex::TranscodeSubtitles::burn_or_none(burn_sub_sid)
+            };
+            let mut sp = transcode_spec_with_subtitles(
                 &env.caps,
                 rk,
                 media_index,
@@ -3435,8 +3766,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                 &session,
                 plx_plex::plex::TranscodeOffset::Fresh,
                 encode_audio,
-                if client_draws { 0 } else { burn_sub_sid },
-                client_draws,
+                transcode_subtitles,
                 plan.contract,
             );
             // The enhanced decision rides the MDE's own `session`, as every remux here always has: M5
@@ -3459,11 +3789,19 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     plan.contract.remux = false;
                     plan.contract.no_video_copy = false;
                     fill_direct_plan(&mut plan, client, part, &session, vcodec, acodec, audio_sel.as_ref(), dovi, dv_decision, sub_pick);
+                    plan.put_subtitle = encode_start_subtitle_selection(
+                        plan.sub_sid.max(sidecar_id.unwrap_or(0)),
+                        preserve_external,
+                        explicit_off,
+                    );
                     return plan;
                 }
                 plan.acodec = session_carried_acodec(&env.caps, tracks, audio_sel.as_ref())
                     .unwrap_or_else(|| acodec.to_string());
-                sp = transcode_spec_carrying_burn(
+                // Only the audio enhancement was refused; keep `transcode_subtitles` so a
+                // forced burn, rule-3 burn, remembered pick, automatic forced track, or burned
+                // sidecar stays aligned with `plan.sub_sid` instead of turning into `subtitles=none`.
+                sp = transcode_spec_with_subtitles(
                     &env.caps,
                     rk,
                     media_index,
@@ -3471,10 +3809,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     &session,
                     plx_plex::plex::TranscodeOffset::Fresh,
                     encode_audio,
-                    // the audio enhancement was refused, not the burn rule 3 or a remembered pick chose:
-                    // keep that subtitle
-                    if client_draws { 0 } else if burn_for_audio || memory_burn.is_some() { burn_sub_sid } else { env.sub_sid },
-                    client_draws,
+                    transcode_subtitles,
                     plan.contract,
                 );
                 decision = client.transcode_decision(off, &sp);
@@ -3498,6 +3833,23 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
                     plan.enhancement,
                     audio,
                 );
+            }
+            // Some PMS versions ignore the requested id and burn the selected Part stream
+            // (docs/pms-api.md, M10). With a download left selected, only a decision that
+            // explicitly confirms the requested track can authorize this burn; the burn of that
+            // download itself needs no confirmation.
+            if selected_external.is_some_and(|id| id != burn_sub_sid) && burn_rides_wire
+                && !decision.as_ref().is_some_and(|mc| decision_burns_subtitle(mc, burn_sub_sid))
+            {
+                burn_rides_wire = false;
+                plan.sub_sid = 0;
+                plan.put_subtitle = plx_plex::plex::SubtitleSelection::Unchanged;
+                sp = transcode_spec_with_subtitles(
+                    &env.caps, rk, media_index, &session, &session,
+                    plx_plex::plex::TranscodeOffset::Fresh, encode_audio,
+                    plx_plex::plex::TranscodeSubtitles::None, plan.contract,
+                );
+                decision = client.transcode_decision(off, &sp);
             }
             let mut accepted_pms_recipe = None;
             let mut accepted_pms_output = None;
@@ -3560,6 +3912,7 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
             // declaration the direct play would have made rides it ([`copied_video_dv`] is the rule).
             (plan.dovi, plan.dv_decision) = copied_video_dv(decision.as_ref(), &plan.contract, dovi, dv_decision);
             plan.url = client.transcode_start_url(&sp).to_url();
+            plan.asked_carried_ordinal = plan.sub_render_ordinal.filter(|_| sp.subtitles.is_embedded());
             plan.tsession = session.clone();
             if !forced && !env.preview {
                 if let (Some(port), Some(selection), Some(recipe), Some((video_codec, audio_output, output_dovi))) = (
@@ -3750,6 +4103,7 @@ fn live_plan(
     plan.source_decodable = !unknown && video && audio && hls_accepts_codecs(&play.vcodec, hls_audio);
     plan.src_vcodec = play.vcodec.clone();
     plan.src_acodec = play.acodec.clone();
+    plan.src_measure = (0, play.width, play.height);
     plan.vcodec = play.vcodec;
     plan.acodec = audio_declaration(&play.acodec);
     let mode = env.direct_play_mode;
@@ -3784,8 +4138,8 @@ fn live_plan(
         no_video_copy: !video,
         ..Default::default()
     };
-    let mut spec = transcode_spec_carrying_burn(&env.caps, "", 0, session, session,
-        plx_plex::plex::TranscodeOffset::Fresh, 0, 0, true, plan.contract);
+    let mut spec = transcode_spec_with_subtitles(&env.caps, "", 0, session, session,
+        plx_plex::plex::TranscodeOffset::Fresh, 0, plx_plex::plex::TranscodeSubtitles::None, plan.contract);
     spec.source = plx_plex::plex::TranscodeSource::Live(&live.key);
     // The decision may register resources even on refusal; both owners must survive for cleanup
     // (they are one id here, so the as-recorded read below keeps it as the playback session).
@@ -3816,6 +4170,9 @@ fn live_plan(
     }
     let Some(decision) = decision else { return };
     let Some((video, audio)) = decision_live_codecs(&decision) else { return };
+    if let Some((w, h)) = decision_output_raster(&decision) {
+        plan.src_measure = (0, w, h);
+    }
     plan.vcodec = video;
     plan.acodec = audio.as_deref().map(audio_declaration).unwrap_or_default();
     plan.url = client.transcode_start_url(&spec).to_url();
@@ -3842,9 +4199,11 @@ fn forced_live_failure(plan: &Plan, video_supported: bool, audio_supported: bool
 /// of a DTS title carries `src_acodec` = `dca`) would fail that table and refuse the whole
 /// play at Load. Case is normalised to the table's lowercase on the way through.
 pub(super) fn audio_declaration(codec: &str) -> String {
-    match codec.to_ascii_lowercase().as_str() {
-        "dts" | "dca" | "dca-ma" | "dca_ma" | "dts_ma" | "dtshd" => "dts".to_string(),
-        other => other.to_string(),
+    let lower = codec.to_ascii_lowercase();
+    if plx_os::devcaps::audio_codec_id(&lower) == "dts" {
+        "dts".to_string()
+    } else {
+        lower
     }
 }
 
@@ -4249,13 +4608,16 @@ pub(super) fn audio_natively_plays_with(
 /// set's decoder alone (the app's lossy decode is Standard's), and the stream WHOLE. Nothing strips a
 /// DTS-HD extension on that path, so Auto bounds a DTS track by its own layout
 /// ([`plx_os::devcaps::Caps::audio_layout_supports`]), not by the core the app's demuxer feeds
-/// (#1537); Force Direct Play applies no table ceiling on either path.
+/// (#1537); Force Direct Play applies no table ceiling on either path. TrueHD plays only here, on a set
+/// whose own player was given a decoder ([`plx_os::devcaps::Caps::player_decodes_truehd`]): the app
+/// cannot feed it.
 pub(super) fn uri_original_audio_plays(
     caps: &plx_os::devcaps::Caps, mode: DirectPlayMode, codec: &str, channels: i64,
     sample_rate: i64,
 ) -> bool {
-    audio_natively_plays_with(caps, mode, codec, channels, sample_rate)
-        && (mode == DirectPlayMode::Forced || caps.audio_layout_supports(codec, channels))
+    (audio_natively_plays_with(caps, mode, codec, channels, sample_rate)
+        && (mode == DirectPlayMode::Forced || caps.audio_layout_supports(codec, channels)))
+        || caps.player_decodes_truehd(codec, channels)
 }
 
 #[cfg(test)]
@@ -4565,16 +4927,29 @@ fn reference_default(tracks: &[plx_data::metadata::Stream], default_acodec: &str
     })
 }
 
-/// The subtitle this app can draw from a resolve's own streams: embedded, keyed, and a codec the
-/// demuxer renders. What a remembered subtitle is matched against
-/// ([`memory_subtitle`]) and what every later re-match of it (`track_memory`) matches
-/// against, so the embedded candidates cannot disagree. One memo is wider at the resolve: a
-/// remembered EXTERNAL track also carries this file's renderable sidecars
-/// (`track_memory::memory_subtitle`), which a re-match over container names never sees; a landing
-/// that shows such a sidecar is therefore left alone by the re-match
-/// (`decision::rematch_subtitle_with_names`).
+/// The EMBEDDED subtitle this app can draw from a resolve's own streams: keyed, and a codec the
+/// demuxer renders. What a remembered embedded track is matched against ([`memory_subtitle`]) and what
+/// the re-match over the container's names (`track_memory::rematch_with_names`) matches against, so the
+/// embedded candidates cannot disagree. A remembered EXTERNAL track and Forced only are wider
+/// ([`drawable`]); the container names no sidecar, so a landing that shows one is left alone by the
+/// re-match (`decision::rematch_subtitle_with_names`).
 pub(super) fn drawable_embedded(s: &plx_data::metadata::Stream) -> bool {
     !s.external && s.id > 0 && embedded_subtitle_renderable(&s.codec)
+}
+
+/// Every subtitle this app can draw itself: [`drawable_embedded`], or a text sidecar it fetches
+/// (`Stream::sidecar_renderable`).
+pub(super) fn drawable(s: &plx_data::metadata::Stream) -> bool {
+    drawable_embedded(s) || (s.id > 0 && s.sidecar_renderable())
+}
+
+/// A ladder pick as the two roads it can take: an embedded track with its container ordinal, or the
+/// stream id of a sidecar (the negative ordinal of `sub_render_ordinal`).
+fn embedded_or_sidecar(pick: Option<(i64, i32)>) -> (Option<(i64, i32)>, Option<i64>) {
+    match pick {
+        Some((id, ord)) if ord < 0 => (None, Some(id)),
+        embedded => (embedded, None),
+    }
 }
 
 /// Whether the client can render this embedded subtitle codec.
@@ -4586,7 +4961,7 @@ fn embedded_subtitle_renderable(codec: &str) -> bool {
 }
 
 /// The subtitle to turn ON at the start of a DIRECT-PLAY, from the server's own per-part
-/// selection (rung 4 of [`pick_subtitle`]'s ladder: a remembered pick outranks it) — returning
+/// selection (rung 5 of [`pick_subtitle`]'s ladder: a remembered pick outranks it) — returning
 /// (stream id, embedded-subtitle ordinal for the client renderer), or
 /// None to start with subtitles off (the shipped behaviour when the server has no selection).
 ///
@@ -4610,20 +4985,24 @@ fn embedded_subtitle_renderable(codec: &str) -> bool {
 ///   - an EXTERNAL (sidecar) selection returns None because it has no container ordinal.
 ///     Renderable text sidecars are restored separately by `apply_plan`; image sidecars
 ///     still require a server burn.
-///   - this is the direct-play path only. A transcode start PUTs `subtitleStreamID=0` only when
-///     the viewer chose Off or nothing is selected; a sidecar the server has selected keeps its
-///     real id (`sidecar_id`): the app draws it over a remux (only the decision/start wire
-///     says `subtitles=none`) and the server burns it on a re-encode (`reencode_burns_sidecar`),
-///     because PMS discards a downloaded subtitle once the selection moves off it
-///     (`docs/pms-api.md` §8). Honouring an EMBEDDED selection on a transcode means a server-side
-///     BURN, i.e. an overlay on the encode, and for a copy that would be a re-encode carrying a
-///     picture-quality cost: a trade to put behind the settings surface explicitly rather than to
-///     make silently at every play. Once a direct-played item DOES go to the transcoder
+///   - this is the direct-play path only. A transcode start PUTs `subtitleStreamID=0` ONLY when
+///     an actual explicit Off is in force (viewer's preplay/retry Off, or an applied remembered Off
+///     clearing a server-selected subtitle on a Part with no external stream, #1908); when nothing
+///     was chosen Off it omits `subtitleStreamID` (`SubtitleSelection::Unchanged`) and relies on
+///     `subtitles=none` on the transcode query (`TranscodeSubtitles::None`) to suppress burning
+///     without mutating the Part's selection or disabling PMS `autoSelectSubtitle`. Under Forced
+///     only it leaves a selected sidecar alone and shows the one the audio matches; otherwise a
+///     selected sidecar keeps its real id (`sidecar_id`): the app draws it over a remux (only the
+///     decision/start wire says `subtitles=none`) and the server burns it on a re-encode
+///     (`reencode_burns_sidecar`), because PMS discards a downloaded subtitle once the selection
+///     moves off it (`docs/pms-api.md` §8). Honouring an EMBEDDED selection on a transcode means a
+///     server-side BURN, i.e. an overlay on the encode, and for a copy that would be a re-encode
+///     carrying a picture-quality cost: a trade to put behind the settings surface explicitly rather
+///     than to make silently at every play. Once a direct-played item DOES go to the transcoder
 ///     mid-session (an unsupported DTS/TrueHD audio pick), the seeded `cur_sub_sid` rides along, so
-///     the subtitle already on screen keeps burning. The read-back is therefore ONE-WAY on that
-///     path: an item that starts as a transcode with an embedded PMS selection (or an account
-///     rule's pick) still PUTs `subtitleStreamID=0`, which suppresses the burn and moves the
-///     server's selection off that track for everyone, unless one of the burns below applies.
+///     the subtitle already on screen keeps burning. On a cold transcode start with an embedded PMS
+///     selection (or an account rule's pick) where none of the burns below applies, `subtitles=none`
+///     suppresses the burn on the wire while leaving the Part's selection untouched for other clients.
 ///     A direct play is the other direction: a remembered pick it applies is written to the server
 ///     once, on the landing's first decoded frame (`send_parked_write_back`, WB;
 ///     `media/src/player/CLAUDE.md`).
@@ -4690,9 +5069,10 @@ fn mde_subtitle_id_of(subs: &[plx_data::metadata::Stream], pick: Option<(i64, i3
 
 /// Account subtitle defaults; each explicit show field overrides its inherited counterpart.
 /// PMS per-part selection wins over both, and what the profile remembered for the show wins over
-/// that selection ([`pick_subtitle`] orders the rungs). Automatic picks stay embedded/client-rendered:
-/// selecting an account default never requests a subtitle burn on the transcode path. (Only a
-/// remembered pick burns, and only where the route re-encodes video anyway: Q-TOP (b).)
+/// that selection ([`pick_subtitle`] orders the rungs). The account and show defaults pick
+/// embedded tracks alone and never request a burn. A remembered pick and the automatic forced rule
+/// (`automatic_forced`) may pick a sidecar too, and burn only where the route re-encodes video anyway
+/// (Q-TOP (b)).
 /// `forced` is the account's forced preference; the tiers that apply it (and the SDH tier) read the
 /// track menu's `sub_traits`, so a track that only NAMES itself Forced or SDH counts as one.
 #[derive(Clone, Copy, Default)]
@@ -4700,6 +5080,7 @@ pub(super) struct SubtitleLangPrefs<'a> {
     pub language: Option<&'a str>,
     pub mode: i64,
     pub forced: i64,
+    pub automatic_forced: bool,
 }
 
 #[cfg(test)]
@@ -4761,21 +5142,23 @@ pub(super) enum SubPickSource {
     /// Rung 1: this playback's own pick: a known retry's, or the Off the viewer chose before
     /// playback (`PlayingItem::sub_choice`).
     Override,
-    /// Rung 3: what the profile remembered for the show (a track, Off, or Forced only).
+    /// This app's automatic forced-only setting.
+    AutomaticForced,
+    /// What the profile remembered for the show (a track, Off, or Forced only).
     Memory,
-    /// Rungs 2 and 4: what PMS has selected on the part (a sidecar the landing restores itself, or
+    /// What PMS has selected on the part (a sidecar the landing restores itself, or
     /// an embedded track).
     Server,
-    /// Rung 5: the show's own subtitle settings.
+    /// The show's own subtitle settings.
     Show,
-    /// Rungs 6 and 7: the account's rule, and Off when it wants nothing.
+    /// The account's rule, and Off when it wants nothing.
     Account,
 }
 
 /// The answer of the subtitle ladder: the track to draw (`sub_pick`'s `(stream id, ordinal)`, `None`
 /// is Off), the rung that decided it, and why a record that was consulted matched nothing. The
-/// ordinal is `sub_render_ordinal`'s: negative only for a remembered sidecar (the one pick that is
-/// no container track), which `build_stream` routes as a sidecar and never as an embedded pick.
+/// ordinal is `sub_render_ordinal`'s: negative only for a sidecar that memory or the automatic forced
+/// rule picked (the one pick that is no container track), which `build_stream` routes as a sidecar and never as an embedded pick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SubDecision {
     pub pick: Option<(i64, i32)>,
@@ -4786,18 +5169,18 @@ pub(super) struct SubDecision {
 
 /// **The subtitle ladder**, read top-down; a rung applies when its record exists and matches, and
 /// otherwise falls through to the next. Never to Off, except a remembered Off and Forced only (the
-/// forced track or nothing): those two never fall through themselves, but they are memory like a
-/// remembered track, so rungs 1 and 2 outrank all three alike.
-///   1. this playback's own pick: `override_id` (a known retry), or the Off the viewer chose before
-///      playback (`PlayingItem::sub_choice`), which outranks memory, the server's selection, the
-///      show's settings and the account's rule alike, and consults no memory;
-///   2. a subtitle the SERVER has selected and the app draws itself
-///      (`metadata::server_selected_sidecar`): memory is not consulted, and the server's pick stands;
+/// forced track or nothing): neither falls through.
+///   1. This playback's own pick, including an explicit pre-play track or Off;
+///   2. A subtitle the SERVER has selected and the app draws itself
+///      ([`server_sidecar_stands`]): memory is not consulted, and the server's pick stands. A forced one
+///      does not stand while Forced only is in force (remembered, or the local rule with nothing
+///      remembered): the mode matches again by the audio;
 ///   3. what the profile remembered for the show: a track (`track_memory::match_subtitle`; a
 ///      remembered sidecar picks this file's same-language sidecar, see [`memory_subtitle`]), Off, or
-///      Forced only (`track_memory::match_forced_only`, judged by the language of the audio that
-///      is PLAYING);
-///   4-7. PMS's embedded selection, the show's settings, the account's, else Off
+///      Forced only (`track_memory::match_forced_only`, embedded or a sidecar, judged by the
+///      language of the audio that is PLAYING);
+///   4. The local automatic forced-only rule; a missing forced match shows nothing;
+///   5-8. PMS's embedded selection, the show's settings, the account's, else Off
 ///      ([`pick_dp_subtitle_account`]).
 ///
 /// PURE, and the one subtitle decision of a resolve: the MDE handshake, the Original candidate and
@@ -4817,6 +5200,14 @@ pub(super) fn pick_subtitle(
     if item.sub_choice == plx_data::metadata::SubPick::Off {
         return SubDecision { pick: None, source: SubPickSource::Override, miss: None };
     }
+    let forced_only = match memory {
+        Some(memo) => matches!(memo, SubtitleMemo::ForcedOnly { .. }),
+        None => account.automatic_forced,
+    };
+    if item.sub_choice == plx_data::metadata::SubPick::Server && server_sidecar_stands(item, forced_only) {
+        // The landing restores this selection itself: it has no embedded ordinal.
+        return SubDecision { pick: None, source: SubPickSource::Server, miss: None };
+    }
     let mut miss = None;
     if let Some(memo) = consulted_memory(item, override_id, memory) {
         match memory_subtitle(subs, memo, audio_lang) {
@@ -4824,7 +5215,15 @@ pub(super) fn pick_subtitle(
             Err(reason) => miss = Some(reason),
         }
     }
-    let source = if subs.iter().any(|s| s.selected) {
+    if account.automatic_forced
+        && matches!(item.kind.as_str(), "movie" | "episode")
+        && item.sub_choice == plx_data::metadata::SubPick::Server
+    {
+        return SubDecision { pick: automatic_forced_pick(item, audio_lang), source: SubPickSource::AutomaticForced, miss };
+    }
+    let source = if item.sub_choice != plx_data::metadata::SubPick::Server {
+        SubPickSource::Override
+    } else if subs.iter().any(|s| s.selected) {
         SubPickSource::Server
     } else if prefs.subtitle.is_some() {
         SubPickSource::Show
@@ -4834,10 +5233,16 @@ pub(super) fn pick_subtitle(
     SubDecision { pick: pick_dp_subtitle_account(subs, prefs, account, audio_lang), source, miss }
 }
 
+fn automatic_forced_pick(
+    item: &plx_data::metadata::PlayingItem, audio_lang: &str,
+) -> Option<(i64, i32)> {
+    memory_subtitle(&item.subs, &SubtitleMemo::ForcedOnly { lang: String::new() }, audio_lang).ok().flatten()
+}
+
 /// Software feed formats and Dolby Vision declaration support. Forced mode bypasses device bounds
 /// for h264/hevc, but AV1 and VP9 need the table's row: a set without one has no such decoder to
 /// feed (issue #593), so Forced cannot make it play.
-pub(super) fn video_feed_supported(
+pub fn video_feed_supported(
     vcodec: &str,
     dv: plx_data::metadata::DvPresentation,
     caps: &plx_os::devcaps::Caps,
@@ -4912,7 +5317,7 @@ pub(super) fn direct_play_policy(mode: DirectPlayMode, policy: plx_plex::plex::L
 /// tested here (no codec's is): the profile's `*` bound (and, for VP9 on a set not measured at 10-bit,
 /// its VP9-scoped bound) and the server's `/decision` carry it, so with `/decision` unreachable a 10-bit
 /// VP9 file is direct-played locally even on a set whose profile caps it.
-pub(super) fn video_direct_plays(
+pub fn video_direct_plays(
     vcodec: &str,
     src_w: i64,
     src_h: i64,
@@ -5246,7 +5651,7 @@ pub(super) fn part_is_streamable(part_key: &str) -> bool {
 }
 
 /// The file name a Part key ends in, without its query.
-fn part_file_name(part_key: &str) -> &str {
+pub(super) fn part_file_name(part_key: &str) -> &str {
     let name = part_key.rsplit('/').next().unwrap_or(part_key);
     name.split('?').next().unwrap_or(name)
 }

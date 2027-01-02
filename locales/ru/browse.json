@@ -91,7 +91,7 @@
   "browse.login.slow": "Это занимает больше времени, чем обычно.",
   "browse.login.title": "Вход в Plex",
   "browse.login.instructions": "Отсканируйте код камерой телефона или привяжите телевизор вручную, используя указанные здесь адрес и код.",
-  "browse.search.placeholder": "Поиск в медиатеке",
+  "browse.search.placeholder": "Поиск фильмов и сериалов",
   "browse.search.one_more": "ещё один символ",
   "browse.search.recents": "НЕДАВНИЕ ЗАПРОСЫ",
   "browse.search.clear": "Очистить историю поиска",
@@ -101,6 +101,7 @@
   "browse.search.results": "РЕЗУЛЬТАТЫ ПОИСКА",
   "browse.search.your_server": "ваш сервер",
   "browse.search.shared_server": "сервер с общим доступом",
+  "browse.search.catalog": "Каталог Plex",
   "browse.home.loading": "Загрузка медиатеки…",
   "browse.login.failed": "Не удалось войти",
   "browse.login.finding": "Поиск вашего сервера…",
@@ -335,6 +336,15 @@
     "many": "{count} каналов",
     "other": "{count} канала"
   },
+  "browse.kind.other_videos": "Другие видео",
+  "browse.kind.videos": "Видео",
+  "browse.library.videos": {
+    "one": "{count} видео",
+    "few": "{count} видео",
+    "many": "{count} видео",
+    "other": "{count} видео"
+  },
+  "browse.library.no_videos": "В медиатеке «{library}» нет видео",
   "browse.server_setup.title": "Подключение к серверу Plex",
   "browse.server_setup.instructions": "Найдите сервер в сети или введите его локальный адрес.",
   "browse.server_setup.address": "Адрес сервера",

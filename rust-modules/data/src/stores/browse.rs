@@ -522,6 +522,11 @@ impl BrowseStore {
         crate::browse::seed_items_for_owner_test(&mut self.state, count);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_section_count_for_test(&mut self, section: usize, count: i64) {
+        crate::browse::seed_section_count_for_owner_test(&mut self.state, section, count);
+    }
+
     /// [`seed_items_for_test`](Self::seed_items_for_test) with `count` collections: the listing a
     /// section answers on `type=18`.
     #[cfg(any(test, feature = "test-support"))]
@@ -576,6 +581,11 @@ impl BrowseStore {
     #[cfg(any(test, feature = "test-support"))]
     pub fn seed_two_source_table_for_test(&mut self) {
         crate::browse::seed_two_source_table_for_owner_test(&mut self.state);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_two_source_table_with_other_videos_for_test(&mut self) {
+        crate::browse::seed_two_source_table_with_other_videos_for_owner_test(&mut self.state);
     }
 
     #[cfg(any(test, feature = "test-support"))]

@@ -4,9 +4,9 @@ This is an index, not a specification. Every claim below points at the file that
 it, because those files are checked by the compiler, by the lint gate, or by a test, and prose is
 not. If this file and a pointer disagree, the pointer wins and this file is stale.
 
-The full design and migration status lives in [docs/ui-system-migration.md](docs/ui-system-migration.md).
+The full design and migration status lives in [docs/ui-system-migration.md](ui-system-migration.md).
 The rules you must follow when writing UI code live in
-[rust-modules/ui/src/CLAUDE.md](rust-modules/ui/src/CLAUDE.md). Read that before touching a screen.
+[rust-modules/ui/src/AGENTS.md](../rust-modules/ui/src/AGENTS.md). Read that before touching a screen.
 
 ## The surface
 
@@ -34,6 +34,8 @@ From `ui/CLAUDE.md` rule 1, enforced in `rust-modules/ui/src/theme.rs`:
 No raw colour literal, anywhere. Need a shade that does not exist? Add a role with a doc line saying
 what job it does. The two layers mirror the external PlxNative Design System project
 (`tokens/primitives.css` plus `tokens/colors.css`), so a palette decision is one edit in each place.
+For web mock-ups, `cargo run -p plx_ui --example design_tokens_css` prints the roles and the size,
+space and layout scales as CSS custom properties, from the compiled values.
 
 ## Size is a scale
 
@@ -147,7 +149,12 @@ the episode strip's `EPISODE` look, its caption band and `StillFooter::Shelf`.
   the tile (`Place::Below`): its top `theme::STILL_FOOTER_DROP` (8 px) below the tile's foot, inset
   `FOOTER_BELOW_INSET` (4 px) each side, the text group and the mark at its right `FOOTER_GAP` (12 px)
   apart, standing on the backdrop with the shelf fade darkening it to near-black behind (no plate, no
-  block). The Detail strip's footer keeps the old place in
+  block). **The line fades out in place (`still_footer::FooterFade`, `K_APPEAR`, decorative) when
+  focus is elsewhere**, keeping the row's pitch unchanged so the shelf below never jumps: on Home it
+  stays shown on the hero page and while Continue Watching itself holds focus, and hides once the page
+  is in the shelves and focus moves to another row (or the top bar); on Recommended it shows while the
+  deck row holds focus and hides otherwise. The in-art type title stays visible at full strength. The
+  Detail strip's footer keeps the old place in
   the art (`Place::InArt`): `widgets::art_scrim` darkens the bottom `STILL_SCRIM_H` (112 px), and the line
   stands `FOOTER_RISE` (12 px) above the card's bottom edge, inset `widgets::STILL_LINE_INSET` (16 px).
 - **What the line says**: `S2 E4 · 38m left` and the amber bar `FOOTER_BAR_W` (100 px) wide,

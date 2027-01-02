@@ -90,7 +90,7 @@
   "browse.login.slow": "Ovo traje dulje nego inače.",
   "browse.login.title": "Prijava u Plex",
   "browse.login.instructions": "Skenirajte kȏd kamerom telefona ili ručno povežite ovaj televizor pomoću prikazane adrese i kȏda.",
-  "browse.search.placeholder": "Pretraži svoju biblioteku",
+  "browse.search.placeholder": "Pretraži filmove i serije",
   "browse.search.one_more": "još jedan znak",
   "browse.search.recents": "NEDAVNA PRETRAŽIVANJA",
   "browse.search.clear": "Izbriši nedavna pretraživanja",
@@ -100,6 +100,7 @@
   "browse.search.results": "REZULTATI PRETRAŽIVANJA",
   "browse.search.your_server": "vaš poslužitelj",
   "browse.search.shared_server": "dijeljeni poslužitelj",
+  "browse.search.catalog": "Plexov katalog",
   "browse.home.loading": "Učitavanje vaše biblioteke…",
   "browse.login.failed": "Prijava nije uspjela",
   "browse.login.finding": "Traženje poslužitelja…",
@@ -322,6 +323,14 @@
     "few": "{count} kanala",
     "other": "{count} kanala"
   },
+  "browse.kind.other_videos": "Ostali videozapisi",
+  "browse.kind.videos": "Video",
+  "browse.library.videos": {
+    "one": "{count} videozapis",
+    "few": "{count} videozapisa",
+    "other": "{count} videozapisa"
+  },
+  "browse.library.no_videos": "Nema videozapisa u biblioteci {library}",
   "browse.server_setup.title": "Poveži se s Plexovim poslužiteljem",
   "browse.server_setup.instructions": "Pronađi poslužitelj na mreži ili unesi njegovu lokalnu adresu.",
   "browse.server_setup.address": "Adresa poslužitelja",

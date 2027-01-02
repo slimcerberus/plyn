@@ -39,6 +39,8 @@ def fake_root(tmp: Path) -> Path:
     (subs / "NotoSansThai-Bold.ttf").write_bytes(b"thai")
     (subs / package.SUBS_MANIFEST).write_text(json.dumps({"faces": [{"file": "NotoSansThai-Bold.ttf"}]}))
     (root / package.HOST_DIR).mkdir(parents=True)
+    (root / package.TESTS_PROJECT).parent.mkdir(parents=True, exist_ok=True)
+    (root / package.TESTS_PROJECT).write_text("<Project />")
     for name in (package.NOTICES_FILE, *package.LICENSE_DOCS, *LICENCE_TEXTS):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_bytes(b"notice " + name.encode())
@@ -46,12 +48,14 @@ def fake_root(tmp: Path) -> Path:
 
 
 def built(tmp: Path, arch: str = "x86_64") -> tuple[Path, Path]:
-    """A library and its renderer, side by side in one architecture's build directory."""
+    """A library, its renderer, and the bundled FFmpeg trio side by side in one architecture's build directory."""
     so = tmp / arch / "libplx.so"
     so.parent.mkdir(exist_ok=True)
     so.write_bytes(b"elf")
     ass = so.parent / ("libass-plx-host.so.0" if arch == "x86_64" else "libass-plx.so.0")
     ass.write_bytes(ELF)
+    for name in package.FFMPEG_NAMES:
+        (so.parent / name).write_bytes(ELF + b" " + name.encode())
     return so, ass
 
 
@@ -133,15 +137,17 @@ class DotnetBuild(unittest.TestCase):
             env = {"PATH": "/usr/bin", "PLX_TIZEN_AUTHOR_P12": str(author), "PLX_TIZEN_AUTHOR_PASS": "p",
                    "PLX_TIZEN_DIST_P12": str(dist), "PLX_TIZEN_DIST_PASS": "q"}
             env.update(env_extra)
-            seen = {}
+            seen = {"calls": []}
 
             def fake_run(command, cwd=None, env=None, **kwargs):
-                seen["command"], seen["env"] = list(command), dict(env)
-                out = Path(cwd) / "bin/Release" / package.TFM
-                out.mkdir(parents=True)
-                with zipfile.ZipFile(out / "plxntizen0-0.1.0.tpk", "w") as z:
-                    for name, data in members(package.REQUIRED_IN_TPK, ass):
-                        z.writestr(name, data)
+                seen["calls"].append((list(command), dict(env)))
+                if package.PROJECT in command:
+                    seen["command"], seen["env"] = list(command), dict(env)
+                    out = Path(cwd) / "bin/Release" / package.TFM
+                    out.mkdir(parents=True)
+                    with zipfile.ZipFile(out / "plxntizen0-0.1.0.tpk", "w") as z:
+                        for name, data in members(package.REQUIRED_IN_TPK, ass):
+                            z.writestr(name, data)
                 return unittest.mock.Mock(returncode=0)
 
             with unittest.mock.patch.object(package.subprocess, "run", fake_run), \
@@ -158,6 +164,35 @@ class DotnetBuild(unittest.TestCase):
         seen = self.build({"PLATFORM": "tizen"})
         self.assertEqual(seen["env"]["AuthorPass"], "p")
         self.assertFalse(any("p" == a or "q" == a for a in seen["command"]), "a password is on the command line")
+
+    def test_host_tests_run_before_compiling_tpk_without_signing_secrets(self):
+        seen = self.build({"PLATFORM": "tizen"})
+        self.assertEqual(len(seen["calls"]), 3, seen["calls"])
+        build_tests_cmd, build_tests_env = seen["calls"][0]
+        run_tests_cmd, run_tests_env = seen["calls"][1]
+        tpk_cmd, _ = seen["calls"][2]
+        self.assertIn(str(package.TESTS_PROJECT.name), " ".join(build_tests_cmd))
+        self.assertTrue(run_tests_cmd[1].endswith("PlxHost.Tests.dll"), run_tests_cmd)
+        self.assertIn(package.PROJECT, tpk_cmd)
+        for env in (build_tests_env, run_tests_env):
+            self.assertEqual([k for k in env if k.startswith("PLX_TIZEN_") or k in ("AuthorPass", "DistributorPass")], [])
+
+    def test_a_failing_host_test_stops_packaging_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            root = fake_root(tmp)
+            so, ass = built(tmp)
+            author, dist = tmp / "a.p12", tmp / "d.p12"
+            author.write_bytes(b"x")
+            dist.write_bytes(b"x")
+            env = {"PATH": "/usr/bin", "PLX_TIZEN_AUTHOR_P12": str(author), "PLX_TIZEN_AUTHOR_PASS": "p",
+                   "PLX_TIZEN_DIST_P12": str(dist), "PLX_TIZEN_DIST_PASS": "q"}
+            returns = [unittest.mock.Mock(returncode=0), unittest.mock.Mock(returncode=1)]
+            with unittest.mock.patch.object(package.subprocess, "run", side_effect=returns), \
+                    unittest.mock.patch.object(package.shutil, "which", lambda *a, **k: "/usr/bin/dotnet"):
+                with self.assertRaisesRegex(package.PackageError, "PlxHost.Tests failed"):
+                    package.build_tpk(root, so, ass, None, None, env)
+            self.assertFalse((root / package.HOST_DIR / "lib").exists())
 
 
 class Nightly(unittest.TestCase):
@@ -219,6 +254,12 @@ class HostProject(unittest.TestCase):
         pinned = dict((name, re.search(r'Version="([^"]*)"', rest).group(1)) for name, rest in refs)
         self.assertEqual(pinned, {"Tizen.NET": "8.0.0.15631", "Tizen.NET.Sdk": "1.1.9"})
 
+    def test_nightly_host_sources_cover_every_cs_file_in_host_dir(self):
+        # `build_nightly` copies an explicit list of source files into its scratch directory; forgetting a new .cs file
+        # breaks only the nightly/CI TPK build while an in-place `dotnet build` succeeds.
+        actual = sorted(p.name for p in (HERE.parent / package.HOST_DIR).glob("*.cs"))
+        self.assertEqual(sorted(package.HOST_SOURCES), actual)
+
 
 class Staging(unittest.TestCase):
     def test_stage_writes_the_payload_and_the_asked_for_files_only(self):
@@ -262,6 +303,7 @@ class Staging(unittest.TestCase):
 
     def test_the_real_checkout_has_every_file_the_staging_copies(self):
         root = HERE.parent
+        self.assertTrue((root / package.TESTS_PROJECT).is_file(), str(package.TESTS_PROJECT))
         for name in (package.NOTICES_FILE, *package.LICENSE_DOCS, *LICENCE_TEXTS):
             self.assertTrue((root / name).is_file(), name)
         for source, _ in package.PAYLOAD:
@@ -285,6 +327,8 @@ class Staging(unittest.TestCase):
             so, ass = built(Path(tmp))
             host = package.stage(root, so, ass, None, None)
             self.assertEqual((host / "res/libass-plx-host.so.0").read_bytes(), ELF)
+            for name in package.FFMPEG_NAMES:
+                self.assertEqual((host / "res" / name).read_bytes(), ELF + b" " + name.encode())
             for name in ("appfont-cjk.ttf", "appfont-arabic.ttf", "appfont-arabic-bold.ttf", "appfont-hebrew.ttf", "appfont-hebrew-bold.ttf",
                          "subfont-arimo-bold.ttf", "OFL-subtitle-fonts.txt", "subscene-day.jpg", "subscene-night.jpg", "subscene-dusk.jpg"):
                 self.assertTrue((host / "res" / name).is_file(), name)
@@ -299,6 +343,18 @@ class Staging(unittest.TestCase):
             self.assertFalse((host / "res/libass-plx-host.so.0").exists())
             self.assertTrue((host / "res/libass-plx.so.0").is_file())
             self.assertFalse((host / "res/fonts/subs/NotoSansThai-Bold.ttf").exists())
+
+    def test_stage_refuses_missing_ffmpeg_or_unexpected_swscale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = fake_root(Path(tmp))
+            so, ass = built(Path(tmp))
+            (so.parent / package.FFMPEG_NAMES[1]).unlink()
+            with self.assertRaisesRegex(package.PackageError, package.FFMPEG_NAMES[1]):
+                package.stage(root, so, ass, None, None)
+            (so.parent / package.FFMPEG_NAMES[1]).write_bytes(ELF)
+            (so.parent / "libswscale-plx.so.10").write_bytes(ELF)
+            with self.assertRaisesRegex(package.PackageError, "libswscale-plx.so.10"):
+                package.stage(root, so, ass, None, None)
 
     def test_a_renderer_of_another_name_or_architecture_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -322,11 +378,14 @@ class Staging(unittest.TestCase):
 
 
 def members(names, ass: Path, so_bytes=b"elf"):
-    """The members of a fake package: the library, the renderer under its name, the subtitle manifest and the face it names, the rest text."""
+    """The members of a fake package: the library, the renderer, the FFmpeg trio, the subtitle manifest and the face it names, the rest text."""
     out = []
+    ffmpeg_set = {f"res/{n}": (ass.parent / n).read_bytes() for n in package.FFMPEG_NAMES}
     for name in names:
         if name == "lib/libplx.so":
             out.append((name, so_bytes))
+        elif name in ffmpeg_set:
+            out.append((name, ffmpeg_set[name]))
         elif name.endswith("/manifest.json"):
             out.append((name, json.dumps({"faces": [{"file": "NotoSansThai-Bold.ttf"}]})))
         else:
@@ -393,7 +452,7 @@ class PackageCheck(unittest.TestCase):
     def test_the_renderer_must_be_there_and_be_the_verified_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             tpk, so = self.make(Path(tmp), package.REQUIRED_IN_TPK, drop=("res/libass-plx-host.so.0",))
-            with self.assertRaisesRegex(package.PackageError, "not exactly res/libass-plx-host.so.0"):
+            with self.assertRaisesRegex(package.PackageError, r"not exactly .*res/libass-plx-host\.so\.0"):
                 package.verify_tpk(tpk, so, self.ass, None, None)
         with tempfile.TemporaryDirectory() as tmp:
             tpk, so = self.make(Path(tmp), package.REQUIRED_IN_TPK)
@@ -402,10 +461,22 @@ class PackageCheck(unittest.TestCase):
                 package.verify_tpk(tpk, so, self.ass, None, None)
 
     def test_a_second_native_library_outside_lib_is_refused(self):
-        for name in ("res/libass-plx.so.0", "res/libfreetype.so.6", "res/fonts/subs/plugin.ttf"):
+        for name in ("res/libass-plx.so.0", "res/libfreetype.so.6", "res/libswscale-plx.so.10", "res/fonts/subs/plugin.ttf"):
             with tempfile.TemporaryDirectory() as tmp:
                 tpk, so = self.make(Path(tmp), package.REQUIRED_IN_TPK, extra=((name, ELF),))
                 with self.assertRaisesRegex(package.PackageError, re.escape(name) + r".*section 2\.8"):
+                    package.verify_tpk(tpk, so, self.ass, None, None)
+
+    def test_every_ffmpeg_library_must_be_there_and_match_the_verified_one(self):
+        for name in package.FFMPEG_NAMES:
+            with tempfile.TemporaryDirectory() as tmp:
+                tpk, so = self.make(Path(tmp), [n for n in package.REQUIRED_IN_TPK if n != f"res/{name}"])
+                with self.assertRaisesRegex(package.PackageError, re.escape(f"res/{name}")):
+                    package.verify_tpk(tpk, so, self.ass, None, None)
+            with tempfile.TemporaryDirectory() as tmp:
+                tpk, so = self.make(Path(tmp), package.REQUIRED_IN_TPK)
+                (so.parent / name).write_bytes(ELF + b" rebuilt")
+                with self.assertRaisesRegex(package.PackageError, f"packaged {re.escape(name)} differs"):
                     package.verify_tpk(tpk, so, self.ass, None, None)
 
     def test_a_subtitle_face_the_manifest_names_must_be_packaged(self):
@@ -435,6 +506,11 @@ class PackageCheck(unittest.TestCase):
             tpk, so = self.make(Path(tmp), package.REQUIRED_IN_TPK, so_bytes=b"other")
             with self.assertRaisesRegex(package.PackageError, "differs"):
                 package.verify_tpk(tpk, so, self.ass, None, None)
+
+    def test_o5_tpk_size_ceiling(self):
+        package.check_tpk_size(26_314_174, "plxnative-tizen-v0.12.0-nightly-20261224-armv7.tpk")
+        with self.assertRaisesRegex(package.PackageError, "O5 ceiling"):
+            package.check_tpk_size(30_000_001, "oversized.tpk")
 
 
 class LogReceiver(unittest.TestCase):

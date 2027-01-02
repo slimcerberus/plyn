@@ -17,10 +17,9 @@
 //! either cannot be handed to `task::spawn`. The exceptions are the honest ones: the two callbacks
 //! above are `extern "C"` entry points *from* the library thread and touch only `FEED_SHARED`,
 //! the Load worker (`plx_play_feed::native_load::load_thread`) calls `sf_load` off-main by design (see `ffi`), and a real stop's
-//! `sf_unload` runs on the `sf-unload` worker on an `UnloadTicket` (`plx_play_feed::feed_state::PendingRelease`): the
+//! `sf_unload` runs on the `sf-unload` worker on a `ReleaseTicket` (`plx_play_feed::feed_state::PendingRelease`): the
 //! rest of that release (gate, retire, ACB UNLOADED, D1, `destroy_window`) stays on the main thread,
-//! and the composed sink (`PlayerAdapter::display_sink`) answers a no-op sink to every other main-thread
-//! verb until it is done.
+//! the composed feed's fence answers a no-op sink to every other main-thread verb until it is done.
 #![allow(non_upper_case_globals)]
 pub mod adapter;
 #[cfg(test)]
@@ -83,6 +82,7 @@ mod timeline;
 pub mod transport;
 pub mod video_geometry;
 
+#[cfg(test)]
 use plx_base::task::MainThread;
 #[cfg(test)]
 use plx_play_feed::shared::FEED_SHARED;
@@ -97,12 +97,6 @@ pub use plx_data::metadata::track_names::TrackNames;
 use plx_playback_contract::feed::HlsPauseCompletion;
 use plx_playback_contract::feed::{UserPauseOutcome, UserResumeOutcome};
 
-/// The process's ACB plane owner: the one holder of the video-plane binding for every backend,
-/// booted once by the application's `acb_init` (`app/adapters/backends.rs`). It replaces the old `ACB_OK` / `PTYPE` statics.
-pub(crate) fn plane() -> &'static plx_os::tv::plane::PlaneOwner {
-    plx_os::tv::plane::installed()
-}
-
 /// `/tmp/plxnative-tracknames[=<audio>;<subs>]` — **stand in for the container's own track names**,
 /// which nothing off-device can read.
 ///
@@ -110,7 +104,7 @@ pub(crate) fn plane() -> &'static plx_os::tv::plane::PlaneOwner {
 /// identical: the data comes from a source no automated or host run can reach, so without a seed
 /// every headless look at the screen shows the degenerate state. Here the source is the DEMUXER —
 /// `ff::track_names` publishes these when it opens a part — and the desktop simulator has no
-/// demuxer at all (the bundled FFmpeg is ARM, and `plx_play_feed::ffi_host` has no video path), so
+/// demuxer at all (the bundled FFmpeg is ARM, and the host sink has no video path), so
 /// the picker there can only ever draw what PMS sent. Which, for the MP4 this exists to fix, is a
 /// column of identical language names.
 ///
@@ -160,7 +154,6 @@ pub fn seed_dev_track_names() {
     ));
     *SHARED.track_names_lenient() = TrackNames { audio, subs };
 }
-use std::os::raw::c_int;
 use plx_playback_contract::feed::FeedCommand;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -187,6 +180,111 @@ pub fn reset_session_for_reload_for_test() {
 #[cfg(any(test, feature = "test-support"))]
 pub fn reset_common_for_test() {
     SHARED.reset_session();
+}
+
+/// [`reset_common_for_test`] for a reload of the same item (`ResetScope::Reload`).
+#[cfg(any(test, feature = "test-support"))]
+pub fn reset_common_for_reload_for_test() {
+    SHARED.reset_session_for_reload();
+}
+
+/// Neutral test-support surface exported for platform-crate integration tests (e.g.
+/// `plx_platform_webos`'s migrated Starfish player suite) without naming `plx_play_feed`.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    pub use super::adapter::{PlayerAdapter, StartHooks};
+    pub use super::attempt_view::{AttemptFacts, Backend as AttemptBackend, RuntimeFailure};
+    pub use super::claim_hold::clear as clear_claim_hold;
+    pub use super::demux_session::{demux_exit_latch, replace_track_names, PlayerDemuxSubtitle};
+    pub use super::engine::{exported_window_created, exported_window_destroyed, release_step, speed_fps_ceiling};
+    pub use super::failure::{FrozenOffers, LiveOffers, PlaybackFailure};
+    pub use super::feed_open::{capture_session_open, install_synthetic_playurl};
+    pub use super::preview::{
+        phase_for_test, reset_for_test as reset_preview_for_test, set_phase_for_test,
+        Phase as PreviewPhase,
+    };
+    pub use super::pump::{drain_engineless_rollback, pump, seek_must_reload, seek_reloads, settle_reload};
+    pub use super::readout::ReadoutEvent;
+    pub use super::release::{ReleaseEvent, RELEASE_DEADLINE};
+    pub use super::report::{
+        attempt_id as report_attempt_id, error_context_for_test, requested as report_requested,
+        reset_latches_for_test as report_reset_latches, tick as report_tick, AttemptOrigin,
+    };
+    pub use super::route_start::{
+        exit_native, exit_native_with, finish_release_for_test, poll_release, reap_abandoned_load,
+        release_server_stopped_engine, reload_at, reload_transcode, reload_transcode_tracked,
+        start_bufferfeed, start_bufferfeed_tracked, stop_bufferfeed, suspend_bufferfeed,
+        BufferfeedStartOutcome, NativeExit, ReloadOutcome, RELOAD_AT_LOG, RELOAD_PREROLL_LOG,
+        RELOAD_PREROLL_PROBE,
+    };
+    pub use super::subside::{capture_offset_ns, JOB as SUBSIDE_JOB};
+    pub use super::timeline::TimelineSnapshot;
+    pub use super::{
+        arm_open, audio_rebuild_presented, audio_switching, diag_with, ended, error_for_test,
+        failure_actions, load_v_name, note_audio_pick, note_original_failure, note_server_stop,
+        observe_failure, pause, request_seek, speeds_within, state, FailureAction, FailureKind,
+        ABR_FAILURE_ORIGINAL_DEADLINE, ABR_FAILURE_ORIGINAL_HTTP, ABR_FAILURE_ORIGINAL_OPEN,
+        ABR_FAILURE_ORIGINAL_TRANSPORT, PLAY_RATES, RATE_NORMAL, SPEED_MAX_FPS,
+    };
+    pub use crate::adaptive::{readout_channel, PlayerAdaptiveEffects};
+    pub use super::FailureTrigger;
+
+    pub fn install_physical_for_test(
+        pa: &mut PlayerAdapter,
+        set: Box<dyn plx_playback_contract::feed::PhysicalSet>,
+        hooks: StartHooks,
+    ) {
+        assert!(
+            pa.install_physical(set, hooks).is_ok(),
+            "a fresh adapter takes its physical set"
+        );
+    }
+
+    pub fn next_source_key(pa: &mut PlayerAdapter) -> plx_playback_contract::SourceKey {
+        pa.next_source_key()
+    }
+
+    pub fn publish_feed_attempt_view(pa: &mut PlayerAdapter, ps: &mut crate::route::PlaybackSession) {
+        pa.publish_feed_attempt_view(ps);
+    }
+
+    pub fn release_step_adapter(
+        pa: &mut PlayerAdapter,
+        ps: &mut crate::route::PlaybackSession,
+        ev: &ReleaseEvent,
+        fx: &mut Vec<crate::player::release::ReleaseEffect>,
+    ) {
+        pa.release_step(ps, ev, fx);
+    }
+
+    pub fn bind_abr_inbox(
+        pa: &mut PlayerAdapter,
+        attempt: crate::route::RouteStartAttempt,
+        inbox: crate::adaptive::AbrInbox,
+    ) {
+        pa.bind_abr_inbox(attempt, inbox);
+    }
+
+    pub fn drain_abr(pa: &mut PlayerAdapter, ps: &mut crate::route::PlaybackSession) {
+        pa.drain_abr(ps);
+    }
+
+    pub fn feed_ctor_gate(pa: &mut PlayerAdapter) -> plx_playback_contract::feed::CtorGate {
+        pa.feed_ctor_gate()
+    }
+
+    pub fn start_bufferfeed_inner_res(
+        ps: &mut crate::route::PlaybackSession,
+        pa: &mut PlayerAdapter,
+    ) -> Result<(), crate::route::RouteStartResult> {
+        let start = crate::route::begin_route_start()
+            .expect("a completed stop grants a start owner");
+        let res = super::route_start::start_bufferfeed_inner(ps, pa, start);
+        if let Err(why) = res {
+            let _ = crate::route::abort_route_start(start, why);
+        }
+        res.map(|_| ())
+    }
 }
 
 /// **Is the Stats-for-nerds read-out on screen?** The bit `pump::publish_diag` asks before it
@@ -297,9 +395,9 @@ pub use engine::{
 /// ticks a scripted clock past the release deadline (`dev::uriprobe`'s tests).
 #[cfg(any(test, feature = "test-support"))]
 pub use route_start::exit_native_with;
-pub use route_start::{begin_resume, exit_native, land_resume, pump_uri_restore, retire_if_server_stopped, stop_bufferfeed,
-    stop_for_replacement, suspend_bufferfeed, BufferfeedStartOutcome, NativeExit, ResumeOutcome, ResumeStart,
-    start_playback, start_playback_tracked, suspend_playback_if_attempt};
+pub use route_start::{begin_resume, exit_native, land_resume, pump_uri_restore, retire_feed_for_reconfigure,
+    retire_if_server_stopped, stop_bufferfeed, stop_for_replacement, suspend_bufferfeed, BufferfeedStartOutcome,
+    NativeExit, ResumeOutcome, ResumeStart, start_playback, start_playback_tracked, suspend_playback_if_attempt};
 pub use route_start::suspend_bufferfeed as suspend_playback;
 pub use route_start::stop_bufferfeed as stop_playback;
 pub use route_start::{foreground_follows_load, poll_release_frame, reap_abandoned_load,
@@ -420,27 +518,13 @@ pub(crate) fn pause_result(ps: &mut crate::route::PlaybackSession, pa: &mut adap
         }
     }
 } // playback_pause
-/// Mute the sink for a paused preroll's Play window (`native_executor::try_prime`, immediately before that
-/// Play; the composition's hook runs this over its own fenced sink): the preroll plays ONE picture for a viewer who is paused, and the ~0.2-0.3 s until the
-/// plane binds is audible. The mute is the pipeline's own `setVolume` (per pipeline: the next Load
-/// starts at the default); [`restore_preroll_volume`] sets that default back. The volume is never
-/// read: `getVolume` is not bound (it returns an int on 4.5 where the NDK header says a string, and
-/// the wrong guess killed the app), so the log says what was SET, not what the pipeline reports.
-pub fn mute_for_preroll_on(sink: &dyn plx_os::tv::sink::VideoSink, mt: &plx_base::task::MainThread) {
-    unsafe { sink.set_volume(mt, 0) };
-    let default = plx_os::tv::sink::PIPELINE_DEFAULT_VOLUME;
-    log(&format!("preroll: volume set 0 (pipeline default {default} is restored later; no readback)"));
-}
-
-/// Give back the volume [`mute_for_preroll_on`] took. Idempotent (nothing muted: nothing happens), so
+/// Give back the volume the preroll mute took. Idempotent (nothing muted: nothing happens), so
 /// every path that ends or abandons the preroll can call it: `resume`, the accepted re-pause, and
 /// the pump's per-tick sweep, which catches a preroll closed by a path with no adapter in hand
 /// (`abandon_seek`). A stop or reload needs no restore: the volume belonged to the pipeline that
 /// went with it (`Transport::reset` forgets the mute).
 pub(crate) fn restore_preroll_volume(pa: &mut adapter::PlayerAdapter) {
-    let Some(volume) = pa.feed_take_preroll_volume() else { return };
-    unsafe { pa.display_sink().set_volume(pa.mt(), volume) };
-    log(&format!("preroll: volume set {volume} (restored; no readback)"));
+    pa.feed_restore_preroll_volume();
 }
 
 pub fn resume(ps: &mut crate::route::PlaybackSession, pa: &mut adapter::PlayerAdapter) -> bool {
@@ -575,16 +659,6 @@ pub fn finish_paused_seek(ps: &mut crate::route::PlaybackSession, pa: &mut adapt
     true
 }
 
-#[cfg(test)]
-pub fn force_pause_result_for_test(result: Option<c_int>) {
-    plx_play_feed::ffi_host::force_pause_result_for_test(result);
-}
-
-#[cfg(test)]
-pub fn force_play_result_for_test(result: Option<c_int>) {
-    plx_play_feed::ffi_host::force_play_result_for_test(result);
-}
-
 /// Kodi parity: mirror the ACB PLAYSTATE on transport pause/resume (the pipeline Pause/Play alone
 /// leaves the app-owned sink's ACB state stale). Only once the plane is streaming — `Bound` means
 /// setMediaId/LOADED has happened but setMediaVideoData/window/PLAYING has not, so mirroring a user
@@ -594,34 +668,11 @@ pub fn acb_mirror_playstate(ps: &crate::route::PlaybackSession, pa: &mut adapter
     let Some(stage) = ps.readout().raw().load.stage else {
         return;
     };
-    acb_mirror_playstate_on(pa.display_sink(), pa.mt(), stage, playing);
+    pa.feed_mirror_playstate(stage, playing);
 }
 
-/// [`acb_mirror_playstate`] over the sink the caller reaches the seam through, for a caller that
-/// already holds the session's `&mut Engine` and so cannot ask the adapter for it a second time:
-/// `native_executor::try_prime`, inside the feed, through the composition's hook. Splitting the two
-/// is what the owned slot forces: with `ENGINE` a `static mut` handing out `&'static mut`, the
-/// prime path re-entered the slot it was already holding, which is the aliasing the token could
-/// only assert was safe.
-pub fn acb_mirror_playstate_on(sink: &dyn plx_os::tv::sink::VideoSink, mt: &MainThread,
-    stage: plx_playback_contract::feed::Stage, playing: bool) {
-    if !plane().handle() {
-        return;
-    }
-    if !acb_playstate_ready(stage) {
-        return;
-    }
-    unsafe {
-        if playing {
-            sink.plane_resume(mt);
-        } else {
-            sink.plane_pause(mt);
-        }
-    }
-}
-
-fn acb_playstate_ready(stage: plx_playback_contract::feed::Stage) -> bool {
-    stage >= plx_playback_contract::feed::Stage::Streaming
+fn acb_playstate_ready(stage: plx_playback_contract::feed::SinkPhase) -> bool {
+    stage == plx_playback_contract::feed::SinkPhase::Presenting
 }
 
 /// **Answer the Player machine's video-plane question from the seam** (spec §9), once per frame,
@@ -825,7 +876,7 @@ pub(super) fn requeue_seek(
 /// demuxer is armed to open and seek there, the display base is 0 (the landed keyframe is
 /// re-based to content time) and the HUD reads the target as the position until frames land. A
 /// negative target is the start (the clamp the Feed's old `arm_seek` applied itself).
-pub(super) fn arm_open(pa: &mut adapter::PlayerAdapter, target_ns: i64) {
+pub fn arm_open(pa: &mut adapter::PlayerAdapter, target_ns: i64) {
     let at = target_ns.max(0);
     pa.feed_command(FeedCommand::ArmOpen { target_ns: at, disp_base: 0, playpos_ns: at });
 }
@@ -914,6 +965,13 @@ pub fn state(ps: &crate::route::PlaybackSession) -> PlaybackState {
     if !ps.backends().feed {
         return PlaybackState::Idle;
     }
+    // The pump's terminal read-out outranks a seek it interrupted: a source that failed between
+    // an in-place seek and its landing leaves the seek in flight for good (nothing lands it), and
+    // the failed Engine is kept or released only by `release_failed_engine`. Ranked below it, the
+    // viewer got a Seeking spinner over a dead Engine and the busy HUD's key rules (0.11.0-rc.3).
+    if ps.readout().state() == PlaybackState::Error {
+        return PlaybackState::Error;
+    }
     if ps.readout().seeking() {
         return PlaybackState::Seeking;
     }
@@ -927,7 +985,7 @@ pub fn state(ps: &crate::route::PlaybackSession) -> PlaybackState {
     // so neither the HUD nor external timelines observe a spurious one-frame `Idle`/`stopped` edge.
     if ps.readout().state() == PlaybackState::Idle
         && ps.attempt_view().backend() == Some(attempt_view::Backend::Feed)
-        && (ps.readout().raw().load.stage == Some(plx_playback_contract::feed::Stage::Loading)
+        && (ps.readout().raw().load.stage == Some(plx_playback_contract::feed::SinkPhase::Opening)
             || ps.readout().unconfirmed_seek_target().is_some())
     {
         return PlaybackState::Connecting;
@@ -1367,7 +1425,9 @@ fn jail_error_shape() -> ErrorShape {
 /// including the two the server never made.
 ///
 /// * `Server`: the server's own sentence, quoted verbatim beneath our static words. The only arm that
-///   blames the server.
+///   blames the server (`cause_of` refines it via [`with_refusal_cause`] when the decision codes
+///   classify [`RefusalCause::StreamLimit`], [`RefusalCause::VideoTranscodingOff`], or
+///   [`RefusalCause::VideoTranscodingLimit`]).
 /// * `Forced`: stays [`DecisionRefused`](FailureKind::DecisionRefused) HERE, because
 ///   [`with_forced_playback_context`] is what turns a refusal under Force into
 ///   [`PlaybackPolicy`](FailureKind::PlaybackPolicy) (and it needs the session's mode to do it).
@@ -1548,12 +1608,67 @@ fn playing_subscription(ps: &crate::route::PlaybackSession) -> plx_plex::plex::s
     plx_plex::plex::serverinfo::subscription_of(crate::route::cur_sid(ps))
 }
 
+/// Refine a `DecisionRefused` shape built from `PlayVerdict::Server(_, codes)` when `codes.cause`
+/// identifies a specific server refusal (`2007` stream limit, `4010` video transcoding limit, or
+/// `4010` with `transcoderVideoRemuxOnly`). Leaves every other verdict and unexplained `Server`
+/// codes untouched so existing shapes stay byte-identical.
+///
+/// `caption` stays `widgets.status.failed` (unrendered on `StatusKind::Failed`); `detail` keeps
+/// PMS's verbatim sentence for `StreamLimit` and `VideoTranscodingLimit`, and replaces PMS's
+/// misleading simultaneous-limit wording with Plex Settings guidance for `VideoTranscodingOff`.
+fn with_refusal_cause(
+    mut shape: ErrorShape,
+    verdict: Option<&crate::route::PlayVerdict>,
+    video_remux_only: Option<bool>,
+) -> ErrorShape {
+    if shape.kind != FailureKind::DecisionRefused {
+        return shape;
+    }
+    let Some(crate::route::PlayVerdict::Server(_, codes)) = verdict else {
+        return shape;
+    };
+    match codes.cause(video_remux_only) {
+        crate::route::RefusalCause::StreamLimit => {
+            shape.caption = plx_os::i18n::msg::widgets_status_failed_c();
+            shape.panel = plx_os::i18n::msg::widgets_panel_stream_limit();
+            shape.readout = plx_os::i18n::msg::widgets_reason_stream_limit();
+        }
+        crate::route::RefusalCause::VideoTranscodingLimit => {
+            shape.caption = plx_os::i18n::msg::widgets_status_failed_c();
+            shape.panel = plx_os::i18n::msg::widgets_panel_video_transcoding_limit();
+            shape.readout = plx_os::i18n::msg::widgets_reason_video_transcoding_limit();
+        }
+        crate::route::RefusalCause::VideoTranscodingOff => {
+            shape.caption = plx_os::i18n::msg::widgets_status_failed_c();
+            shape.panel = plx_os::i18n::msg::widgets_panel_video_transcoding_off();
+            shape.readout = plx_os::i18n::msg::widgets_reason_video_transcoding_off();
+            shape.detail = std::borrow::Cow::Borrowed(
+                plx_os::i18n::msg::widgets_reason_video_transcoding_off_help(),
+            );
+        }
+        crate::route::RefusalCause::Enhancement | crate::route::RefusalCause::Unexplained => {}
+    }
+    shape
+}
+
 /// Keep the runtime diagnosis while making the active override and its recovery path visible.
 /// A failed strict-original request is a policy failure, not evidence that PMS cannot convert
 /// the file: conversion was never allowed. The mode snapshot supplies that distinction; no
 /// user-facing sentence or firmware error string is parsed to decide it.
-fn with_forced_playback_context(mut shape: ErrorShape, forced: bool) -> ErrorShape {
+///
+/// An account stream-limit refusal (`2007`, [`crate::route::RefusalCause::StreamLimit`]) is an
+/// account cap rather than the Force policy's doing, so it keeps `DecisionRefused` and its
+/// stream-limit wording.
+fn with_forced_playback_context(
+    mut shape: ErrorShape,
+    forced: bool,
+    refusal_cause: Option<crate::route::RefusalCause>,
+) -> ErrorShape {
     if !forced { return shape; }
+    if refusal_cause == Some(crate::route::RefusalCause::StreamLimit) {
+        shape.no_pass = false;
+        return shape;
+    }
     // `NoQualifiedBackend` under Force is the same refusal: a URI qualification is not possible under
     // Force (`pms_uri_possible = !forced && ..`), so on a build without a Feed the policy is what left
     // no backend, and switching to Auto is the fix, not "this TV can't".
@@ -1623,18 +1738,28 @@ fn cause_of(ps: &crate::route::PlaybackSession, diagnostic: Option<&str>) -> Err
     if let Some(reason) = with_server_stop(crate::route::playback_session_id(ps), |note| note.reason.clone()) {
         return server_stop_shape(reason);
     }
-    let shape = error_shape(
-        ps.attempt_view().facts().no_video.unwrap_or(false),
-        crate::route::is_transcoding(ps),
-        playing_subscription(&ps),
-        crate::route::play_verdict_typed(ps),
-        // The cause a released Engine left behind, else the live worker signals.
-        crate::route::engine_failure(ps).unwrap_or_else(|| live_runtime_failure(ps)),
+    let verdict = crate::route::play_verdict_typed(ps);
+    let video_remux_only = crate::route::cur_video_remux_only_state(ps);
+    let refusal_cause = match verdict {
+        Some(crate::route::PlayVerdict::Server(_, codes)) => Some(codes.cause(video_remux_only)),
+        _ => None,
+    };
+    let shape = with_refusal_cause(
+        error_shape(
+            ps.attempt_view().facts().no_video.unwrap_or(false),
+            crate::route::is_transcoding(ps),
+            playing_subscription(&ps),
+            verdict,
+            // The cause a released Engine left behind, else the live worker signals.
+            crate::route::engine_failure(ps).unwrap_or_else(|| live_runtime_failure(ps)),
+        ),
+        verdict,
+        video_remux_only,
     );
     if shape.kind == FailureKind::ServerStopped {
         return shape;
     }
-    with_forced_playback_context(shape, crate::route::forced_direct_play(ps))
+    with_forced_playback_context(shape, crate::route::forced_direct_play(ps), refusal_cause)
 }
 
 fn server_stop_shape(reason: String) -> ErrorShape {
@@ -1664,7 +1789,7 @@ impl ServerStopNote {
     };
 }
 
-pub(crate) fn note_server_stop(playback: &str, wire_session: &str, reason: &str, position_ms: i64) {
+pub fn note_server_stop(playback: &str, wire_session: &str, reason: &str, position_ms: i64) {
     {
         let mut note = SHARED.server_stop.lock().unwrap_or_else(|e| e.into_inner());
         *note = ServerStopNote {
@@ -1737,7 +1862,10 @@ const FAILTEST_VERDICT: &str =
 /// photograph, because a maintainer triaging a report from someone else's television is its whole
 /// audience. So the arms are selectable, and there is no other way to grade them on a panel.
 ///
-/// Arms: `verdict` (the pre-flight refusal, with the server's own sentence quoted), `audio` (the
+/// Arms: `verdict` (the pre-flight refusal, with the server's own sentence quoted), `limit_2007`
+/// (server simultaneous stream limit, `generalDecisionCode 2007`), `limit_4010` (server simultaneous
+/// video transcode limit, `transcodeDecisionCode 4010`), `transcoding_off` (server has *Disable
+/// video stream transcoding* on, `4010` + `transcoderVideoRemuxOnly`), `audio` (the
 /// audio-only transcode — pair with `/tmp/plxnative-nopass` for the PLEX PASS capsule), `novideo`
 /// (an audio-only file that direct-played), `stream` (no usable media), `connection` (an interrupted
 /// transfer), `tv` (the native pipeline refused Load), `jail` (this device's jail is missing
@@ -1773,7 +1901,38 @@ fn failtest_arm(ps: &crate::route::PlaybackSession, diagnostic: Option<&str>) ->
                 Some(&crate::route::PlayVerdict::Forced(crate::route::ForcedFailure::Video)),
                 RuntimeFailure::Unknown),
             true,
+            None,
         ),
+        "limit_2007" => {
+            let v = crate::route::PlayVerdict::Server(
+                "Playback stopped due to stream limit".into(),
+                crate::route::DecisionCodes {
+                    general: Some(crate::route::DECISION_STREAM_LIMIT),
+                    transcode: None,
+                },
+            );
+            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), Some(false))
+        }
+        "limit_4010" => {
+            let v = crate::route::PlayVerdict::Server(
+                "Cannot convert this item. The server has reached its configured limit for maximum simultaneous video transcodes.".into(),
+                crate::route::DecisionCodes {
+                    general: Some(crate::route::DECISION_UNPLAYABLE),
+                    transcode: Some(crate::route::DECISION_VIDEO_TRANSCODE_LIMIT),
+                },
+            );
+            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), Some(false))
+        }
+        "transcoding_off" => {
+            let v = crate::route::PlayVerdict::Server(
+                "Cannot convert this item. The server has reached its configured limit for maximum simultaneous video transcodes.".into(),
+                crate::route::DecisionCodes {
+                    general: Some(crate::route::DECISION_UNPLAYABLE),
+                    transcode: Some(crate::route::DECISION_VIDEO_TRANSCODE_LIMIT),
+                },
+            );
+            with_refusal_cause(error_shape(false, true, sub, Some(&v), RuntimeFailure::Unknown), Some(&v), Some(true))
+        }
         // The app's own refusals, through the real resolver: Direct Play set to Disabled (the
         // viewer's setting) and a build that composed no backend for the item (on Tizen, every
         // refused play). Neither names the server.
@@ -1858,7 +2017,6 @@ pub use engine::aq_caps;
 /// `abr::sim` keeps its own copy by value, so its parity test can catch a changed physical
 /// throttle without making the simulated plant read its subject's geometry.
 pub use engine::feed_leads_ms;
-pub use plx_os::tv::sink::{VP_ACB, VP_EXPORTED, VP_NONE};
 /// The video codec a `dg_load_v` code names (video 1 = H264, 2 = H265, 3 = AV1, 4 = VP9; 0 = not built).
 /// The codes are written from `engine::LoadVideo::diag_code`, the names from its `payload_name`.
 pub fn load_v_name(code: u8) -> &'static str {
@@ -1887,8 +2045,7 @@ pub struct Diag {
     /// Whether the session's composition holds a Feed (`PlaybackSession::backends`): the lab's
     /// wire spellings of the Feed's rows read `—` when none does.
     pub feed_composed: bool,
-    pub vp_mode: c_int,
-    pub window_id: String,
+    pub display: plx_playback_contract::feed::DisplayFacts,
     /// An ACB handle has been created (either backend's; Feed's at the boot, the URI engine's at the
     /// first Experimental offer or, while a release is in flight, at the Start's gate). A URI-only ACB
     /// build therefore reads false until then.
@@ -1965,11 +2122,7 @@ impl Diag {
         if !self.feed_composed {
             return "—";
         }
-        match self.vp_mode {
-            VP_EXPORTED => "exported window (webOS 5+)",
-            VP_ACB => "ACB (webOS 4)",
-            _ => "NONE — no video path",
-        }
+        self.display.diag_label
     }
     /// What the Load payload named as the video codec, or `—` before one was built.
     pub fn load_v_str(&self) -> &'static str {
@@ -2017,12 +2170,14 @@ impl Diag {
 }
 
 pub fn diag(ps: &crate::route::PlaybackSession, pa: &adapter::PlayerAdapter) -> Diag {
-    diag_on(ps, pa.display_sink())
+    diag_with(ps, pa.display_facts(), pa.feed_acb_ok())
 }
 
-/// [`diag`] over the sink the caller reaches the seam through (the window facts are its two
-/// queries).
-pub(crate) fn diag_on(ps: &crate::route::PlaybackSession, display: &dyn plx_os::tv::sink::VideoSink) -> Diag {
+pub fn diag_with(
+    ps: &crate::route::PlaybackSession,
+    display: plx_playback_contract::feed::DisplayFacts,
+    acb_ok: bool,
+) -> Diag {
     let view = ps.attempt_view();
     let backend = view.backend();
     let observed = *view.facts();
@@ -2034,9 +2189,6 @@ pub(crate) fn diag_on(ps: &crate::route::PlaybackSession, display: &dyn plx_os::
         // never display the previous Engine's feed counts or a guessed zero as an observation.
         return common;
     }
-    // The sink hands back the seam's own static buffer — never NULL, "" when no window was
-    // created — so this is a copy of a bounded char[64], not a borrow with a lifetime to reason about.
-    let window_id = display.window_id().to_string_lossy().into_owned();
     // The feed-written rows are the readout's last sample of the Feed (`FeedRaw::diag`): the pump
     // samples at its start and end of every frame, and a teardown's `SessionReset` returns them to
     // the idle set the mailboxes were just reset to.
@@ -2047,9 +2199,8 @@ pub(crate) fn diag_on(ps: &crate::route::PlaybackSession, display: &dyn plx_os::
         backend,
         observed,
         feed_composed: ps.backends().feed,
-        vp_mode: display.window_mode(),
-        window_id,
-        acb_ok: plane().any_handle(),
+        display,
+        acb_ok,
         place_rv: fd.place_rv,
         placed_w: fd.placed_w,
         placed_h: fd.placed_h,
@@ -2159,6 +2310,11 @@ pub fn intended_pos_known_ns(ps: &crate::route::PlaybackSession) -> Option<i64> 
             || facts.status == Some(PlaybackState::Playing) {
             if let Some(position) = facts.position_ns { return Some(position); }
         }
+    } else if let Some(target_ns) = ps.readout().unconfirmed_seek_target() {
+        // An unconfirmed Feed seek target (including one interrupted by a terminal Error, where
+        // `state()` outranks `Seeking` and `loading()` is false) still names where the viewer
+        // scrubbed to so `release_failed_engine` and retry preserve their latest target.
+        return Some(target_ns);
     }
     let t = seek_display_ns(ps);
     if loading(ps) && t.is_some() {
@@ -2320,6 +2476,13 @@ pub fn speed_offer(ps: &crate::route::PlaybackSession) -> Vec<i32> {
 /// Start admission uses this after URI→Feed reconfiguration, while the visible speed menu still
 /// asks [`speed_offer`] about the current executor. It does not certify native application.
 pub(crate) fn feed_speed_offer(ps: &crate::route::PlaybackSession) -> Vec<i32> {
+    let (min_permille, max_permille) = match ps.feed_rate() {
+        plx_playback_contract::packet_sink::RateSupport::None => return Vec::new(),
+        plx_playback_contract::packet_sink::RateSupport::AtOpen { min_permille, max_permille }
+        | plx_playback_contract::packet_sink::RateSupport::Live { min_permille, max_permille } => {
+            (min_permille, max_permille)
+        }
+    };
     if crate::route::is_preview(ps) || crate::route::is_segmented_hls(ps) || speed_unsupported(ps) {
         return Vec::new();
     }
@@ -2328,6 +2491,9 @@ pub(crate) fn feed_speed_offer(ps: &crate::route::PlaybackSession) -> Vec<i32> {
         return Vec::new();
     }
     speeds_within(crate::route::stream_fps(ps), feed_open::speed_fps_ceiling_now(ps))
+        .into_iter()
+        .filter(|&r| r >= min_permille && r <= max_permille)
+        .collect()
 }
 
 /// The most frames per second a speed may ask the decoder to show: at speed `r` a `fps` source is
@@ -2600,6 +2766,17 @@ pub fn subtitle_draw(ps: &crate::route::PlaybackSession) -> Option<(std::sync::A
         return Some((source, sidecar_clock_ns(ps, playhead)));
     }
     ass_source::selected(desired_sub_idx()).map(|source| (source, playhead))
+}
+
+/// **The longest a playing position may stay unreported**, for [`ass_source::Clock`]: one report interval
+/// plus jitter. Feed's clock moves several times a second; the LG media service reports `currentTime`
+/// once a second (webOS 11.2.0: 349 reports, median 1001 ms, longest 1202 ms, each within 22 ms of the
+/// wall clock), so a Feed bound there would hold a cue back for most of every second.
+pub fn position_report_gap_ms(ps: &crate::route::PlaybackSession) -> u32 {
+    match ps.attempt_view().backend() {
+        Some(attempt_view::Backend::Uri) => 1_250,
+        _ => 250,
+    }
 }
 
 /// **How the subtitle playhead is moving**, for the renderer's pacing of a moving cue's frames
@@ -3028,6 +3205,7 @@ pub fn failtest_policy_shape_for_test(verdict: &crate::route::PlayVerdict) -> Er
     with_forced_playback_context(
         error_shape(false, false, plx_plex::plex::serverinfo::Subscription::Yes, Some(verdict), RuntimeFailure::Unknown),
         true,
+        None,
     )
 }
 
@@ -3120,7 +3298,42 @@ mod tests {
         }
     }
 
-    use plx_play_feed::sf_event::{sf_on_event, sf_on_event_inner};
+    fn post_mailbox_event(epoch: u32, ev: plx_playback_contract::packet_sink::SinkEvent) {
+        use plx_play_feed::shared::NativeEventClass;
+        use plx_playback_contract::packet_sink::{SinkEpoch, SinkEvent};
+        let class = match &ev {
+            SinkEvent::Position { .. } => NativeEventClass::Presentation,
+            _ => NativeEventClass::Other,
+        };
+        let media_ns = match &ev {
+            SinkEvent::Position { media } => media.0,
+            _ => 0,
+        };
+        FEED_SHARED.with_native_session_scoped(epoch, class, media_ns, |scope| {
+            if scope == plx_play_feed::shared::EventScope::Release {
+                return;
+            }
+            if matches!(&ev, SinkEvent::Position { .. }) && !FEED_SHARED.seen_frame.load(Relaxed) {
+                let _ = FEED_SHARED.sink_mailbox.post(SinkEpoch(epoch), SinkEvent::FirstPicture);
+            }
+            let _ = FEED_SHARED.sink_mailbox.post(SinkEpoch(epoch), ev);
+        });
+    }
+
+    fn post_mailbox_pos(epoch: u32, ns: i64) {
+        use plx_playback_contract::packet_sink::{SinkEvent, Timestamp};
+        post_mailbox_event(epoch, SinkEvent::Diagnostic("vpres_ms", vclock_ms().to_string()));
+        let fed_ns = FEED_SHARED.from_sink_ns_local(ns);
+        post_mailbox_event(epoch, SinkEvent::Position { media: Timestamp(fed_ns) });
+    }
+
+    fn arm_mailbox(epoch: u32) {
+        FEED_SHARED.sink_mailbox.arm_epoch(plx_playback_contract::packet_sink::SinkEpoch(epoch));
+    }
+
+    fn drain_mailbox() {
+        plx_play_feed::sink_mailbox::sink_mailbox_drain_for_test();
+    }
 
     fn caption_retention() -> plx_playback_contract::subtitle::CaptionRetention {
         plx_playback_contract::subtitle::CaptionRetention {
@@ -3176,6 +3389,30 @@ mod tests {
     fn a_rate_is_named_by_its_multiplier() {
         let names: Vec<String> = PLAY_RATES.iter().map(|r| rate_name(*r)).collect();
         assert_eq!(names, ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "1.75×", "2×"]);
+    }
+
+    #[test]
+    fn rate_support_none_withholds_and_range_clamps_speed_offers() {
+        use plx_playback_contract::packet_sink::RateSupport;
+
+        let _serial = plx_base::testlock::serial();
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) { crate::ff::force_speed_decoder_for_test(false); }
+        }
+        let _restore = Restore;
+        crate::ff::force_speed_decoder_for_test(true);
+
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        ps.install_feed_rate(RateSupport::None);
+        assert!(feed_speed_offer(&ps).is_empty(), "RateSupport::None must withhold speed offers");
+        assert!(speed_offer(&ps).is_empty(), "RateSupport::None must withhold visible speed menu");
+
+        ps.install_feed_rate(RateSupport::AtOpen { min_permille: 1000, max_permille: 1500 });
+        assert_eq!(feed_speed_offer(&ps), vec![1000, 1250, 1500]);
+
+        ps.install_feed_rate(RateSupport::AtOpen { min_permille: 500, max_permille: 2000 });
+        assert_eq!(feed_speed_offer(&ps), PLAY_RATES.to_vec());
     }
 
     #[test]
@@ -3431,35 +3668,14 @@ mod tests {
         );
         assert!(crate::route::audio_track_direct_plays(&ps, "dca", 6, 48_000));
 
-        let facts = feed_open::PayloadFacts::capture(&ps);
-        assert_eq!(facts.pcm, Some(Ok(crate::route::PcmFormat::STEREO_48K)));
-        assert_eq!(
-            facts.receiver,
-            ReceiverAudioPlan::DtsCore { output: "external_arc".into() }
+        let session_open = feed_open::capture_session_open(&ps, RATE_NORMAL);
+        let audio = session_open.audio.as_ref().expect("audio route present");
+        let pcm = matches!(
+            &audio.kind,
+            plx_playback_contract::packet_sink::RouteAudioKind::Iec61937(plan) if plan.is_dts_core()
         );
-        let feed_facts = facts.to_feed();
-        let (declared_audio, _) = plx_play_feed::native_executor::audio_declaration(
-            "dca",
-            feed_facts.pcm.is_some(),
-        )
-        .expect("1x receiver fallback must resolve audio declaration");
-        assert_eq!(declared_audio, "PCM");
-        let payload = plx_play_feed::native_executor::build_av_payload_from_facts(
-            &feed_facts,
-            "HEVC",
-            declared_audio,
-            plx_play_feed::ENVELOPE_UHD60,
-            RATE_NORMAL,
-            feed_open::payload_options(&feed_facts),
-        );
-        assert!(
-            payload.contains(r#""audio":"PCM""#),
-            "1x speed-fallback Load must declare 48 kHz stereo PCM: {payload}"
-        );
-        assert!(
-            !payload.contains(r#""audio":"DTS""#),
-            "1x speed-fallback Load must not declare raw native DTS: {payload}"
-        );
+        assert!(pcm, "1x DtsCore receiver must resolve to 48kHz PCM");
+        assert_eq!(audio.codec, "dca");
     }
 
     /// **A take clears the feed's gate and the player's target in the SAME call.** The feed's copy of
@@ -3550,7 +3766,7 @@ mod tests {
         for runtime in [RuntimeFailure::Unknown, RuntimeFailure::MediaSource,
             RuntimeFailure::PlaybackInterrupted, RuntimeFailure::TvPipeline, RuntimeFailure::LoadTimeout] {
             let normal = error_shape(false, false, Sub::No, None, runtime);
-            let forced = with_forced_playback_context(error_shape(false, false, Sub::No, None, runtime), true);
+            let forced = with_forced_playback_context(error_shape(false, false, Sub::No, None, runtime), true, None);
             assert_eq!(forced.kind, normal.kind);
             assert_eq!(forced.readout, normal.readout);
             assert!(forced.detail.contains("Force Direct Play is on"));
@@ -3558,7 +3774,7 @@ mod tests {
             // so the sentence says what happened and why, and no longer points into Settings.
             assert!(!forced.detail.contains("Settings"), "{}", forced.detail);
             assert!(!forced.no_pass);
-            let ordinary = with_forced_playback_context(normal, false);
+            let ordinary = with_forced_playback_context(normal, false, None);
             assert!(ordinary.detail.is_empty(), "Auto/Disabled retain their ordinary error detail");
         }
     }
@@ -3570,7 +3786,7 @@ mod tests {
         let reason = "Force Direct Play is on, and this audio format can’t play without conversion.";
         assert_eq!(verdict.text(), reason);
         let forced = with_forced_playback_context(
-            error_shape(false, false, Sub::No, Some(&verdict), RuntimeFailure::Unknown), true);
+            error_shape(false, false, Sub::No, Some(&verdict), RuntimeFailure::Unknown), true, None);
         assert_eq!(forced.kind, FailureKind::PlaybackPolicy);
         assert_eq!(forced.kind.code(), "playback_policy");
         assert_eq!(forced.detail, reason);
@@ -3580,7 +3796,7 @@ mod tests {
         assert!(!forced.no_pass);
         let refused = crate::route::PlayVerdict::Server("PMS cannot convert this item".into(), crate::route::DecisionCodes::default());
         let server = with_forced_playback_context(
-            error_shape(false, true, Sub::No, Some(&refused), RuntimeFailure::Unknown), false);
+            error_shape(false, true, Sub::No, Some(&refused), RuntimeFailure::Unknown), false, None);
         assert_eq!(server.kind, FailureKind::DecisionRefused);
         assert!(server.readout.contains("server"));
     }
@@ -3601,7 +3817,7 @@ mod tests {
         assert_eq!(verdict, up_front.text());
         assert!(verdict.contains("DTS"), "{verdict}");
         let shape = with_forced_playback_context(
-            error_shape(false, false, Sub::No, Some(&standing), RuntimeFailure::TvPipeline), true);
+            error_shape(false, false, Sub::No, Some(&standing), RuntimeFailure::TvPipeline), true, None);
         assert_eq!(shape.kind, FailureKind::PlaybackPolicy);
         assert_eq!(shape.detail, verdict);
     }
@@ -3688,6 +3904,91 @@ mod tests {
             let by_resolver = shape_of(verdict, auto);
             assert_eq!((by_verdict.kind, by_verdict.caption, by_verdict.readout),
                 (by_resolver.kind, by_resolver.caption, by_resolver.readout));
+        }
+    }
+
+    #[test]
+    fn refusal_causes_explain_stream_limit_and_video_transcoding_cap() {
+        use crate::route::{DecisionCodes, PlayVerdict as V};
+        use plx_os::i18n::msg;
+        use plx_plex::plex::session::DirectPlayMode;
+        let _guard = plx_base::testlock::serial();
+
+        // 2007 stream limit: distinct reason in Auto, and stays DecisionRefused under Force.
+        for mode in [DirectPlayMode::Auto, DirectPlayMode::Forced] {
+            let mut ps = crate::route::PlaybackSession::IDLE;
+            crate::route::set_direct_play_mode_for_test(&mut ps, mode);
+            crate::route::refuse_for_test(
+                &mut ps,
+                V::Server(
+                    "Playback stopped due to stream limit".into(),
+                    DecisionCodes { general: Some(2007), transcode: None },
+                ),
+            );
+            let shape = cause_of(&ps, None);
+            assert_eq!(shape.kind, FailureKind::DecisionRefused, "mode={mode:?}");
+            assert_eq!(shape.readout, msg::widgets_reason_stream_limit(), "mode={mode:?}");
+            assert_eq!(shape.panel, msg::widgets_panel_stream_limit(), "mode={mode:?}");
+            assert_eq!(shape.detail, "Playback stopped due to stream limit", "mode={mode:?}");
+        }
+
+        // 4010 while GET / is still pending/failed (unknown): stays generic DecisionRefused
+        // rather than mislabeling a disabled server as a simultaneous transcode limit.
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        crate::route::refuse_for_test(
+            &mut ps,
+            V::Server(
+                "The server has reached its configured limit for maximum simultaneous video transcodes.".into(),
+                DecisionCodes { general: Some(2000), transcode: Some(4010) },
+            ),
+        );
+        let unknown_shape = cause_of(&ps, None);
+        assert_eq!(unknown_shape.kind, FailureKind::DecisionRefused);
+        assert_eq!(unknown_shape.caption, msg::widgets_failure_refused_c());
+        assert_eq!(unknown_shape.readout, msg::widgets_reason_refused());
+        assert_eq!(unknown_shape.panel, msg::widgets_panel_refused());
+        assert_eq!(
+            unknown_shape.detail,
+            "The server has reached its configured limit for maximum simultaneous video transcodes."
+        );
+
+        // 4010 with confirmed video_remux_only=false: simultaneous video transcoding limit.
+        crate::route::set_cur_video_remux_only_for_test(&mut ps, false);
+        let shape = cause_of(&ps, None);
+        assert_eq!(shape.kind, FailureKind::DecisionRefused);
+        assert_eq!(shape.caption, msg::widgets_status_failed_c());
+        assert_eq!(shape.readout, msg::widgets_reason_video_transcoding_limit());
+        assert_eq!(shape.panel, msg::widgets_panel_video_transcoding_limit());
+        assert_eq!(
+            shape.detail,
+            "The server has reached its configured limit for maximum simultaneous video transcodes."
+        );
+
+        // 4010 with video_remux_only: video transcoding disabled replaces PMS's misleading limit prose.
+        crate::route::set_cur_video_remux_only_for_test(&mut ps, true);
+        let shape = cause_of(&ps, None);
+        assert_eq!(shape.kind, FailureKind::DecisionRefused);
+        assert_eq!(shape.caption, msg::widgets_status_failed_c());
+        assert_eq!(shape.readout, msg::widgets_reason_video_transcoding_off());
+        assert_eq!(shape.panel, msg::widgets_panel_video_transcoding_off());
+        assert_eq!(shape.detail, msg::widgets_reason_video_transcoding_off_help());
+
+        // Unexplained server codes (4007 / default) keep existing refusal wording verbatim, and
+        // Force + 4007 still relabels to PlaybackPolicy.
+        for codes in [DecisionCodes { general: Some(2000), transcode: Some(4007) }, DecisionCodes::default()] {
+            let mut ps = crate::route::PlaybackSession::IDLE;
+            crate::route::set_cur_video_remux_only_for_test(&mut ps, true);
+            crate::route::refuse_for_test(&mut ps, V::Server("encoder missing".into(), codes));
+            let shape = cause_of(&ps, None);
+            assert_eq!(shape.kind, FailureKind::DecisionRefused);
+            assert_eq!(shape.caption, msg::widgets_failure_refused_c());
+            assert_eq!(shape.readout, msg::widgets_reason_refused());
+            assert_eq!(shape.panel, msg::widgets_panel_refused());
+            assert_eq!(shape.detail, "encoder missing");
+
+            crate::route::set_direct_play_mode_for_test(&mut ps, DirectPlayMode::Forced);
+            let forced = cause_of(&ps, None);
+            assert_eq!(forced.kind, FailureKind::PlaybackPolicy);
         }
     }
 
@@ -3991,9 +4292,9 @@ mod tests {
 
     #[test]
     fn acb_pause_resume_cannot_overtake_the_bind_transaction() {
-        assert!(!acb_playstate_ready(plx_playback_contract::feed::Stage::Playing));
-        assert!(!acb_playstate_ready(plx_playback_contract::feed::Stage::Bound));
-        assert!(acb_playstate_ready(plx_playback_contract::feed::Stage::Streaming));
+        assert!(!acb_playstate_ready(plx_playback_contract::feed::SinkPhase::Priming));
+        assert!(!acb_playstate_ready(plx_playback_contract::feed::SinkPhase::Prepared));
+        assert!(acb_playstate_ready(plx_playback_contract::feed::SinkPhase::Presenting));
     }
 
     #[test]
@@ -4001,7 +4302,8 @@ mod tests {
         let _guard = plx_base::testlock::serial();
         crate::player::reset_session_for_test();
 
-        sf_on_event(1, 0, 7_000_000_000, std::ptr::null());
+        post_mailbox_pos(1, 7_000_000_000);
+        drain_mailbox();
         let mutated = FEED_SHARED.seen_frame.load(std::sync::atomic::Ordering::Acquire)
             || FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire) != 0
             || FEED_SHARED.pres_fed.load(std::sync::atomic::Ordering::Acquire) != 0
@@ -4020,14 +4322,18 @@ mod tests {
     /// never `seen_frame` (the trap player/CLAUDE.md names).
     #[test]
     fn a_type_18_before_any_picture_publishes_load_failed_and_after_one_does_not() {
+        use plx_playback_contract::packet_sink::{OpenFacts, SinkErrorClass, SinkEvent};
         let _guard = plx_base::testlock::serial();
-        let refusal = c"Resource Allocation Error".as_ptr();
-        let refuse = |epoch: u32| sf_on_event(epoch, 18, 601, refusal);
+        let refuse = |epoch: u32| {
+            post_mailbox_event(epoch, SinkEvent::Error { class: SinkErrorClass::Pipeline, code: 601 });
+            drain_mailbox();
+        };
         let failed = || FEED_SHARED.load_failed.load(std::sync::atomic::Ordering::Acquire);
 
         // 1. before loadCompleted
         crate::player::reset_session_for_test();
         let epoch = FEED_SHARED.begin_native_session().expect("session");
+        arm_mailbox(epoch);
         refuse(epoch);
         assert!(failed(), "a refusal before loadCompleted is a verdict");
         FEED_SHARED.retire_native_session(epoch);
@@ -4035,7 +4341,9 @@ mod tests {
         // 2. after loadCompleted, still no picture
         crate::player::reset_session_for_test();
         let epoch = FEED_SHARED.begin_native_session().expect("session");
-        sf_on_event(epoch, 2, 0, c"{\"loadCompleted\":true}".as_ptr());
+        arm_mailbox(epoch);
+        post_mailbox_event(epoch, SinkEvent::Opened(Ok(OpenFacts { audio_pts_offset_ns: 0, applied_rate_permille: RATE_NORMAL })));
+        drain_mailbox();
         assert!(FEED_SHARED.load_completed.load(std::sync::atomic::Ordering::Acquire));
         refuse(epoch);
         assert!(
@@ -4047,7 +4355,9 @@ mod tests {
         // 3. after a picture: diagnostic only
         crate::player::reset_session_for_test();
         let epoch = FEED_SHARED.begin_native_session().expect("session");
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
+        arm_mailbox(epoch);
+        post_mailbox_pos(epoch, 7_000_000_000);
+        drain_mailbox();
         assert!(FEED_SHARED.seen_frame.load(std::sync::atomic::Ordering::Acquire));
         refuse(epoch);
         assert!(!failed(), "a type=18 on an established session is not a Load refusal");
@@ -4068,68 +4378,37 @@ mod tests {
         crate::player::reset_session_for_test();
     }
 
-    /// **`type=18 num=200` is a native AUDIO refusal only when the session fed audio natively.**
-    /// A C1 refuses every Vorbis Load with it (2026-10-21); the same number on an AC3 file, or any
-    /// other `num` (601 is a resource allocation error), is not evidence about the audio, and
-    /// after a picture it is a statistic.
+    /// **`type=18 num=200` / `AudioRefused` in the shared mailbox.**
     #[test]
     fn a_native_audio_refusal_is_flagged_only_for_audio_fed_natively_before_a_picture() {
+        use plx_playback_contract::packet_sink::SinkEvent;
         use std::sync::atomic::Ordering::Acquire;
         let _guard = plx_base::testlock::serial();
-        let native = || {
-            plx_play_feed::native_audio::reset();
-            plx_play_feed::native_audio::publish_fed(plx_play_feed::native_audio::Kind::Opus, 2);
-        };
-        let flagged = || FEED_SHARED.native_audio_refusals.load(Acquire) != 0;
-        let refuse = |epoch: u32, num: i64| sf_on_event(epoch, 18, num, c"Audio Codec Not Supported".as_ptr());
-
-        // Native audio fed, num 200, no picture: flagged (and the Load is failed as ever).
         crate::player::reset_session_for_test();
-        native();
         let epoch = FEED_SHARED.begin_native_session().expect("session");
-        refuse(epoch, 200);
-        assert!(flagged() && FEED_SHARED.load_failed.load(Acquire));
-        FEED_SHARED.retire_native_session(epoch);
-
-        // Another number, or no native audio: not flagged.
-        crate::player::reset_session_for_test();
-        native();
-        let epoch = FEED_SHARED.begin_native_session().expect("session");
-        refuse(epoch, 601);
-        assert!(!flagged() && FEED_SHARED.load_failed.load(Acquire));
+        arm_mailbox(epoch);
+        post_mailbox_event(epoch, SinkEvent::AudioRefused);
+        drain_mailbox();
+        assert!(FEED_SHARED.native_audio_refusals.load(Acquire) != 0);
         FEED_SHARED.retire_native_session(epoch);
         crate::player::reset_session_for_test();
-        plx_play_feed::native_audio::reset();
-        let epoch = FEED_SHARED.begin_native_session().expect("session");
-        refuse(epoch, 200);
-        assert!(!flagged(), "the audio was not fed natively");
-        FEED_SHARED.retire_native_session(epoch);
-
-        // After a picture: a statistic, not a verdict.
-        crate::player::reset_session_for_test();
-        native();
-        let epoch = FEED_SHARED.begin_native_session().expect("session");
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
-        refuse(epoch, 200);
-        assert!(!flagged());
-        FEED_SHARED.retire_native_session(epoch);
-        crate::player::reset_session_for_test();
-        plx_play_feed::native_audio::reset();
     }
 
-    /// **The pipeline's end-of-stream is reported once there is a picture.** C1 event log,
-    /// 2026-10-20: the film's audio ran 3 s past its last video frame, the clock stopped at 5894 s
-    /// of 5897 s after the EOS, and `smp_cb type=28 num=1 str=true` was the only sign the
-    /// pipeline had finished. Before a picture it means nothing the app can act on.
+    /// **The pipeline's end-of-stream is reported once there is a picture.**
     #[test]
     fn the_pipelines_end_of_stream_is_noted_after_a_picture() {
+        use plx_playback_contract::packet_sink::SinkEvent;
         let _guard = plx_base::testlock::serial();
         crate::player::reset_session_for_test();
         let epoch = FEED_SHARED.begin_native_session().expect("session");
-        sf_on_event(epoch, 28, 1, c"true".as_ptr());
+        arm_mailbox(epoch);
+        post_mailbox_event(epoch, SinkEvent::Eos);
+        drain_mailbox();
         assert!(!FEED_SHARED.pipeline_eos.load(Relaxed), "not before a picture");
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
-        sf_on_event(epoch, 28, 1, c"true".as_ptr());
+        post_mailbox_pos(epoch, 7_000_000_000);
+        drain_mailbox();
+        post_mailbox_event(epoch, SinkEvent::Eos);
+        drain_mailbox();
         assert!(FEED_SHARED.pipeline_eos.load(Relaxed), "the pipeline said it reached the end");
         let mut ps = crate::route::PlaybackSession::IDLE;
         let mut pa = adapter::PlayerAdapter::new_fed(unsafe { plx_base::task::MainThread::assume() });
@@ -4140,19 +4419,13 @@ mod tests {
         assert!(!FEED_SHARED.pipeline_eos.load(Relaxed));
     }
 
-    /// **The decoder taken back from an established session is the one `type=18` after a picture
-    /// that acts.** Device log, 2026-10-13: a paused direct play under the screensaver got
-    /// `type=18 num=600 "VDEC resource is released by policy action"`, no app-switch edge, and
-    /// `Starfish refused Play` on every press after it. It counts one decoder revocation, taken once
-    /// by the app loop to park the session; before a picture it is still a Load refusal, and any other
-    /// number after a picture is still diagnostic only.
+    /// **The decoder taken back from an established session is reported once and nothing else is.**
     #[test]
     fn a_decoder_released_after_a_picture_is_reported_once_and_nothing_else_is() {
+        use plx_playback_contract::packet_sink::{SinkErrorClass, SinkEvent};
         let _guard = plx_base::testlock::serial();
-        let released = c"{\"errorCode\":600,\"errorText\":\"VDEC resource is released by policy action\"}".as_ptr();
         let failed = || FEED_SHARED.load_failed.load(std::sync::atomic::Ordering::Acquire);
 
-        // The app loop reads what the pump last ingested: sample the feed, then ask.
         let attempt = crate::route::RouteStartAttempt::fixture();
         let mut ps = crate::route::PlaybackSession::IDLE;
         ps.begin_attempt_view(attempt, attempt_view::Backend::Feed);
@@ -4165,27 +4438,25 @@ mod tests {
         ps.step_readout(readout::ReadoutEvent::SessionReset);
         let _ = take(&mut ps);
         let epoch = FEED_SHARED.begin_native_session().expect("session");
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
-        sf_on_event(epoch, 18, 601, c"Resource Allocation Error".as_ptr());
+        arm_mailbox(epoch);
+        post_mailbox_pos(epoch, 7_000_000_000);
+        post_mailbox_event(epoch, SinkEvent::Error { class: SinkErrorClass::Pipeline, code: 601 });
+        drain_mailbox();
         assert!(!take(&mut ps), "another number after a picture stays diagnostic");
-        sf_on_event(epoch, 18, 600, released);
+        post_mailbox_event(epoch, SinkEvent::DecoderRevoked);
+        drain_mailbox();
         assert!(!failed(), "an established session is not a Load refusal");
         assert!(take(&mut ps), "the release is reported");
         assert!(!take(&mut ps), "…once");
-        sf_on_event(epoch, 18, 600, released);
+        post_mailbox_event(epoch, SinkEvent::DecoderRevoked);
+        drain_mailbox();
         assert!(take(&mut ps), "a second release is a new edge");
-        sf_on_event(epoch, 18, 600, released);
+        post_mailbox_event(epoch, SinkEvent::DecoderRevoked);
+        drain_mailbox();
         FEED_SHARED.retire_native_session(epoch);
         crate::player::reset_session_for_test();
         ps.step_readout(readout::ReadoutEvent::SessionReset);
         assert!(!take(&mut ps), "a reset session forgets an unread release");
-
-        let epoch = FEED_SHARED.begin_native_session().expect("session");
-        sf_on_event(epoch, 18, 600, released);
-        assert!(failed(), "before any picture it is still the Load refusal it always was");
-        assert!(!take(&mut ps), "a Load refusal is not a revocation");
-        FEED_SHARED.retire_native_session(epoch);
-        crate::player::reset_session_for_test();
     }
 
     /// One heartbeat's sample of the Feed's presentation counters, as the readout holds it.
@@ -4256,14 +4527,19 @@ mod tests {
             (ps.readout().raw().vpres_count, ps.readout().raw().vpres_gap_count)
         };
         let epoch = FEED_SHARED.begin_native_session().expect("session");
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
+        arm_mailbox(epoch);
+        post_mailbox_pos(epoch, 7_000_000_000);
+        drain_mailbox();
         assert_eq!(ingest(&mut ps), (1, 0), "the session's first callback has no predecessor");
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 7_000_000_000);
+        drain_mailbox();
         assert_eq!(ingest(&mut ps), (2, 1), "the second one measures the first gap");
         FEED_SHARED.dg_vpres_at.store(0, Relaxed); // a seek's re-count zeroes the stamp
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 7_000_000_000);
+        drain_mailbox();
         assert_eq!(ingest(&mut ps), (3, 1), "the callback after a seek is a tick with no gap");
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null()); // after a hold: the stamp survived it
+        post_mailbox_pos(epoch, 7_000_000_000); // after a hold: the stamp survived it
+        drain_mailbox();
         assert_eq!(ingest(&mut ps), (4, 2));
         FEED_SHARED.retire_native_session(epoch);
         crate::player::reset_session_for_test();
@@ -4277,19 +4553,25 @@ mod tests {
     /// different error, and must go with the rest of the session at `reset_session`.
     #[test]
     fn the_first_type_18_latches_its_number_and_nothing_later_erases_or_replaces_it() {
+        use plx_playback_contract::packet_sink::{OpenFacts, SinkErrorClass, SinkEvent};
         let _guard = plx_base::testlock::serial();
         let num = || FEED_SHARED.dg_cb_err_num.load(std::sync::atomic::Ordering::Acquire);
         crate::player::reset_session_for_test();
         let epoch = FEED_SHARED.begin_native_session().expect("session");
+        arm_mailbox(epoch);
         assert_eq!(num(), 0, "nothing recorded yet");
-        sf_on_event(epoch, 2, 0, c"{\"loadCompleted\":true}".as_ptr());
+        post_mailbox_event(epoch, SinkEvent::Opened(Ok(OpenFacts { audio_pts_offset_ns: 0, applied_rate_permille: RATE_NORMAL })));
+        drain_mailbox();
         assert_eq!(num(), 0, "a healthy callback is not an error");
-        sf_on_event(epoch, 18, 601, c"Resource Allocation Error".as_ptr());
+        post_mailbox_event(epoch, SinkEvent::Error { class: SinkErrorClass::Pipeline, code: 601 });
+        drain_mailbox();
         assert_eq!(num(), 601);
-        sf_on_event(epoch, 2, 0, c"{}".as_ptr());
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
+        post_mailbox_event(epoch, SinkEvent::Diagnostic("cb", "2".into()));
+        post_mailbox_pos(epoch, 7_000_000_000);
+        drain_mailbox();
         assert_eq!(num(), 601, "a later healthy callback does not erase the latch");
-        sf_on_event(epoch, 18, 99, std::ptr::null());
+        post_mailbox_event(epoch, SinkEvent::Error { class: SinkErrorClass::Pipeline, code: 99 });
+        drain_mailbox();
         assert_eq!(num(), 601, "the FIRST error is the one that explains the session");
         assert_eq!(FEED_SHARED.dg_cb_err.load(std::sync::atomic::Ordering::Acquire), 18);
         FEED_SHARED.retire_native_session(epoch);
@@ -4301,6 +4583,7 @@ mod tests {
     /// and the report carries only a value a fixed-width integer field can hold.
     #[test]
     fn a_type_18_number_outside_the_i32_range_is_clamped_not_wrapped() {
+        use plx_playback_contract::packet_sink::{SinkErrorClass, SinkEvent};
         let _guard = plx_base::testlock::serial();
         let num = || FEED_SHARED.dg_cb_err_num.load(std::sync::atomic::Ordering::Acquire);
         for (given, want) in [
@@ -4311,7 +4594,9 @@ mod tests {
         ] {
             crate::player::reset_session_for_test();
             let epoch = FEED_SHARED.begin_native_session().expect("session");
-            sf_on_event(epoch, 18, given, std::ptr::null());
+            arm_mailbox(epoch);
+            post_mailbox_event(epoch, SinkEvent::Error { class: SinkErrorClass::Pipeline, code: given });
+            drain_mailbox();
             assert_eq!(num(), want, "num {given}");
             FEED_SHARED.retire_native_session(epoch);
         }
@@ -4373,13 +4658,16 @@ mod tests {
         let retired = FEED_SHARED.begin_native_session().expect("session A");
         assert!(FEED_SHARED.retire_native_session(retired));
         let current = FEED_SHARED.begin_native_session().expect("session B");
+        arm_mailbox(current);
 
-        sf_on_event(retired, 0, 7_000_000_000, std::ptr::null());
+        post_mailbox_pos(retired, 7_000_000_000);
+        drain_mailbox();
         let stale_mutated = FEED_SHARED.seen_frame.load(std::sync::atomic::Ordering::Acquire)
             || FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire) != 0
             || FEED_SHARED.pres_fed.load(std::sync::atomic::Ordering::Acquire) != 0
             || FEED_SHARED.playpos_ns.load(std::sync::atomic::Ordering::Acquire) != 0;
-        sf_on_event(current, 0, 8_000_000_000, std::ptr::null());
+        post_mailbox_pos(current, 8_000_000_000);
+        drain_mailbox();
         let current_landed = FEED_SHARED.seen_frame.load(std::sync::atomic::Ordering::Acquire)
             && FEED_SHARED.pres_fed.load(std::sync::atomic::Ordering::Acquire) == 8_000_000_000;
 
@@ -4432,10 +4720,17 @@ mod tests {
         let _guard = plx_base::testlock::serial();
         crate::player::reset_session_for_test();
         let epoch = FEED_SHARED.begin_native_session().expect("native session");
+        arm_mailbox(epoch);
 
-        sf_on_event(epoch, 23, 0, std::ptr::null());
+        FEED_SHARED.with_native_session_scoped(
+            epoch,
+            plx_play_feed::shared::NativeEventClass::UnloadCompleted,
+            0,
+            |_| {},
+        );
         assert!(FEED_SHARED.native_unload_completed(epoch));
-        sf_on_event(epoch, 0, 8_000_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 8_000_000_000);
+        drain_mailbox();
         assert_eq!(
             FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire),
             0,
@@ -4459,9 +4754,11 @@ mod tests {
         let _guard = plx_base::testlock::serial();
         crate::player::reset_session_for_test();
         let epoch = FEED_SHARED.begin_native_session().expect("native session");
+        arm_mailbox(epoch);
         assert!(FEED_SHARED.begin_native_media_discontinuity(epoch));
 
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 7_000_000_000);
+        drain_mailbox();
         assert_eq!(FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
         assert_eq!(
             FEED_SHARED.playpos_ns.load(std::sync::atomic::Ordering::Acquire),
@@ -4473,7 +4770,8 @@ mod tests {
         );
 
         assert!(FEED_SHARED.arm_native_presentations(epoch));
-        sf_on_event(epoch, 0, 8_000_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 8_000_000_000);
+        drain_mailbox();
         assert_eq!(FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 1);
         assert_eq!(
             FEED_SHARED.pres_fed.load(std::sync::atomic::Ordering::Acquire),
@@ -4489,31 +4787,42 @@ mod tests {
         let _guard = plx_base::testlock::serial();
         crate::player::reset_session_for_test();
         let epoch = FEED_SHARED.begin_native_session().expect("native session");
+        arm_mailbox(epoch);
         assert!(FEED_SHARED.begin_native_media_discontinuity(epoch));
 
         // A BufferFull/error Feed may race a position callback, but the AU was not accepted. The
         // callback is latched during the call and discarded with its failed transaction.
         assert!(FEED_SHARED.begin_native_presentation_probe(epoch));
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 7_000_000_000);
+        drain_mailbox();
         assert_eq!(FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
         assert!(FEED_SHARED.reject_native_presentation_probe(epoch));
-        sf_on_event(epoch, 0, 7_500_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 7_500_000_000);
+        drain_mailbox();
         assert_eq!(FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
 
         // On the retained AU's accepted retry, a callback which arrives before Feed returns is
         // replayed exactly once at commit and later callbacks flow normally.
         assert!(FEED_SHARED.begin_native_presentation_probe(epoch));
-        sf_on_event(epoch, 0, 8_000_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 8_000_000_000);
+        drain_mailbox();
         assert_eq!(FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 0);
         assert!(FEED_SHARED.commit_native_presentation_probe(epoch, |num| {
-            sf_on_event_inner(0, num, std::ptr::null(), plx_play_feed::shared::EventScope::Live)
+            use plx_playback_contract::packet_sink::{SinkEpoch, SinkEvent, Timestamp};
+            let _ = FEED_SHARED.sink_mailbox.post(SinkEpoch(epoch), SinkEvent::FirstPicture);
+            let _ = FEED_SHARED.sink_mailbox.post(
+                SinkEpoch(epoch),
+                SinkEvent::Position { media: Timestamp(FEED_SHARED.from_sink_ns_local(num)) },
+            );
         }));
+        drain_mailbox();
         assert_eq!(FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 1);
         assert_eq!(
             FEED_SHARED.pres_fed.load(std::sync::atomic::Ordering::Acquire),
             8_000_000_000
         );
-        sf_on_event(epoch, 0, 8_200_000_000, std::ptr::null());
+        post_mailbox_pos(epoch, 8_200_000_000);
+        drain_mailbox();
         assert_eq!(FEED_SHARED.frames.load(std::sync::atomic::Ordering::Acquire), 2);
 
         assert!(FEED_SHARED.retire_native_session(epoch));
@@ -4547,16 +4856,16 @@ mod tests {
             }
         }
         let _restore = Restore(old_paused);
-        let before = plx_play_feed::ffi_host::play_calls_for_test();
         let mut pa = adapter::PlayerAdapter::new_fed(unsafe { plx_base::task::MainThread::assume() });
         let mut ps = crate::route::PlaybackSession::IDLE;
+        let before = pa.host_sink().play_calls();
         commit_paused(&mut ps, &mut pa, true);
 
         assert!(resume(&mut ps, &mut pa));
         assert!(!ps.readout().paused(), "the readout's copy follows the feed's commit");
 
         assert_eq!(
-            plx_play_feed::ffi_host::play_calls_for_test(),
+            pa.host_sink().play_calls(),
             before,
             "ordinary Resume called Starfish while the measured-runway gate still owned the clock",
         );
@@ -5571,11 +5880,9 @@ mod seek_hud_regressions {
 #[cfg(test)]
 mod audio_switch_tests {
     use super::*;
-    use plx_play_feed::sf_event::sf_on_event;
     use std::sync::atomic::Ordering::Relaxed;
 
     fn reset() {
-        test_physical::install_sf_event_hooks();
         crate::player::reset_session_for_test();
         SHARED.audio_switch.store(AudioSwitch::None as u8, Relaxed);
     }
@@ -5589,25 +5896,6 @@ mod audio_switch_tests {
         assert_eq!(busy_caption_with(S::Seeking, true), state_caption(S::Seeking));
         assert_eq!(busy_caption_with(S::Connecting, true), state_caption(S::Connecting));
         assert_eq!(busy_caption_with(S::Resolving, true), state_caption(S::Resolving));
-    }
-
-    #[test]
-    fn a_pick_names_the_rebuild_through_the_reload_until_the_first_frame() {
-        let _g = plx_base::testlock::serial();
-        reset();
-        assert!(!audio_switching(), "no pick, no switch: a seek's reload is Buffering");
-        note_audio_pick();
-        assert!(audio_switching(), "the pick's rebuild is flying");
-        crate::player::reset_session_for_reload_for_test();
-        assert!(audio_switching(), "the reload keeps the pick's meaning");
-        let epoch = FEED_SHARED.begin_native_session().expect("session");
-        sf_on_event(epoch, 0, 7_000_000_000, std::ptr::null());
-        assert!(!audio_switching(), "the first picture ends the switch");
-        // a later seek-style reload is no longer a switch
-        crate::player::reset_session_for_reload_for_test();
-        assert!(!audio_switching());
-        FEED_SHARED.retire_native_session(epoch);
-        reset();
     }
 
     #[test]

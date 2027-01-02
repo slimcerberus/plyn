@@ -1666,6 +1666,84 @@ class Enhancement266(unittest.TestCase):
         self.assertIs(json.loads(body)["refuse_conversions"], False)
         self.assertEqual(get(pms, remux)["generalDecisionCode"], 1000)
 
+    def test_video_remux_only_and_transcode_limit_refuse_video_reencodes_with_4010(self):
+        rk = ENHANCEMENT_AC3_2CH_RK
+        base = f"/video/:/transcode/universal/decision?path=%2Flibrary%2Fmetadata%2F{rk}"
+        direct = base + "&hasMDE=1&directPlay=1&directStreamAudio=0"
+        copy_remux = base + "&directPlay=0&directStream=1&directStreamAudio=1"
+        reencodes = (
+            ("directStream=0", base + "&directPlay=0&directStream=0&directStreamAudio=1"),
+            ("subtitles=burn", base + "&directPlay=0&directStream=1&subtitles=burn"),
+            ("videoResolution", base + "&directPlay=0&directStream=1&videoResolution=1280x720"),
+            ("maxVideoBitrate", base + "&directPlay=0&directStream=1&maxVideoBitrate=4000"),
+        )
+        want_text = (
+            "Cannot convert this item. The server has reached its configured limit "
+            "for maximum simultaneous video transcodes."
+        )
+
+        pms = MockPms(Library())
+        self.assertNotIn("transcoderVideoRemuxOnly", get(pms, "/"))
+        self.assertNotIn("transcoderVideoRemuxOnly", get(pms, "/identity"))
+        for label, path in reencodes:
+            self.assertEqual(get(pms, path)["generalDecisionCode"], 1000, f"off: {label}")
+
+        # `--video-remux-only`: flag on GET / only (never /identity), copy remux stays 1000,
+        # every video re-encode shape answers 2000/4010 with PMS's exact text.
+        status, _, body = pms.handle("POST", "/_mock/config", json.dumps({"video_remux_only": True}).encode())
+        self.assertEqual(status, 200)
+        self.assertIs(json.loads(body)["video_remux_only"], True)
+        self.assertIs(get(pms, "/")["transcoderVideoRemuxOnly"], True)
+        self.assertNotIn("transcoderVideoRemuxOnly", get(pms, "/identity"))
+        self.assertEqual(get(pms, direct)["generalDecisionCode"], 1000)
+        self.assertEqual(get(pms, copy_remux)["generalDecisionCode"], 1000)
+        for label, path in reencodes:
+            with self.subTest(mode="video_remux_only", shape=label):
+                refused = get(pms, path)
+                self.assertEqual(refused["generalDecisionCode"], 2000)
+                self.assertEqual(refused["transcodeDecisionCode"], 4010)
+                self.assertEqual(refused["transcodeDecisionText"], want_text)
+                self.assertEqual(refused["Metadata"], [])
+
+        # `--video-transcode-limit`: identical 2000/4010 refusal without the GET / root flag.
+        status, _, body = pms.handle(
+            "POST", "/_mock/config",
+            json.dumps({"video_remux_only": False, "video_transcode_limit": True}).encode(),
+        )
+        self.assertEqual(status, 200)
+        cfg = json.loads(body)
+        self.assertIs(cfg["video_remux_only"], False)
+        self.assertIs(cfg["video_transcode_limit"], True)
+        self.assertNotIn("transcoderVideoRemuxOnly", get(pms, "/"))
+        self.assertNotIn("transcoderVideoRemuxOnly", get(pms, "/identity"))
+        self.assertEqual(get(pms, direct)["generalDecisionCode"], 1000)
+        self.assertEqual(get(pms, copy_remux)["generalDecisionCode"], 1000)
+        for label, path in reencodes:
+            with self.subTest(mode="video_transcode_limit", shape=label):
+                refused = get(pms, path)
+                self.assertEqual(refused["generalDecisionCode"], 2000)
+                self.assertEqual(refused["transcodeDecisionCode"], 4010)
+                self.assertEqual(refused["transcodeDecisionText"], want_text)
+                self.assertEqual(refused["Metadata"], [])
+
+        # Turning both off restores 1000 for all shapes.
+        status, _, _ = pms.handle("POST", "/_mock/config", json.dumps({"video_transcode_limit": False}).encode())
+        self.assertEqual(status, 200)
+        for label, path in reencodes:
+            self.assertEqual(get(pms, path)["generalDecisionCode"], 1000, f"restored: {label}")
+
+        # `serve(..., video_remux_only=True)` wires the flag over real HTTP as well.
+        srv, _ = serve(0, video_remux_only=True)
+        try:
+            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            with urllib.request.urlopen(base_url + "/", timeout=5) as resp:
+                self.assertIs(json.load(resp)["MediaContainer"]["transcoderVideoRemuxOnly"], True)
+            with urllib.request.urlopen(base_url + "/identity", timeout=5) as resp:
+                self.assertNotIn("transcoderVideoRemuxOnly", json.load(resp)["MediaContainer"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     @staticmethod
     def _requests(pms):
         status, ctype, body = pms.handle("GET", "/_mock/requests")
@@ -1679,6 +1757,7 @@ class Enhancement266(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(body), {
             "refuse_enhancements": True, "ignore_enhancements": False, "refuse_conversions": False,
+            "video_remux_only": False, "video_transcode_limit": False,
             "plex_pass": True, "viewer_intro_skip": True, "viewer_credits_skip": True,
             "allow_media_deletion": False, "refuse_media_deletion": False, "fail_media_deletion": False})
         self.assertIs(pms.refuse_enhancements, True)
@@ -2551,6 +2630,71 @@ class MediaDeletionTests(unittest.TestCase):
             self.assertIn(key, self.pms.lib.items)
             setattr(self.pms, setting, False)
         self.assertEqual(self.pms.writes, [])
+
+    def test_include_collections_modes_on_all_and_first_character(self):
+        """`includeCollections=1` honours `collection_mode` 0/1/2 on `/all` (asc and desc) and
+        keeps `/firstCharacter` counts aligned with `/all` `totalSize`."""
+        plain_lib = Library(movies=40)
+        plain_pms = MockPms(plain_lib)
+        plain = get(plain_pms, "/library/sections/1/all?sort=titleSort:asc"
+                               "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertEqual(plain["totalSize"], 40)
+        self.assertFalse(any(r["type"] == "collection" for r in plain["Metadata"]))
+
+        # Mode 0 (disabled): `includeCollections=1` returns plain movies only.
+        disabled = get(plain_pms, "/library/sections/1/all?sort=titleSort:asc&includeCollections=1"
+                                  "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertEqual(disabled["totalSize"], 40)
+        self.assertFalse(any(r["type"] == "collection" for r in disabled["Metadata"]))
+
+        # Mode 2 (show collections and their items): adds non-empty collections to `/all` and `/firstCharacter`.
+        lib2 = Library(movies=40)
+        lib2.collection_mode = 2
+        pms2 = MockPms(lib2)
+        non_empty_cols = [c for c in lib2.collection_metadata("1") if c["childCount"] > 0]
+        self.assertTrue(non_empty_cols)
+        asc2 = get(pms2, "/library/sections/1/all?sort=titleSort:asc&includeCollections=1"
+                         "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        desc2 = get(pms2, "/library/sections/1/all?sort=titleSort:desc&includeCollections=1"
+                          "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertEqual(asc2["totalSize"], 40 + len(non_empty_cols))
+        self.assertEqual(desc2["totalSize"], asc2["totalSize"])
+        self.assertEqual([r["ratingKey"] for r in desc2["Metadata"]],
+                         [r["ratingKey"] for r in reversed(asc2["Metadata"])])
+        fc2 = get(pms2, "/library/sections/1/firstCharacter?includeCollections=1")["Directory"]
+        self.assertEqual(sum(d["size"] for d in fc2), asc2["totalSize"])
+        offset = 0
+        for bucket in fc2:
+            self.assertEqual(asc2["Metadata"][offset]["titleSort"][0].upper(), bucket["title"])
+            offset += bucket["size"]
+
+        # Mode 1 (hide items in collections): collapses member movies into their collections.
+        lib1 = Library(movies=40)
+        lib1.collection_mode = 1
+        pms1 = MockPms(lib1)
+        asc1 = get(pms1, "/library/sections/1/all?sort=titleSort:asc&includeCollections=1"
+                         "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertLess(asc1["totalSize"], asc2["totalSize"])
+        self.assertTrue(any(r["type"] == "collection" for r in asc1["Metadata"]))
+        fc1 = get(pms1, "/library/sections/1/firstCharacter?includeCollections=1")["Directory"]
+        self.assertEqual(sum(d["size"] for d in fc1), asc1["totalSize"])
+        # Explicit `type=1` drops inline collections on non-title sorts and filters, whereas
+        # untyped movie queries (`no type=`, as Plyn sends for Movies) still return them on
+        # PMS 1.43.6 — so the mock exposes client gating mistakes instead of masking them.
+        typed_by_year = get(pms1, "/library/sections/1/all?type=1&sort=year:desc&includeCollections=1"
+                                  "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertEqual(typed_by_year["totalSize"], 40)
+        self.assertFalse(any(r["type"] == "collection" for r in typed_by_year["Metadata"]))
+        typed_unwatched = get(pms1, "/library/sections/1/all?type=1&unwatched=1&includeCollections=1"
+                                    "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertFalse(any(r["type"] == "collection" for r in typed_unwatched["Metadata"]))
+
+        untyped_by_year = get(pms1, "/library/sections/1/all?sort=year:desc&includeCollections=1"
+                                    "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertTrue(any(r["type"] == "collection" for r in untyped_by_year["Metadata"]))
+        untyped_unwatched = get(pms1, "/library/sections/1/all?unwatched=1&includeCollections=1"
+                                      "&X-Plex-Container-Start=0&X-Plex-Container-Size=200")
+        self.assertTrue(any(r["type"] == "collection" for r in untyped_unwatched["Metadata"]))
 
 
 if __name__ == "__main__":

@@ -13,8 +13,7 @@
 
 use crate::control::FeedBackend;
 use plx_base::task::MainThread;
-use plx_os::tv::sink::VideoSink;
-use plx_playback_contract::feed::{FeedControl, PhysicalSet, UriOnlySet};
+use plx_playback_contract::feed::{DisplayFacts, FeedControl, FeedLoad, PhysicalSet, UriOnlySet};
 use plx_playback_contract::{
     AttemptId, BackendEvent, BackendKind, Capabilities, CommandId, DispatchResult, DriverSet,
     ExitDisposition, Operation, SourceKey, UriDriver,
@@ -35,15 +34,6 @@ impl FeedSet {
     /// A set over `feed` with no URI driver yet.
     pub fn new(feed: FeedBackend) -> Self {
         Self { feed, seat: UriOnlySet::new() }
-    }
-
-    /// The sink the Feed's own verbs go through: the composition's hook, which answers the fence
-    /// in place of the real sink while an off-frame `Unload` owns the native object. The
-    /// composition hands it to the player's adapter beside this set, so the media-side verbs
-    /// that are not hooks (the preroll volume, the ACB mirror, the diagnostics' window facts)
-    /// reach the seam through the same one.
-    pub fn display_sink(&self) -> fn() -> &'static dyn VideoSink {
-        self.feed.resources().hooks().feed.sink
     }
 }
 
@@ -71,10 +61,10 @@ impl DriverSet for FeedSet {
         events
     }
 
-    fn discard_staged(&mut self, backend: BackendKind, attempt: AttemptId, key: SourceKey) {
+    fn discard_staged(&mut self, backend: BackendKind, mt: &MainThread, attempt: AttemptId, key: SourceKey) {
         match backend {
-            BackendKind::Feed => self.feed.discard_staged(BackendKind::Feed, attempt, key),
-            BackendKind::Uri => self.seat.discard_staged(BackendKind::Uri, attempt, key),
+            BackendKind::Feed => self.feed.discard_staged(BackendKind::Feed, mt, attempt, key),
+            BackendKind::Uri => self.seat.discard_staged(BackendKind::Uri, mt, attempt, key),
         }
     }
 
@@ -88,6 +78,14 @@ impl DriverSet for FeedSet {
 
 impl PhysicalSet for FeedSet {
     fn feed(&mut self) -> Option<&mut dyn FeedControl> { Some(&mut self.feed) }
+
+    fn feed_display_facts(&self) -> Option<DisplayFacts> { Some(self.feed.display_facts()) }
+
+    fn feed_acb_ok(&self) -> bool { self.feed.acb_ok() }
+
+    fn feed_rate_support(&self) -> plx_playback_contract::packet_sink::RateSupport {
+        self.feed.rate_support()
+    }
 
     fn uri(&self) -> Option<&(dyn UriDriver<Context = MainThread> + 'static)> { self.seat.uri() }
 
@@ -119,6 +117,7 @@ mod tests {
     /// id, which only the player's own suites hold; the URI half is the contract's seat.)
     #[test]
     fn a_fresh_set_holds_the_feed_alone() {
+        let _serial = plx_base::testlock::serial();
         let mut set = FeedSet::new(crate::control::tests::backend());
         assert_eq!(BackendSet::from_capabilities(&set), BackendSet::FEED);
         assert!(set.feed().is_some());
@@ -129,6 +128,7 @@ mod tests {
     /// The feed the set lends the pump is the set's own backend: one native session slot, not two.
     #[test]
     fn the_lent_feed_is_the_concrete_backend() {
+        let _serial = plx_base::testlock::serial();
         let mut set = FeedSet::new(crate::control::tests::backend());
         let concrete = &set.feed as *const FeedBackend as *const ();
         let lent = set.feed().expect("the set installs the feed") as *mut dyn FeedControl

@@ -231,11 +231,12 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   (`HOSTSIM_SUITE`: all of `UNIT_SUITE` except `plx_net`, `plx_ui`, `plx_appkit`, `plx_screens`,
   `plx_media_codecs`, `plx_play_uri`, `plx_playback_contract` and `plx_owp`, which have no `sim` cfg and run the
   same test names in both passes, and `plx_platform_tizen`, whose crate is `#![cfg(feature = "tizen")]`: both passes compile it
-  EMPTY, and its tests run only under `cargo test --lib -p plx_platform_tizen --features tizen`, which the `tizen-so` job of `.github/workflows/tizen.yml` runs (the only CI job that does, and only for a change under that workflow's path filter); `ci/test_test_crate.py` fails if one gains the feature or a cfg)**,
-  which is not a duplicate run. The host feed seam (`play-feed/src/ffi_host.rs`) exists in the hostsim
+  EMPTY, and its tests run across all four feature configurations (`--features tizen`, `--features tizen,uri`, `--no-default-features --features tizen,play-feed`, `--no-default-features --features tizen,uri,play-feed`) in the `tizen-so` job of `.github/workflows/tizen.yml` (the only CI job that does, and only for a change under that workflow's path filter); `ci/test_test_crate.py` fails if one gains the feature or a cfg)**,
+  which is not a duplicate run. The neutral host packet sink (`play-feed/src/host_sink.rs`, `HostPacketSink`)
+  and the Starfish-only host double (`feed-starfish/src/ffi_host.rs`, `HostSink` / `sf_feed`) exist in the hostsim
   configuration and, since W8c-1, in every test build (`cfg(test)`, or a dependent that enables
-  `test-support`), so a test that drives an access unit through `sf_feed` runs in the default pass
-  too. Until then it existed ONLY under hostsim and every such test was compiled out of the default
+  `test-support`), so tests that drive access units through `HostPacketSink` or `sf_feed` run in the default pass
+  too. Until then the host seam existed ONLY under hostsim and every such test was compiled out of the default
   pass and could not fail it — which is how the prime-livelock regression
   (`player::engine::prime_livelock_tests`) sat outside the gate entirely while 1398 default-feature
   tests passed. A test that needs `sim` itself (a runtime root the environment can steer, the
@@ -549,11 +550,11 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   skeletons still equal the Makefile's recipes.
 - **The daily build-time series** (`.github/workflows/build-bench.yml`, `tools/build-history.py`).
   Every day at 04:17 UTC, and on `gh workflow run build-bench.yml` (a same-day run replaces that day's
-  record; `-f only=noop,leaf` narrows it), GitHub-hosted macOS runners build main's tip and time, with
-  this benchmark, on three runners side by side: the `base` leg (a no-op host build and the
-  edit-rebuild of `plx_base` and `plx_ui`), the `top` leg (the edit-rebuild of `plx_screens` and the
-  app crate, and the unit suite), each the median of 3 runs with min and max, and the `gate` job,
-  `make check` once with its cargo and python branches (the opt-in scenario: `make build-bench
+  record; `-f only=noop,leaf` narrows it), GitHub-hosted Linux runners (`ubuntu-latest`) build main's
+  tip and time, with this benchmark, on three runners side by side: the `base` leg (a no-op host build
+  and the edit-rebuild of `plx_base` and `plx_ui`), the `top` leg (the edit-rebuild of `plx_screens`
+  and the app crate, and the unit suite), each the median of 3 runs with min and max, and the `gate`
+  job, `make check` once with its cargo and python branches (the opt-in scenario: `make build-bench
   ARGS='--only check --runs 1'` times it locally; it runs `check-unlocked`, because the benchmark
   already holds the check lock). The legs exist because one runner took 29 of its 35 minutes on the
   first run: 11 of them were untimed rebuilds that followed every edit row, since putting the edited
@@ -562,9 +563,9 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   an untimed warm-up. One record per day is appended to `build-history.json` on the `ci-metrics`
   branch (the same branch as `ci-history.json`, pushed with a retry because `ci-metrics.yml` writes it
   too) and summarised into `ci-summary.json` beside it; the page at plyn.tv/ci/ reads those
-  files. The numbers are for the trend of one runner type (3 vCPUs of a shared Apple M1 virtual
+  files. The numbers are for the trend of one runner type (a shared GitHub-hosted Linux virtual
   machine; the record names it and the page prints that next to the charts), not the absolute time on
-  a dev Mac. **Failures are loud and cost only their own rows.** A build that failed, or a leg that
+  a dev machine. **Failures are loud and cost only their own rows.** A build that failed, or a leg that
   left no document, records nothing. A red `make check` makes the `gate` job, and so the run, red (no
   `continue-on-error`; the failing steps' own output is in the job log), and a red unit suite makes
   its leg red, but the record still files the day's other rows and lists `check` or `tests` in
@@ -573,7 +574,7 @@ the pinned Sentry Native cross-build), and `sshpass` (Homebrew; deploy/run use y
   row's own runs: `spread` = (max - min) / median, `noisy` when it is above 0.5 and the runs differ
   by at least 2 s (provisional: the first record's rows spread 26% to 57% because each row's first
   round ran 40-55% slower than the other two; a one-run row has no spread). The load and swap
-  warnings are kept as the raw count `warnings` and decide nothing, because a 3-core runner running a
+  warnings are kept as the raw count `warnings` and decide nothing, because a shared CI runner running a
   parallel build always exceeds its core count. The rule is applied again to every stored row on each
   write, so retuning the constants retunes the history. `ci/test_build_history.py` pins the record,
   the rule and the merge, `ci/test_build_bench.py` the restore and the failure reports, and
@@ -1329,15 +1330,14 @@ every thin back-edge with `file:line` (the work list for breaking it up); `--dot
   platforms, one crate each, above the application** (`docs/platform-ports.md`, W7; `docs/module-layers.md`, the `[platform webos]` and
   `[platform desktop]` paragraphs). They depend on the application crate through its `host` module and on `plx_os` for the `tv` interfaces
   they fill; the application names neither. The webOS crate holds `port.rs` (`plex_run`, the two tables and the process entry),
-  `system.rs` (the LG half of the window), `webos.rs` with `webos/` (identity, capability probe, jail repair, toast, `ls2/uri.rs`, the Starfish/ACB
-  `video_sink.rs`) and `keymanager.rs`, owns the `feed-sink` and `uri-transport` features, and is the crate the ARM staticlib is built from
+  `system.rs` (the LG half of the window), `media.rs` (boot composition of `StarfishPacketSink` + `UriBackend`), `webos.rs` with `webos/` (identity, capability probe, jail repair, toast, `ls2/uri.rs`, and `video_sink.rs`, where `StarfishSink` implements `plx_feed_starfish::seam::StarfishSeam` and `plx_acb::sink::DisplaySink`, while `StarfishPacketSink` lives in `plx_feed_starfish` and ACB plane/bind live in `plx_acb` + `plx_feed_starfish`) and `keymanager.rs`, owns the `feed-sink` and `uri-transport` features, and is the crate the ARM staticlib is built from
   (`RUST_LIB` is `libplx_platform_webos.a`). The desktop crate holds the simulator's tables and entry (`src/lib.rs`, compiled only under its
   own `sim` feature) and the `plxnative-sim` binary (`src/bin/sim.rs`); a simulator or macOS-app build says `-p plx_platform_desktop`.
   Each has its own `build.rs` (the nanosvg link line reaches only the package that prints it), and each forwards the
   application's features with its defaults (the webOS crate omits `placeholder-sentinel`, which only the simulator's dump build names; `ci/test_platform_features.py`); the desktop's dependencies are `optional` and only its
   `sim` enables them, so a default-feature pass lists it and builds nothing of it.
-  `rust-modules/platform-tizen/` (crate `plx_platform_tizen`, W9) is the third platform crate: a hosted `.so` entry, an Ecore window, an EGL
-  context, the remote's keys and a UDP log tap, emulator only; its `uri` feature (W10 part B) composes the Tizen URI driver over the host's native player, and without it the media boot is `host::NO_MEDIA` and nothing plays. Its library is
+  `rust-modules/platform-tizen/` (crate `plx_platform_tizen`, W9-W12) is the third platform crate: a hosted `.so` entry, an Ecore window, an EGL
+  context, the remote's keys and a UDP log tap; `mk/platform-tizen.mk` defaults both `TIZEN_URI ?= 1` and `TIZEN_FEED ?= 1`, so `player::compose` installs `EsPlusSink` (Feed over `libesplusplayer.so`, W12) alongside `TizenUriDriver` (URI over the host's native player, W10) via `player::MEDIA` (`BackendSet::BOTH`; `host::NO_MEDIA` is retired, and without `uri` or `play-feed` the platform composes `BackendSet::NONE` and nothing plays). Its library is
   `#![cfg(feature = "tizen")]` (its own feature, in no default set), every dependency is `optional` and only the `tizen` feature enables them (its list is the `tizen` feature in `rust-modules/platform-tizen/Cargo.toml`, which is where to read it), it forwards every application feature but `sim`, and `[platform tizen]` in `ci/module-layers.ini` is its layer.
   Its build (`PLATFORM=tizen`: `mk/platform-tizen.mk`, `tizen/`, the `tizen-so`/`tizen-verify`/`tizen-tpk` targets, the compile-only `.github/workflows/tizen.yml`) is `docs/tizen.md`.
   The `PLATFORM` axis also REFUSES the goals that build the webOS television package (`all`, `ipk`, `install`, `deploy`, `test`, the storage helper, `src/%.o`, `symbols*`, `libass`, `sentry-native`: `WEBOS_TV_GOALS` in the `Makefile`) under an explicit `PLATFORM=desktop` or `tizen`, at parse time and before the stamp reset; the queries, the simulators (which imply `desktop`), `macapp` and the `tizen-*` goals are not refused, and `make sim all` is (one platform per invocation). `ci/test_platform_axis.py` pins it.
@@ -2129,9 +2129,8 @@ controller.** `make sim-macos` builds a HOST copy of the same bundled FFmpeg 9.0
 `ci/build-ffmpeg.sh` component list (`HOST=1`, into `vendor/ffmpeg-prefix-host`, staged into
 `pkg/` as `libavformat-plx.63.dylib` beside the ARM `.so.63`), and `media-codecs/src/ffi.rs` carries a second ABI
 table selected on `target_pointer_width` with `ci/ffabi-assert.c` holding both. Arm
-`plxnative-clocksink` (`play-feed/src/ffi_host.rs` — AUs accepted and discarded, a presentation clock
-clamped to the last fed PTS, position reported at the television's measured 5 Hz) and the whole
-pipeline between the socket and the decoder runs on the Mac: both AVIO transports, `ff.rs`'s
+`plxnative-clocksink` (`play-feed/src/host_sink.rs`, `HostPacketSink` — AUs handed to `SimVideo` or discarded, a `ClockKind::Polled` presentation clock
+clamped to the last fed PTS) and the whole pipeline between the socket and the decoder runs on the Mac: both AVIO transports, `ff.rs`'s
 demux, the AU queues and their byte-cap backpressure, the feed-ahead throttle, rung transactions,
 seek. The Windows `sim-wsl` target deliberately omits FFmpeg and stops at the host no-video seam.
 Measured the day the macOS path landed: 94 `abr:` lines and a rung commit in one 30 s host run against
@@ -2240,7 +2239,8 @@ sharing — so it is the only tier a stranger can run, and it is what separates 
 broken" from "the library layer is broken" when a server case fails. **What it covers, precisely:**
 the player feeds `{h264,hevc}` (plus `av1` / `vp9` on a set whose codec table lists that decoder's row) × `{aac,ac3,eac3,dts}` (plus `flac`, `alac` and `pcm`, decoded in the app and fed as PCM) in mkv/mp4/m4v. Auto intersects this
 software set with the device table, per-codec channel ceilings and a 48 kHz sample-rate ceiling on the
-codecs `devcaps::audio_rate_bounded` names (`devcaps::AUDIO_RATE_CEILING`, #951; not DTS, TrueHD, nor FLAC, ALAC and LPCM,
+codecs `devcaps::audio_rate_bounded` names (`devcaps::AUDIO_RATE_CEILING`, #951; and, for an encode,
+also when the source rate is unstated, #1822; not DTS, TrueHD, nor FLAC, ALAC and LPCM,
 which the app resamples to 48 or 44.1 kHz itself, `devcaps::pcm_load_rate`; a 5.1 hi-res track still converts on the server); DTS requires a measured
 DTS row and feeds only the DTS core when an HD extension is present. PMS names DTS `dca`:
 `devcaps::audio_codec_id` folds it (and `ec-3`) onto the pipeline's `dts` at membership and at
@@ -2368,10 +2368,13 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   `/tmp/plxnative-nobudget` is its twin for the FRAME BUDGET (DIAG for the same reason):
   admission as it was before phase 11 — the poster quota of three per frame, no time ceiling and
   no solo frame — so an A/B leg prices the admission rule rather than two builds.
-  Nightly caps ordinary poster jobs at one per presented frame during Home layout motion. To test
-  this on a debug build, enable `--extra-trigger plxnative-home-one-poster` and use the unarmed
-  build as the baseline. Stable uses the normal quota throughout. Nightly and the armed debug
-  build resume the normal quota when layout settles.
+  On standard sets (`MemTotal >= 1.5 GiB`), Nightly caps ordinary poster jobs at one per
+  presented frame during Home layout motion (`--extra-trigger plxnative-home-one-poster` tests
+  this on a debug build against an unarmed baseline), and Stable uses the normal quota
+  throughout. On low-RAM sets (`MemTotal < 1.5 GiB`), every channel (Stable, Nightly, and Debug,
+  unless `--nobudget` or controlled) defers all `Poster` and `Residency` uploads while layout
+  moves on any page (`Budget::defer_uploads_for_motion`), shadowing `plxnative-home-one-poster`;
+  all builds resume the normal quota when layout settles.
   **The exclusion
   is the bound video plane, not the player route** — pre-bind (the Resolving/Loading spinner) and
   post-unbind (the failure read-out, teardown) player frames are gated exactly like Home, which is
@@ -2635,7 +2638,7 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   it; `make softfloat-probe` fetches it), `/tmp/plxnative-subside` (content = the 0-based position of an embedded subtitle stream; read
   at each playback start, no relaunch: while a plain remux plays with no subtitle selected, a side
   reader demuxes the Part's subtitle packets over a fresh-session range read and the client
-  renderer draws that track; logs `subside: open|anchor|reopen|failed|stop …`, never a URL, token
+  renderer draws that track; logs `subside: open|anchor|reopen|not needed|failed|stop …`, never a URL, token
   or session; `plx_play_feed::side_reader`, `media::player::subside`, `ff_subside.rs`),
   `/tmp/plxnative-uriprobe[=load|late|none|drive]` (the webOS 5+ URI-mode probe, issue #1064: the
   next Play hands its stream URL to `com.webos.media` over the platform bus instead of building an
@@ -2687,11 +2690,11 @@ path. Never run only this one before a release. `tests/README.md` has the tier t
   registry headlessly),
   `/tmp/plxnative-owprelay=<http://host:port>` (an Open Watch Party relay base, normally a local
   `owp-relay` in plain `ws://`; `DIAG`) with `/tmp/plxnative-owp=<create|join CODE|leave|accept|decline>` (one call to
-  the Watch Party runtime once a profile is seated, then the file is removed; not `DIAG`; refused
+  the Watch Party runtime once the stored session is read and signed in, then the file is removed; not `DIAG`; refused
   without `owprelay`, so a developer build never reaches the public relays, the page's Create room and
   Join room included; the outcomes, events and state are logged as `watchparty:` lines, and
   [owp-session.md](owp-session.md) has the recipe),
-  `/tmp/plxnative-failtest[=verdict|audio|novideo|stream|connection|tv|jail|policy|disabled|no_backend|none]` (force one
+  `/tmp/plxnative-failtest[=verdict|limit_2007|limit_4010|transcoding_off|audio|novideo|stream|connection|tv|jail|policy|disabled|no_backend|none]` (force one
   variant of the full-screen **failure read-out** — the one screen that cannot be reached on
   purpose, since it needs a server that refuses, and the one most meant to be LOOKED at: it is
   shaped to survive a phone photograph in an issue thread. Live-read, so arming it mid-playback

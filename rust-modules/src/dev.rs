@@ -48,20 +48,6 @@
 
 pub(crate) mod scenarios;
 
-/// The URI-mode probe's driver, the application's half of media's probe port (issue #1064).
-#[cfg(all(feature = "devtriggers", feature = "play-uri"))]
-pub(crate) mod uriprobe;
-
-/// The URI dev route (`plxnative-uridev`): the production URI backend, ACB-bound, playing a URL a
-/// developer names. The application's composition reads it once, at `install_uri_product`.
-#[cfg(all(feature = "devtriggers", feature = "play-uri"))]
-pub(crate) mod uri_product;
-
-/// The exported-window override (`plxnative-uriexported`): the production URI backend bound to the
-/// exported window on a webOS 5+ set the evidence table has not admitted. The application's
-/// composition reads it once, at `install_uri_product`.
-#[cfg(all(feature = "devtriggers", feature = "play-uri"))]
-pub(crate) mod uri_exported;
 
 /// The demo video's frame dump (simulator only): see the module doc.
 #[cfg(all(feature = "sim", feature = "devtriggers"))]
@@ -199,19 +185,19 @@ const DIAG: [&str; 60] = [
     // The side subtitle reader (`plx_play_feed::side_reader`, `media::player::subside`): content = the 0-based position of the
     // embedded subtitle stream to draw over a plain remux, read at each playback start.
     "plxnative-subside",
-    // The URI-mode probe (`dev::uriprobe`, the application's half of `media::player::uriprobe_drive`, issue #1064): content = `load`, `late`
+    // The URI-mode probe (`platform_webos::dev::uriprobe`, the platform's half of `media::player::uriprobe_drive`, issue #1064): content = `load`, `late`
     // or `none` (empty = `load`), read at each playback start. It changes how ONE play is carried
     // out and nothing about the boot: the tester signs in and picks a profile as always, then
     // plays a title. A non-DIAG trigger would suppress the who's-watching picker and move that
     // boot away from the one the probe is meant to run on.
     "plxnative-uriprobe",
-    // The URI dev route (`dev::uri_product`): content = `acb part=<N> pms=<dotted-quad:port>
+    // The URI dev route (`platform_webos::dev::uri_product`): content = `acb part=<N> pms=<dotted-quad:port>
     // url=<http://dotted-quad:port/path>`, read once at boot. It changes which source one play is
     // certified for and nothing about the boot, so a test run still signs in and boots as always;
     // a non-DIAG trigger would suppress the who's-watching picker. It is listed here so that
     // `ci/check-package.py` greps the shipped bytes for the name.
     "plxnative-uridev",
-    // The exported-window override (`dev::uri_exported`): presence arms it, read once at boot. It
+    // The exported-window override (`platform_webos::dev::uri_exported`): presence arms it, read once at boot. It
     // changes which display path one play's backend is composed with and nothing about the boot, so
     // the tester signs in and picks a profile as always; a non-DIAG trigger would suppress the
     // who's-watching picker, and a stale file would keep suppressing it. Listed so that
@@ -487,9 +473,11 @@ pub(crate) enum WatchPartyStep {
 }
 
 #[cfg(any(test, feature = "devtriggers"))]
-pub(crate) fn watch_party_step(command: &str, relay: Option<&str>, name: Option<&str>) -> WatchPartyStep {
+pub(crate) fn watch_party_step(command: &str, relay: Option<&str>, session: Option<&plx_plex::plex::session::Session>) -> WatchPartyStep {
     use plx_owp::party::Request;
-    let Some(name) = name.filter(|name| !name.is_empty()) else { return WatchPartyStep::Wait };
+    let Some(name) = session.and_then(|session| crate::app::watch_party_ui::seat_name(session, None)) else {
+        return WatchPartyStep::Wait;
+    };
     let Some(base) = relay.filter(|base| !base.is_empty()) else {
         return WatchPartyStep::Refuse("it needs /tmp/plxnative-owprelay: a developer build never reaches the public relays");
     };
@@ -503,7 +491,7 @@ pub(crate) fn watch_party_step(command: &str, relay: Option<&str>, name: Option<
             return WatchPartyStep::Refuse("the command is create, join <code>, leave, accept or decline")
         }
     };
-    WatchPartyStep::Call { name: name.to_owned(), base: base.to_owned(), request }
+    WatchPartyStep::Call { name, base: base.to_owned(), request }
 }
 
 #[cfg(feature = "devtriggers")]
@@ -520,8 +508,8 @@ pub(crate) fn watch_party_trigger(party: &mut crate::app::watch_party::WatchPart
     let Some(command) = plx_base::devtrig::read("owp") else { return };
     let verb = command.split_whitespace().next().unwrap_or_default().to_owned();
     let relay = plx_base::devtrig::read("owprelay");
-    let name = plx_plex::plex::session::peek_settled().map(|session| session.user.title.clone());
-    match watch_party_step(&command, relay.as_deref(), name.as_deref()) {
+    let session = plx_plex::plex::session::peek_settled();
+    match watch_party_step(&command, relay.as_deref(), session.as_deref()) {
         WatchPartyStep::Wait => {}
         WatchPartyStep::Refuse(why) => {
             let _ = std::fs::remove_file(plx_base::devtrig::path("owp"));
@@ -1563,17 +1551,36 @@ mod tests {
         assert!(super::DIAG.contains(&"plxnative-update-feed"));
     }
 
-    #[test]
-    fn the_owp_trigger_never_reaches_the_public_relays() {
-        for relay in [None, Some("")] {
-            assert!(matches!(super::watch_party_step("create", relay, Some("Ann")), super::WatchPartyStep::Refuse(_)));
+    fn owp_session(title: &str, admin: &str) -> plx_plex::plex::session::Session {
+        use plx_plex::plex::session::{HomeUserRef, Session, UserRef};
+        Session {
+            account_token: "account".to_owned(),
+            user: UserRef { title: title.to_owned(), ..UserRef::default() },
+            home_users: vec![HomeUserRef { title: admin.to_owned(), admin: true, ..HomeUserRef::default() }],
+            ..Session::default()
         }
     }
 
     #[test]
-    fn the_owp_trigger_waits_for_a_seated_profile() {
-        for name in [None, Some("")] {
-            assert_eq!(super::watch_party_step("create", Some("http://192.0.2.1:8080"), name), super::WatchPartyStep::Wait);
+    fn the_owp_trigger_never_reaches_the_public_relays() {
+        for relay in [None, Some("")] {
+            assert!(matches!(super::watch_party_step("create", relay, Some(&owp_session("Ann", ""))), super::WatchPartyStep::Refuse(_)));
+        }
+    }
+
+    #[test]
+    fn the_owp_trigger_waits_for_a_signed_in_session() {
+        let signed_out = plx_plex::plex::session::Session::default();
+        for session in [None, Some(&signed_out)] {
+            assert_eq!(super::watch_party_step("create", Some("http://192.0.2.1:8080"), session), super::WatchPartyStep::Wait);
+        }
+    }
+
+    #[test]
+    fn the_owp_trigger_names_the_viewer_as_the_page_does() {
+        for (title, admin, expected) in [("Ann", "Gleb", "Ann"), ("", "Gleb", "Gleb"), ("", "", "Plyn")] {
+            let step = super::watch_party_step("create", Some("http://192.0.2.1:8080"), Some(&owp_session(title, admin)));
+            assert!(matches!(&step, super::WatchPartyStep::Call { name, .. } if name == expected), "{step:?}");
         }
     }
 
@@ -1581,7 +1588,8 @@ mod tests {
     fn the_owp_trigger_reads_every_command() {
         use plx_owp::party::Request;
         let base = Some("http://192.0.2.1:8080");
-        let request = |command: &str| match super::watch_party_step(command, base, Some("Ann")) {
+        let ann = owp_session("Ann", "");
+        let request = |command: &str| match super::watch_party_step(command, base, Some(&ann)) {
             super::WatchPartyStep::Call { request, .. } => Some(request),
             super::WatchPartyStep::Wait
             | super::WatchPartyStep::Refuse(_)
@@ -1592,7 +1600,7 @@ mod tests {
         assert_eq!(request("join K7M-Q2X"), Some(Request::Join { code: "K7M-Q2X".to_owned(), create: false }));
         assert_eq!(request("join "), None);
         assert_eq!(request("end"), None);
-        let step = |command: &str| super::watch_party_step(command, base, Some("Ann"));
+        let step = |command: &str| super::watch_party_step(command, base, Some(&ann));
         assert_eq!(step("accept"), super::WatchPartyStep::InRoom(Request::AcceptMismatch));
         assert_eq!(step("decline"), super::WatchPartyStep::InRoom(Request::DeclineMismatch));
         assert!(matches!(step("watch"), super::WatchPartyStep::Refuse(why) if why.contains("leave, accept or decline")), "the page watches now");

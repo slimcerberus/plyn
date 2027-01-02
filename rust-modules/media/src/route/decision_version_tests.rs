@@ -237,9 +237,15 @@ fn a_version_picked_by_hand_is_judged_on_its_video_bitrate() {
 fn retry_holding(part_id: i64, audio_sid: i64, sub_sid: i64) -> RetryContext {
     RetryContext {
         direct_play_mode: DirectPlayMode::Auto,
+        uri_engine: plx_plex::plex::session::UriEngine::Off,
         resume_ns: 0,
         candidate_purpose: CandidatePurpose::ReopenCurrent,
-        selection: Some(HeldSelection { part_id, audio_sid, sub_sid }),
+        selection: Some(HeldSelection {
+            part_id,
+            audio_sid,
+            sub_sid,
+            sub_put: plx_plex::plex::SubtitleSelection::stream_or_unchanged(sub_sid),
+        }),
         sub_offset_ms: 0,
         suppress_enhancement: false,
         sub_mode: SubMode::Track,
@@ -369,6 +375,31 @@ fn a_picked_version_transcodes_from_its_own_index() {
     for put in requests.iter().filter(|l| l.starts_with("PUT /library/parts/")) {
         assert!(put.starts_with("PUT /library/parts/3130"), "a selection names the picked part: {put}");
     }
+}
+
+/// The clock reader is admitted on, and opens, the version that plays. The request names the default's
+/// part; under a fixed quality the copy remux has no Original candidate to name the other one.
+#[test]
+#[cfg(feature = "devtriggers")]
+fn the_clock_reader_reads_the_version_that_plays() {
+    let (plan, _) = resolve_with("rk-4k", FOUR_K_DEFAULT, MDE_TRANSCODE_COPY, |env| {
+        env.direct_play_mode = DirectPlayMode::Disabled;
+        env.quality = Quality::P1080;
+        env.version = Some(plx_plex::plex::MediaId(3086));
+    });
+    assert!(plan.contract.remux && plan.auto_original.is_none(), "setup: a copy remux, not the Original's: {}", plan.url);
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let sid = plx_plex::plex::register_for_test("versions", "127.0.0.1", 32411, "token", "versions-client");
+    plx_plex::plex::client_for(sid).unwrap().set_link(plx_plex::plex::probe::Location::Local);
+    seed_request_for_test(&mut ps, "rk-4k");
+    ps.request.as_mut().expect("seeded").part = FOUR_K_DEFAULT.0.into();
+    test_support::apply_plan(&mut ps, plan, "rk-4k");
+    commit_subtitle_selection(&mut ps, -1, 79, true);
+    let target = side_reader_target(&ps).expect("the 1080p version's bitrate admits the reader");
+    assert!(target.clock_only());
+    assert_eq!((target.part.as_str(), target.part_kbps), ("/library/parts/3134/1/file.mkv", 2_372));
+    plx_plex::plex::reset_servers_for_test();
 }
 
 #[test]
@@ -1361,4 +1392,79 @@ fn retiring_a_trailer_preview_retires_the_session_its_decision_reserved() {
     assert!(!requests.iter().any(|line| line.contains("/:/timeline") || line.contains("/:/scrobble")),
         "a trailer writes no watch state: {requests:?}");
     plx_plex::plex::reset_servers_for_test();
+}
+
+/// VP9 originals respect `Caps::vp9_bit_depth` during URI preflight: 8-bit VP9 qualifies, while
+/// 10-bit VP9 and unknown-depth VP9 decline on an 8-bit-capped set (`UriDecline::StandardVideo`)
+/// and route to Feed / server conversion instead.
+#[test]
+fn vp9_uri_preflight_enforces_vp9_bit_depth_ceiling() {
+    use crate::route::uri_preflight::{CarrierQualifier, ProductEvidence, ResolvePort, UriDecline};
+    use plx_playback_contract::Capabilities;
+
+    const VP9_8BIT: &[u8] = br#"{"MediaContainer":{"Metadata":[{"ratingKey":"rk-v","type":"movie","duration":450000,"Media":[
+      {"id":3086,"bitrate":2372,"width":1920,"height":1080,"videoResolution":"1080","videoCodec":"vp9","audioCodec":"aac","container":"mkv",
+       "Part":[{"id":3134,"key":"/library/parts/3134/1/file.mkv","container":"mkv","Stream":[
+         {"id":31341,"streamType":1,"codec":"vp9","bitDepth":8,"index":0},
+         {"id":31342,"streamType":2,"codec":"aac","channels":2,"index":1,"languageCode":"eng","default":true,"selected":true}]}]}]}]}}"#;
+    const VP9_10BIT: &[u8] = br#"{"MediaContainer":{"Metadata":[{"ratingKey":"rk-v","type":"movie","duration":450000,"Media":[
+      {"id":3086,"bitrate":2372,"width":1920,"height":1080,"videoResolution":"1080","videoCodec":"vp9","audioCodec":"aac","container":"mkv",
+       "Part":[{"id":3134,"key":"/library/parts/3134/1/file.mkv","container":"mkv","Stream":[
+         {"id":31341,"streamType":1,"codec":"vp9","bitDepth":10,"index":0},
+         {"id":31342,"streamType":2,"codec":"aac","channels":2,"index":1,"languageCode":"eng","default":true,"selected":true}]}]}]}]}}"#;
+    const VP9_UNKNOWN_DEPTH: &[u8] = br#"{"MediaContainer":{"Metadata":[{"ratingKey":"rk-v","type":"movie","duration":450000,"Media":[
+      {"id":3086,"bitrate":2372,"width":1920,"height":1080,"videoResolution":"1080","videoCodec":"vp9","audioCodec":"aac","container":"mkv",
+       "Part":[{"id":3134,"key":"/library/parts/3134/1/file.mkv","container":"mkv","Stream":[
+         {"id":31341,"streamType":1,"codec":"vp9","index":0},
+         {"id":31342,"streamType":2,"codec":"aac","channels":2,"index":1,"languageCode":"eng","default":true,"selected":true}]}]}]}]}}"#;
+
+    let run_case = |body: &'static [u8], vp9_bit_depth: u32, name: &str| -> Plan {
+        let mut ps = crate::route::PlaybackSession::IDLE;
+        let _g = fresh_registry(&mut ps);
+        assert!(plx_net::net::global_init());
+        let all = Capabilities {
+            progressive_uri: true, hls_uri: false, packet_feed: false,
+            pause: true, seek: true, audio_track: true, subtitle_track: true,
+            audio_off: false, subtitle_off: false,
+        };
+        let (port, done, server) = versions_pms_with(body, MDE_TRANSCODE_VIDEO);
+        let sid = plx_plex::plex::register_for_test(name, "127.0.0.1", port, "token", name);
+        let mut env = ResolveEnv::snapshot(&ps,
+            plx_data::stores::metadata::MetadataStore::default().view(), sid, "rk-v");
+        env.caps = std::sync::Arc::new(plx_os::devcaps::Caps {
+            vp9: true,
+            vp9_row: (3840, 2176, 60),
+            vp9_bit_depth,
+            ..plx_os::devcaps::Caps::assumed()
+        });
+        env.uri_engine = plx_plex::plex::session::UriEngine::On;
+        env.uri_preflight_port = Some(ResolvePort::new(
+            ProductEvidence {
+                display: plx_playback_contract::uri::DisplayEvidence::ready("test"),
+                callable: all,
+                certified: all,
+            },
+            std::sync::Arc::new(CarrierQualifier),
+        ));
+        let plan = build_stream(&plx_base::task::OffFrame::for_test(), "rk-v",
+            "/library/parts/3134/1/file.mkv", "vp9", "aac", &env);
+        done.send(()).unwrap();
+        let _ = server.join().unwrap();
+        plx_plex::plex::reset_servers_for_test();
+        plan
+    };
+
+    let p8 = run_case(VP9_8BIT, 8, "vp9-8bit");
+    assert!(p8.uri_original.is_some(), "8-bit VP9 must qualify for URI: {:?}", p8.uri_decline);
+
+    let p10 = run_case(VP9_10BIT, 8, "vp9-10bit");
+    assert!(p10.uri_original.is_none(), "10-bit VP9 must decline URI on 8-bit caps");
+    assert_eq!(p10.uri_decline, Some(UriDecline::StandardVideo));
+
+    let p_unk = run_case(VP9_UNKNOWN_DEPTH, 8, "vp9-unknown");
+    assert!(p_unk.uri_original.is_none(), "unknown-depth VP9 must decline URI on 8-bit caps");
+    assert_eq!(p_unk.uri_decline, Some(UriDecline::StandardVideo));
+
+    let p10_webos4 = run_case(VP9_10BIT, 10, "vp9-10bit-webos4");
+    assert!(p10_webos4.uri_original.is_some(), "10-bit VP9 qualifies when vp9_bit_depth == 10: {:?}", p10_webos4.uri_decline);
 }

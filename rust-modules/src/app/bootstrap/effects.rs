@@ -32,7 +32,8 @@ fn home_command(command: &plx_screens::registry::HomeCmd) -> Value {
         HomeCmd::FocusGrid { row,col } => json!({"focus_grid":[row,col]}),
         HomeCmd::Hero => json!("hero"),
         HomeCmd::FocusStrip(tab) => json!({"focus_strip":match tab {
-            HomeTab::Home => "home", HomeTab::Movies => "movies", HomeTab::Shows => "shows", HomeTab::Search => "search",
+            HomeTab::Home => "home", HomeTab::Movies => "movies", HomeTab::Shows => "shows",
+            HomeTab::Videos => "videos", HomeTab::Search => "search",
             HomeTab::Watchlist => "watchlist", HomeTab::LiveTv => "livetv" }}),
         HomeCmd::Flip(delta) => json!({"flip":delta}),
         HomeCmd::SelectHero(index) => json!({"select_hero":index}),
@@ -234,6 +235,7 @@ fn content_request(request: &plx_screens::registry::ContentReq) -> Result<Value,
             ContentPanel::About => json!("about"),
             ContentPanel::Bio => json!("bio"),
             ContentPanel::CollectionAbout => json!("collection_about"),
+            ContentPanel::CatalogAbout => json!("catalog_about"),
             ContentPanel::ChannelEntry { first } => json!({"channel_entry":first}),
             ContentPanel::LiveTvFilter { chosen, anchor, .. } => json!({"livetv_filter":{"chosen":chosen.code(),"anchor":anchor}}),
         }}),
@@ -614,6 +616,7 @@ mod tests {
             (ContentReq::Panel(ContentPanel::About), json!({"panel":"about"})),
             (ContentReq::Panel(ContentPanel::Bio), json!({"panel":"bio"})),
             (ContentReq::Panel(ContentPanel::CollectionAbout), json!({"panel":"collection_about"})),
+            (ContentReq::Panel(ContentPanel::CatalogAbout), json!({"panel":"catalog_about"})),
         ];
         let mut encoded = Vec::new();
         for (request, expected) in cases {

@@ -91,7 +91,7 @@
   "browse.login.slow": "Això està trigant més del que és habitual.",
   "browse.login.title": "Inicia la sessió a Plex",
   "browse.login.instructions": "Escaneja el codi amb la càmera del telèfon o vincula manualment aquest televisor mitjançant l'adreça i el codi que es mostren aquí.",
-  "browse.search.placeholder": "Cerca a la teva biblioteca",
+  "browse.search.placeholder": "Cerca pel·lícules i sèries",
   "browse.search.one_more": "un caràcter més",
   "browse.search.recents": "CERQUES RECENTS",
   "browse.search.clear": "Esborra les cerques recents",
@@ -101,6 +101,7 @@
   "browse.search.results": "RESULTATS DE LA CERCA",
   "browse.search.your_server": "el teu servidor",
   "browse.search.shared_server": "un servidor compartit",
+  "browse.search.catalog": "Catàleg de Plex",
   "browse.home.loading": "Carregant la teva biblioteca…",
   "browse.login.failed": "No s'ha pogut iniciar la sessió",
   "browse.login.finding": "Cercant el teu servidor…",
@@ -322,6 +323,14 @@
     "many": "{count} canals",
     "other": "{count} canals"
   },
+  "browse.kind.other_videos": "Altres vídeos",
+  "browse.kind.videos": "Vídeos",
+  "browse.library.videos": {
+    "one": "{count} vídeo",
+    "many": "{count} vídeos",
+    "other": "{count} vídeos"
+  },
+  "browse.library.no_videos": "No hi ha vídeos a {library}",
   "browse.server_setup.title": "Connecta amb el teu servidor Plex",
   "browse.server_setup.instructions": "Cerca un servidor a la xarxa o introdueix-ne l'adreça local.",
   "browse.server_setup.address": "Adreça del servidor",

@@ -839,8 +839,9 @@ pub const SCRUB_LOST_MS: u32 = 400; // holding but no repeat this long → lost 
 /// thumb cannot release and press again that fast, so a same-direction `Down` inside this window
 /// is the same hold. Short enough that a true release lands imperceptibly later.
 pub const SCRUB_RELEASE_DEBOUNCE_MS: u32 = 50;
-/// How long the lost-keyup net waits after such a bounce: the re-press restarts the remote's
-/// ~500 ms auto-repeat delay (measured 499-519 ms), so no repeat can arrive sooner.
+/// How long the lost-keyup net waits after such a bounce, or before a hold's first repeat:
+/// the press starts the remote's ~500 ms auto-repeat delay (measured 499-519 ms), so no repeat can
+/// arrive sooner.
 pub const SCRUB_REPEAT_RESTART_MS: u32 = 700;
 
 /// Sets the Skip interval for one test and puts the prior value back on drop. The caller holds
@@ -871,6 +872,94 @@ pub fn scrub_clamp_target(ns: i64, duration_ns: i64) -> i64 {
         cap
     } else {
         ns
+    }
+}
+
+/// How long a live route refusal or withheld-subtitle notice stands in the player HUD kicker.
+pub const ROUTE_NOTICE_MS: u32 = 5_000;
+
+/// Localized HUD kicker sentence for a user-visible route notice.
+pub fn route_notice_text(kind: plx_media::route::RouteNoticeKind) -> &'static str {
+    use plx_media::route::{RefusalCause, RouteNoticeKind};
+    use plx_os::i18n::msg;
+    match kind {
+        RouteNoticeKind::SubtitleRefused(RefusalCause::StreamLimit)
+        | RouteNoticeKind::AudioRefused(RefusalCause::StreamLimit)
+        | RouteNoticeKind::QualityRefused(RefusalCause::StreamLimit)
+        | RouteNoticeKind::EnhancementRefused(RefusalCause::StreamLimit)
+        | RouteNoticeKind::ChangeRefused(RefusalCause::StreamLimit) => {
+            msg::widgets_player_refused_stream_limit()
+        }
+        RouteNoticeKind::SubtitleRefused(RefusalCause::VideoTranscodingOff)
+        | RouteNoticeKind::AudioRefused(RefusalCause::VideoTranscodingOff)
+        | RouteNoticeKind::QualityRefused(RefusalCause::VideoTranscodingOff)
+        | RouteNoticeKind::EnhancementRefused(RefusalCause::VideoTranscodingOff)
+        | RouteNoticeKind::ChangeRefused(RefusalCause::VideoTranscodingOff) => {
+            msg::widgets_player_refused_video_transcoding_off()
+        }
+        RouteNoticeKind::SubtitleRefused(RefusalCause::VideoTranscodingLimit)
+        | RouteNoticeKind::AudioRefused(RefusalCause::VideoTranscodingLimit)
+        | RouteNoticeKind::QualityRefused(RefusalCause::VideoTranscodingLimit)
+        | RouteNoticeKind::EnhancementRefused(RefusalCause::VideoTranscodingLimit)
+        | RouteNoticeKind::ChangeRefused(RefusalCause::VideoTranscodingLimit) => {
+            msg::widgets_player_refused_video_transcoding_limit()
+        }
+        RouteNoticeKind::SubtitleRefused(_) => msg::widgets_player_refused_subtitles(),
+        RouteNoticeKind::AudioRefused(_) => msg::widgets_player_refused_audio(),
+        RouteNoticeKind::QualityRefused(_) => msg::widgets_player_refused_quality(),
+        RouteNoticeKind::EnhancementRefused(_) => msg::widgets_tracks_enh_reason_refused(),
+        RouteNoticeKind::ChangeRefused(_) => msg::widgets_player_refused_change(),
+        RouteNoticeKind::PreselectedSubtitleWithheld => msg::widgets_tracks_sub_selected_note(),
+    }
+}
+
+/// Pure, tick-driven lifetime tracker for the player HUD's one-shot route notice (reuses the same
+/// compiled HUD kicker slot as `watch_party::LineShown`, without reading wall time).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RouteNoticeShown {
+    last_serial: u64,
+    kind: Option<plx_media::route::RouteNoticeKind>,
+    until: u32,
+}
+
+impl RouteNoticeShown {
+    /// Observe the session's published notice on this tick; returns `true` when a brand-new notice
+    /// armed so the player screen wakes the HUD and invalidates.
+    ///
+    /// When the session clears its published notice (e.g. `retire_stopped_playback` or a new
+    /// playback request on a reused `PlayerScreen` during Next/Previous queue navigation), any
+    /// cached notice is cleared immediately so an older item's warning cannot linger over the next
+    /// item's loading screen.
+    pub fn follow(&mut self, notice: Option<plx_media::route::RouteNotice>, now: u32) -> bool {
+        let Some(notice) = notice else {
+            self.clear();
+            return false;
+        };
+        if notice.serial == self.last_serial {
+            return false;
+        }
+        self.last_serial = notice.serial;
+        self.kind = Some(notice.kind);
+        self.until = now.wrapping_add(ROUTE_NOTICE_MS).max(1);
+        true
+    }
+
+    /// The localized notice sentence while it is live at `now`, else `None`.
+    pub fn shown(&self, now: u32) -> Option<&'static str> {
+        let live = self.until != 0 && (self.until.wrapping_sub(now) as i32) > 0;
+        live.then_some(self.kind?).map(route_notice_text)
+    }
+
+    /// Stable fingerprint token: the notice's serial while live, `0` when expired or absent.
+    pub fn active_serial(&self, now: u32) -> u64 {
+        if self.shown(now).is_some() { self.last_serial } else { 0 }
+    }
+
+    /// Clear any active notice on playback stop (keeps `last_serial` so an older session's notice
+    /// cannot re-arm).
+    pub fn clear(&mut self) {
+        self.kind = None;
+        self.until = 0;
     }
 }
 

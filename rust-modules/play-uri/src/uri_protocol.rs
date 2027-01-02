@@ -359,6 +359,8 @@ pub struct Message {
     pub(crate) error_text: Option<String>,
     pub(crate) current_time: Option<i64>,
     pub(crate) dims: Option<(u32, u32)>,
+    /// `videoInfo.hdrType`, the service's name for the picture's range (`DolbyVision`, `HDR10`, `none`).
+    pub(crate) hdr_type: Option<String>,
     pub(crate) dropped: Option<u64>,
     /// Supported explicit events only; `seen` is the diagnostic projection.
     pub(crate) normalized: Vec<Ev>,
@@ -377,14 +379,14 @@ pub struct Message {
     /// The audio track the service says is selected (`audioInfo.track`). The 4.5 service names it
     /// at load, before any selection, and sends no `trackSelected` for one that changes nothing.
     pub(crate) audio_track: Option<i64>,
-    pub(crate) reply_request: Option<plx_os::tv::uri::RequestId>,
+    pub(crate) reply_request: Option<plx_acb::uri::RequestId>,
     pub(crate) reply_track: Option<&'static str>,
     pub(crate) confirmed_track: Option<&'static str>,
     /// The Seek request this message's `seekDone` reports landed, and whether that request's own
     /// reply had been acknowledged when it did (only the lifecycle, which owns the requests, fills
     /// it). The 4.5 service answers a seek call with a plain reply that carries no `seekDone`: the
     /// `seekDone` is the subscription's own event, so it is attributed, not read off the reply.
-    pub(crate) landed_seek: Option<(plx_os::tv::uri::RequestId, bool)>,
+    pub(crate) landed_seek: Option<(plx_acb::uri::RequestId, bool)>,
 }
 
 /// A typed diagnostic scalar: numbers, booleans, a finite codec/HDR vocabulary, and
@@ -506,6 +508,11 @@ pub fn parse_event(payload: &str) -> Message {
     message.current_time = object.get("currentTime").and_then(current_time_of);
     message.video_info = object.get("videoInfo").and_then(VideoFacts::decode);
     message.ls2_video = object.get("videoInfo").and_then(Ls2VideoInfo::decode);
+    message.hdr_type = object.get("videoInfo").and_then(|info| info.get("hdrType"))
+        .and_then(Value::as_str)
+        // One bare word, as the service spells it, so it can also be logged as it is.
+        .filter(|name| name.len() <= 24 && name.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_owned);
     if let Some(source) = object.get("sourceInfo").filter(|value| value.is_object()) {
         if let (Some(id), Some(video)) = (source.get("context").and_then(Value::as_str), source.get("video").and_then(VideoFacts::decode)) {
             message.acb_source = Some(AcbSource {media_id: id.into(), video, text: source.to_string(), derived: false});

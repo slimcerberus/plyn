@@ -418,8 +418,17 @@ impl DemuxMedia for FeedDemuxMedia {
             DemuxEffect::SideAnchor(anchor) => {
                 *FEED_SHARED.side_anchor.lock().unwrap_or_else(|e| e.into_inner()) = anchor;
             }
+            DemuxEffect::CarriedSubtitle(ordinal) => {
+                FEED_SHARED.carried_sub_ordinal.store(ordinal.unwrap_or(-1), Ordering::Release);
+            }
             DemuxEffect::ContainerHdr(hdr) => {
                 *FEED_SHARED.container_hdr.lock().unwrap() = hdr;
+            }
+            DemuxEffect::StreamFacts(config) => {
+                *FEED_SHARED
+                    .probed_stream_config
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(config);
             }
             DemuxEffect::FirstAudioPts(pts) =>
                 FEED_SHARED.first_audio_pts.store(pts, Ordering::Release),
@@ -428,6 +437,7 @@ impl DemuxMedia for FeedDemuxMedia {
             DemuxEffect::NetworkBytes(bytes) => { FEED_SHARED.dg_net_rx.fetch_add(bytes, Ordering::Relaxed); }
             DemuxEffect::DurationNs(ns) => FEED_SHARED.duration_ns.store(ns, Ordering::Relaxed),
             DemuxEffect::VideoRaster { width, height } => FEED_SHARED.publish_video_raster(width, height),
+            DemuxEffect::NativeAudioRate { hz } => FEED_SHARED.dg_native_audio_rate.store(hz, Ordering::Relaxed),
             DemuxEffect::VideoTailNs(ns) => FEED_SHARED.hls_video_tail_ns.store(ns, Ordering::Release),
             DemuxEffect::AudioTailNs(ns) => FEED_SHARED.hls_audio_tail_ns.store(ns, Ordering::Release),
             DemuxEffect::AudioExpected(expected) => FEED_SHARED.hls_audio_expected.store(expected, Ordering::Release),
@@ -456,6 +466,7 @@ mod tests {
     struct NoCaptions;
     impl DemuxSubtitle for NoCaptions {
         fn plan(&mut self, _: &[TrackInfo]) -> Vec<DecodeKind> { Vec::new() }
+        fn plan_carried(&mut self, _: &TrackInfo, _: i32, _: i64) -> Vec<DecodeKind> { Vec::new() }
         fn max_header_bytes(&self) -> usize { 0 }
         fn begin_sources(&mut self, _: &str, _: Manifest) -> Option<u64> { None }
         fn record_tracks(&self) {}
@@ -666,5 +677,21 @@ mod tests {
         assert_ne!(FEED_SHARED.hls_prime_runway_ms.load(Ordering::Acquire), 77);
         next.media().publish(DemuxEffect::PrimeRunway(77));
         assert_eq!(FEED_SHARED.hls_prime_runway_ms.load(Ordering::Acquire), 77);
+    }
+
+    #[test]
+    fn native_audio_rate_publication_lands_and_resets() {
+        let _serial = plx_base::testlock::serial();
+        let _reset = ResetSession;
+        FEED_SHARED.reset_session();
+        assert_eq!(FEED_SHARED.dg_native_audio_rate.load(Ordering::Relaxed), 0);
+        let epoch = FEED_SHARED.begin_native_session().expect("native epoch");
+        let mut session = capture(AttemptId::new(9, 1), epoch);
+        session.media().publish(DemuxEffect::NativeAudioRate { hz: 96_000 });
+        assert_eq!(FEED_SHARED.dg_native_audio_rate.load(Ordering::Relaxed), 96_000);
+        FEED_SHARED.reset_session();
+        assert_eq!(FEED_SHARED.dg_native_audio_rate.load(Ordering::Relaxed), 0);
+        session.media().publish(DemuxEffect::NativeAudioRate { hz: 48_000 });
+        assert_eq!(FEED_SHARED.dg_native_audio_rate.load(Ordering::Relaxed), 0, "retired open cannot write rate");
     }
 }

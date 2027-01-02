@@ -24,7 +24,14 @@
 compile_error!("native playback requires play-uri or play-feed");
 #[cfg(all(target_arch = "arm", target_os = "linux", not(feature = "sim")))]
 mod crash_capture;
+#[cfg(all(feature = "devtriggers", feature = "play-uri"))]
+mod dev;
 mod keymanager;
+mod media;
+#[cfg(all(test, feature = "sim", feature = "play-feed", feature = "play-uri", feature = "test-support"))]
+mod media_tests;
+#[cfg(all(test, feature = "play-feed", feature = "test-support"))]
+mod starfish_player_tests;
 mod port;
 mod system;
 mod webos;

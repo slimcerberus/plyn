@@ -117,7 +117,7 @@
   "settings.legal.privacy.responsible": "对 PLYN 数据负责",
   "settings.legal.privacy.responsible_body": "Gleb Linnik 仅对 Plyn 本地存储的数据以及你选择分享的可选报告负责。",
   "settings.legal.privacy.plex": "PLEX 服务",
-  "settings.legal.privacy.plex_body": "Plyn 是 Plex 的独立客户端。为了让你登录、发现服务器并提供 Plex 账户功能，应用会直接与 Plex 服务通信。Plex 依据其自身的隐私政策处理这些服务收到的信息。Plyn 的开发者不会收到这些信息。\n\n继续观看封面图。对于继续观看栏目中的每个标题，Plyn 会向 Plex 的目录（discover.provider.plex.tv）请求该标题自带的封面图。该请求携带标题的 Plex 目录标识符（你的 Plex Media Server 会随标题一并列出）、应用语言、应用的客户端标识符，以及——仅当个人资料拥有时——其 Plex 账户令牌，因此它会告知 Plex 当前所用个人资料的继续观看栏目中有哪些标题。随后你的 Plex Media Server 会自行从 Plex 应答所指的图片主机获取图片。请求会在以下情况发出：标题卡片首次显示且此电视没有为它保存的应答时；保存的应答超过一天且卡片显示时；在之后启动或切换个人资料后早先的尝试未保存任何内容时，以及在 Plex 目录无法访问后卡片再次显示时（无法访问期间最多每 45 秒一次）；以及在已保存的封面图因腾出空间、退出登录或更改应用语言而被移除后。Plyn 的开发者不会收到这些请求。",
+  "settings.legal.privacy.plex_body": "Plyn 是 Plex 的独立客户端。为了让你登录、发现服务器并提供 Plex 账户功能，应用会直接与 Plex 服务通信。Plex 依据其自身的隐私政策处理这些服务收到的信息。Plyn 的开发者不会收到这些信息。\n\n继续观看封面图。对于继续观看栏目中的每个标题，Plyn 会向 Plex 的目录（discover.provider.plex.tv）请求该标题自带的封面图。该请求携带标题的 Plex 目录标识符（你的 Plex Media Server 会随标题一并列出）、应用语言、应用的客户端标识符，以及——仅当个人资料拥有时——其 Plex 账户令牌，因此它会告知 Plex 当前所用个人资料的继续观看栏目中有哪些标题。随后你的 Plex Media Server 会自行从 Plex 应答所指的图片主机获取图片。请求会在以下情况发出：标题卡片首次显示且此电视没有为它保存的应答时；保存的应答超过一天且卡片显示时；在之后启动或切换个人资料后早先的尝试未保存任何内容时，以及在 Plex 目录无法访问后卡片再次显示时（无法访问期间最多每 45 秒一次）；以及在已保存的封面图因腾出空间、退出登录或更改应用语言而被移除后。Plyn 的开发者不会收到这些请求。\n\n搜索。在使用带有 Plex 账户的个人资料时，Plyn 还会向 Plex 的目录（discover.provider.plex.tv）请求与你在搜索中输入的内容相匹配的电影和剧集，以便显示你的服务器上没有的标题。该请求在你停止输入后发出，携带搜索文本、应用的客户端标识符以及该个人资料的 Plex 账户令牌，因此它会告知 Plex 该个人资料搜索了什么。随后，回应了此次搜索的某台 Plex Media Server（可能是他人共享给你的服务器）会自行从 Plex 应答所指的图片主机获取所显示标题的海报。没有 Plex 账户的个人资料不会发送任何内容。Plyn 的开发者不会收到这些请求。\n\n你的服务器上没有的标题。当你打开一部你的服务器都没有的电影或剧集的页面时，Plyn 会向 Plex 的目录（discover.provider.plex.tv）请求该标题的信息。该请求携带该标题的目录标识符、应用的客户端标识符以及该个人资料的 Plex 账户令牌，因此它会告知 Plex 打开了哪个标题。随后，你的某台 Plex Media Server（可能是他人共享给你的服务器）会自行从 Plex 应答所指的图片主机获取该标题的图片（背景、标志和演员照片）。没有 Plex 账户的个人资料不会发送任何内容。Plyn 的开发者不会收到这些请求。",
   "settings.legal.privacy.plex_link": "Plex 隐私政策：https://www.plex.tv/about/privacy-legal/",
   "settings.legal.privacy.servers": "PLEX MEDIA SERVER",
   "settings.legal.privacy.servers_body": "为浏览和播放媒体、更新观看进度并使用服务器功能，Plyn 会直接与你选择的 Plex Media Server 通信。这些请求由所选服务器及其运营者处理。Plyn 的开发者不会收到它们。",
@@ -245,6 +245,11 @@
   "settings.audio.prefer_regular.short": "优先非强制",
   "settings.audio.prefer_forced": "优先强制字幕",
   "settings.audio.prefer_forced.short": "优先强制",
+  "settings.audio.group_profile": "当前个人资料",
+  "settings.audio.automatic_forced": "按音轨语言显示强制字幕",
+  "settings.audio.automatic_forced.copy": "使用与当前音轨语言相符的强制字幕。没有匹配项时不显示字幕，绝不使用完整字幕。仅在此电视上生效，不更改 Plex 账户。播放器中或播放前的选择、记住的剧集字幕设置以及已选的外部字幕优先。",
+  "settings.audio.local_override_detail": "此电视不使用此设置",
+  "settings.audio.local_override_focus": "这些设置仍会与 Plex 同步，供其他应用使用。在此电视上，按音轨语言显示强制字幕优先于 Plex 的自动设置。",
   "settings.audio.only_forced": "仅强制字幕",
   "settings.audio.only_forced.short": "仅强制",
   "settings.audio.only_regular": "仅非强制字幕",
@@ -420,7 +425,7 @@
   "settings.playback.intro_skip.copy": "“已禁用”会隐藏跳过按钮。“手动”提供“跳过片头”。“自动”在五秒后跳过，除非你选择“观看片头”。按此个人资料保存。",
   "settings.playback.credits_skip.copy": "“已禁用”会隐藏“跳过片尾”。“手动”保留当前片尾控件。“自动”在五秒后跳过，除非你选择“观看片尾”。下一集设置仍控制接下来播放什么；其“接下来播放”倒计时是独立的。",
   "settings.playback.receiver_audio": "功放音频直通",
-  "settings.playback.receiver_audio.copy": "需直接播放“自动”和“标准”。DTS 5.1：webOS 5/6 ARC/光纤。eARC（DTS-HD MA/DTS:X、TrueHD/Atmos）：webOS 6 root 与 earc_route。输出变化时停止并重开。",
+  "settings.playback.receiver_audio.copy": "需直接播放“自动”和“标准”。DTS 5.1：webOS 5/6 ARC/光纤。eARC（DTS-HD MA/DTS:X、TrueHD/Atmos）：webOS 6 (26: TrueHD) root 与 earc_route。输出变化时停止并重开。",
   "settings.playback.receiver_audio.off": "关",
   "settings.playback.receiver_audio.core": "DTS 5.1 核心",
   "settings.playback.receiver_audio.hbr": "高码率 eARC",
@@ -434,5 +439,5 @@
   "settings.audio.group_subtitles": "字幕",
   "settings.audio.group_style": "样式",
   "settings.playback.overridden_value": "已覆盖",
-  "settings.audio.page_copy": "音频和字幕语言偏好会与你的 Plex 账户同步。播放设置属于每个个人资料。"
+  "settings.audio.page_copy": "音频和字幕语言偏好会与你的 Plex 账户同步。此个人资料和样式仅在此电视上生效。"
 }

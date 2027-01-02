@@ -754,7 +754,7 @@ fn content_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, reques
                 // The page's own press frame captured `ret`, so it rides the request rather than
                 // being re-read at the commit: the user can still move focus during the dip, and
                 // BACK must return them to where they pressed.
-                bridge::nav_push_with_return(&mut app.pages, AppArg::Content(arg), ret);
+                bridge::push_content(app.pages, app.bridge, arg, None, ret);
             }
             ContentReq::Present(arg) => {
                 halt_screen_preview(app);
@@ -987,7 +987,7 @@ fn home_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, request: 
             return activate_home_item(app, source, entry, sid, &rk, None, ret, now),
         HomeReq::ItemMenu { sid, rk } => {
             let snapshot = app.bridge.hubs_snapshot();
-            let Some(item) = home_item(snapshot.view(), sid, &rk)
+            let Some(item) = snapshot.view().find(sid, &rk)
                 .filter(|item| plx_screens::item_menu::has_actions(item)) else { return AppCommandOutcome::Refused };
             let from_deck = home_menu_from_deck(&ret);
             let opener = app.bridge.home_opener(app.pages, entry, ret.focus);
@@ -998,12 +998,6 @@ fn home_command(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, request: 
         }
     }
     AppCommandOutcome::Completed
-}
-
-fn home_item<'a>(view: plx_data::pms::HubsView<'a>, sid: plx_plex::plex::ServerId, rk: &str) -> Option<&'a plx_data::pms::PmsMovie> {
-    (0..view.hub_count()).find_map(|i| view.hub(i)?.items.iter()
-        .find(|item| plx_plex::plex::same_item((item.sid, &item.rk), (sid, rk)))
-        .map(|item| &**item))
 }
 
 /// Resolve identity against the retained selected item, never against the current server.
@@ -1054,6 +1048,19 @@ pub(crate) fn execute_search_command(
             let Some((item, _)) = rig.search_selection(pages, entry, ret.focus) else { return AppCommandOutcome::Refused };
             let Some(target) = search_target(&item, &request) else { return AppCommandOutcome::Refused };
             bridge::nav_push_with_return(pages, target, ret);
+        }
+        // A catalog title: its catalog page, or on a hold its Watchlist menu, for the title the page
+        // still shows at the press's focus (by catalog id, never by position).
+        SearchReq::Catalog { hex } => {
+            let Some((hit, _)) = rig.search_catalog_selection(pages, entry, ret.focus).filter(|(hit, _)| hit.hex == *hex)
+                else { return AppCommandOutcome::Refused };
+            bridge::open_catalog(pages, hit.hex, Some(ret));
+        }
+        SearchReq::CatalogMenu { hex } => {
+            let Some((hit, opener)) = rig.search_catalog_selection(pages, entry, ret.focus).filter(|(hit, _)| hit.hex == *hex)
+                else { return AppCommandOutcome::Refused };
+            let arg = rig.search_catalog_menu_arg(&hit, entry, ret.focus, opener.rect);
+            bridge::open_item_menu(pages, arg);
         }
         SearchReq::ItemMenu { sid, rk } => {
             let Some((plx_data::search::Item::Media(item), opener)) = rig.search_selection(pages, entry, ret.focus)
@@ -1371,12 +1378,7 @@ fn home_tab_available(
     tab: HomeTab,
 ) -> bool {
     if tab == HomeTab::LiveTv { return live_tv; }
-    let kind = match tab {
-        HomeTab::Movies => Some(plx_data::stores::browse::SecKind::Movie),
-        HomeTab::Shows => Some(plx_data::stores::browse::SecKind::Show),
-        _ => None,
-    };
-    kind.is_none_or(|kind| directory.tab_of_kind(kind).is_some())
+    tab.section().is_none_or(|kind| directory.tab_of_kind(kind).is_some())
 }
 
 /// **The Library pages' publication gate**: may the store land the hubs it staged, this frame?
@@ -1634,9 +1636,26 @@ mod library_publication_tests {
 
         assert!(home_tab_available(directory.view(), false, HomeTab::Movies));
         assert!(!home_tab_available(directory.view(), false, HomeTab::Shows));
+        assert!(!home_tab_available(directory.view(), false, HomeTab::Videos));
         assert!(home_tab_available(directory.view(), false, HomeTab::Home));
         assert!(!home_tab_available(directory.view(), false, HomeTab::LiveTv));
         assert!(home_tab_available(directory.view(), true, HomeTab::LiveTv));
+        let with_videos = plx_data::stores::browse::DirectorySnapshot::fixture(7, 0, vec![
+            plx_data::stores::browse::SectionView {
+                sid: Some(sid),
+                key: 12,
+                kind: plx_data::stores::browse::SecKind::Video,
+                row: plx_data::stores::browse::SrcRow {
+                    section: 0,
+                    title: "Other Videos".into(),
+                    pinned: true,
+                    current: true,
+                    ..Default::default()
+                },
+            },
+        ]);
+        assert!(home_tab_available(with_videos.view(), false, HomeTab::Videos));
+        assert!(!home_tab_available(with_videos.view(), false, HomeTab::Movies));
     }
 
     #[test]
@@ -2903,7 +2922,7 @@ fn activate_home_item(app: &mut ScreenCommandApp<'_, '_>, source: MachineId, ent
     sid: plx_plex::plex::ServerId, rk: &str, resume_ns: Option<i64>, ret: ReturnState<u32, PageMemory>, now: u32,
 ) -> plx_machine::machine::AppCommandOutcome {
     let snapshot = app.bridge.hubs_snapshot();
-    let Some(mut item) = home_item(snapshot.view(), sid, rk).cloned() else {
+    let Some(mut item) = snapshot.view().find(sid, rk).cloned() else {
         return plx_machine::machine::AppCommandOutcome::Refused;
     };
     if let Some(resume_ns) = resume_ns { item.resume_ms = resume_ns.max(0) / 1_000_000; }

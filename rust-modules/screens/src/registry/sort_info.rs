@@ -1,5 +1,5 @@
 //! **The sort value of a Library grid** (Settings > Libraries > Under posters > Sort value): while a
-//! movie or TV show library's grid (its movies, shows, seasons or episodes) is sorted by something
+//! movie, TV show or Other Videos library's grid (its movies, shows, videos, seasons or episodes) is sorted by something
 //! other than Title or Random, every card shows the one fact it is sorted by on one line under it
 //! ([`label`], drawn by `plx_ui::card_row::draw_sort_value`).
 //! The facts come from the listing the grid already holds (`PmsMovie` and its `SortInfo`, which a show,
@@ -290,8 +290,8 @@ mod tests {
         form.replace("{count}", &count.to_string()).replace(' ', "\u{a0}")
     }
 
-    /// "N <noun>" in every shipped language's plural categories: the line a count draws is the language's
-    /// own catalogue phrase for the count's category with a no-break space between number and noun, and
+    /// The count line in every shipped language's plural categories: the line a count draws is the language's
+    /// own catalogue phrase for the count's category with every space a no-break space, and
     /// the counts cross the plural boundaries (one / other, and one / few / many by the last digits) so a
     /// form pinned to the wrong category, or one rule for every language, shows. `line` words a count
     /// through the code under test; 0 is not asked (nothing draws at 0).
@@ -304,7 +304,11 @@ mod tests {
             for n in counts {
                 let drawn = line(n);
                 assert_eq!(drawn, catalogue_phrase(&entry, n), "{preference:?} {n}");
-                assert!(drawn.starts_with(&format!("{n}\u{a0}")) && !drawn.contains(' '), "{preference:?} {n}: {drawn:?}");
+                // Korean writes a counter against the number and may put the noun first ("1회 재생",
+                // "에피소드 1개"), so there the line only has to name the number and never break.
+                let leads = drawn.starts_with(&format!("{n}\u{a0}"));
+                assert!(leads || (preference == Preference::Ko && drawn.contains(&n.to_string())), "{preference:?} {n}: {drawn:?}");
+                assert!(!drawn.contains(' '), "{preference:?} {n}: {drawn:?}");
                 categories.insert(format!("{:?}", plx_os::i18n::current().plural(i64::from(n))));
             }
             // `many` in Spanish, Catalan, French, Italian and Portuguese is the millions alone. A line is
@@ -313,22 +317,22 @@ mod tests {
             categories.insert(format!("{:?}", plx_os::i18n::current().plural(1_000_000)));
             let language = plx_os::i18n::current().language();
             let declared = Language::PLURALS.iter().find(|(l, _)| *l == language).expect("declared plurals").1;
-            assert_counts_meet_every_declared_category(&format!("{preference:?}"), &categories, declared);
+            assert_counts_meet_every_declared_category(language.tag(), &categories, declared);
         }
     }
 
     /// The counts reach only plural categories the language declares in `languages.json`, and every
-    /// declared category but `other` at least once. `other` is exempt because some languages reach it
-    /// with fractions alone (Belarusian, Russian and Polish whole numbers are one, few or many), and a
-    /// catalogue entry always carries it anyway. One rule for every plural system (one/other,
+    /// declared category except the one reserved for fractions. Czech uses `many` only for fractions
+    /// and `other` for whole numbers such as 5. Belarusian, Russian and Polish instead reserve `other`
+    /// for fractions. One rule for every plural system (one/other,
     /// one/many/other where `many` is the millions, one/few/many/other, one/few/other, one/two/few/other,
-    /// and `other` alone for a language with no cardinal distinction, Chinese), never a guess that
+    /// and `other` alone for a language with no cardinal distinction, Chinese and Korean), never a guess that
     /// one category implies another (#1463).
     fn assert_counts_meet_every_declared_category(language: &str, categories: &std::collections::BTreeSet<String>,
         declared: &[&str]) {
         let reached: std::collections::BTreeSet<String> = categories.iter().map(|c| c.to_lowercase()).collect();
         let declared: std::collections::BTreeSet<String> = declared.iter().map(|c| c.to_string()).collect();
-        // A language whose whole cardinal system is `other` (Chinese) reaches exactly that one
+        // A language whose whole cardinal system is `other` (Chinese, Korean) reaches exactly that one
         // category; every other system must show at least two, or one rule is being applied to all
         // of them and a pinned form would go unnoticed.
         if declared.len() == 1 && declared.contains("other") {
@@ -338,7 +342,8 @@ mod tests {
         }
         let undeclared: Vec<_> = reached.difference(&declared).collect();
         assert!(undeclared.is_empty(), "{language}: the counts reach undeclared categories {undeclared:?}");
-        let unreached: Vec<_> = declared.iter().filter(|c| *c != "other" && !reached.contains(*c)).collect();
+        let exempt = if language == "cs" { "many" } else { "other" };
+        let unreached: Vec<_> = declared.iter().filter(|c| *c != exempt && !reached.contains(*c)).collect();
         assert!(unreached.is_empty(), "{language}: the counts never reach the declared categories {unreached:?}");
     }
 
@@ -346,17 +351,19 @@ mod tests {
     #[test]
     fn a_language_with_few_but_no_many_meets_the_rule() {
         let set = |cs: &[&str]| cs.iter().map(|c| c.to_string()).collect::<std::collections::BTreeSet<_>>();
+        assert_counts_meet_every_declared_category("cs", &set(&["One", "Few", "Other"]), &["one", "few", "many", "other"]);
         assert_counts_meet_every_declared_category("hr", &set(&["One", "Few", "Other"]), &["one", "few", "other"]);
         assert_counts_meet_every_declared_category("sl", &set(&["One", "Two", "Few", "Other"]), &["one", "two", "few", "other"]);
         assert_counts_meet_every_declared_category("ru", &set(&["One", "Few", "Many"]), &["one", "few", "many", "other"]);
     }
 
-    /// Chinese declares `other` alone: one reached category is the correct answer there, and a
-    /// second one would mean the locale's rule is not Chinese's.
+    /// Chinese and Korean declare `other` alone: one reached category is the correct answer there, and
+    /// a second one would mean the locale's rule is not the language's.
     #[test]
     fn a_language_with_only_other_meets_the_rule() {
         let set = |cs: &[&str]| cs.iter().map(|c| c.to_string()).collect::<std::collections::BTreeSet<_>>();
         assert_counts_meet_every_declared_category("zh", &set(&["Other"]), &["other"]);
+        assert_counts_meet_every_declared_category("ko", &set(&["Other"]), &["other"]);
     }
 
     #[test]

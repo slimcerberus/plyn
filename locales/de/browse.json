@@ -91,7 +91,7 @@
   "browse.login.slow": "Das dauert länger als üblich.",
   "browse.login.title": "Bei Plex anmelden",
   "browse.login.instructions": "Scanne den Code mit der Kamera deines Smartphones oder verknüpfe diesen Fernseher manuell über die hier angezeigte Adresse und den Code.",
-  "browse.search.placeholder": "Mediathek durchsuchen",
+  "browse.search.placeholder": "Filme & Serien suchen",
   "browse.search.one_more": "noch ein Zeichen",
   "browse.search.recents": "LETZTE SUCHANFRAGEN",
   "browse.search.clear": "Letzte Suchanfragen löschen",
@@ -101,6 +101,7 @@
   "browse.search.results": "SUCHERGEBNISSE",
   "browse.search.your_server": "dein Server",
   "browse.search.shared_server": "ein geteilter Server",
+  "browse.search.catalog": "Plex-Katalog",
   "browse.home.loading": "Deine Mediathek wird geladen …",
   "browse.login.failed": "Anmeldung fehlgeschlagen",
   "browse.login.finding": "Dein Server wird gesucht …",
@@ -309,6 +310,13 @@
     "one": "{count} Sender",
     "other": "{count} Sender"
   },
+  "browse.kind.other_videos": "Andere Videos",
+  "browse.kind.videos": "Videos",
+  "browse.library.videos": {
+    "one": "{count} Video",
+    "other": "{count} Videos"
+  },
+  "browse.library.no_videos": "Keine Videos in {library}",
   "browse.server_setup.title": "Mit deinem Plex Media Server verbinden",
   "browse.server_setup.instructions": "Finde einen Server im Netzwerk oder gib seine lokale Adresse ein.",
   "browse.server_setup.address": "Serveradresse",

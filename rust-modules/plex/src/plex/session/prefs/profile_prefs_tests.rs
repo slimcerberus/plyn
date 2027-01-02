@@ -72,6 +72,7 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
         trailer_autoplay: Some(false),
         detail_autoplay: Some(DetailAutoplay::ThemeMusic),
         hud_end_time: Some(false),
+        automatic_forced_subtitles: Some(true),
         hud_selection: Some("com.example.hud".into()),
         // A capability plex.tv granted, not a setting: it has no row and no legacy fallback, so it stays absent here.
         marker_grants: None,
@@ -85,11 +86,43 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
         .filter(|d| d.fallback == Fallback::LegacyInstallKey)
         .map(|d| d.key.to_string())
         .collect();
-    assert_eq!(rows.len(), 25, "every per-profile setting has a legacy fallback");
+    assert_eq!(rows.len(), 26, "including the automatic forced-subtitles setting's legacy fallback");
     assert_eq!(fields, rows, "ProfilePrefs and the rows with a legacy fallback drifted");
     assert!(effective::<HudEndTimePref>(&Preferences::default(), None), "a profile with no pick defaults the end-time label on");
     assert!(!effective::<HudEndTimePref>(&Preferences::default(), Some(&full)), "a profile's explicit OFF overrides the default");
     assert!(DESCRIPTORS.iter().filter(|d| d.fallback == Fallback::LegacyInstallKey).all(|d| d.scope == Scope::Profile));
+}
+
+#[test]
+fn fill_absent_preserves_explicit_automatic_forced_subtitles() {
+    for (current, incoming, expected) in [
+        (None, Some(true), Some(true)),
+        (None, Some(false), Some(false)),
+        (Some(false), Some(true), Some(false)),
+    ] {
+        let mut dest = ProfilePrefs { automatic_forced_subtitles: current, ..Default::default() };
+        let src = ProfilePrefs { automatic_forced_subtitles: incoming, ..Default::default() };
+        fill_absent(&mut dest, &src);
+        assert_eq!(dest.automatic_forced_subtitles, expected);
+    }
+}
+
+#[test]
+fn automatic_forced_subtitles_fall_back_only_without_an_own_pick() {
+    use super::AutomaticForcedSubtitlesPref;
+    assert!(!effective::<AutomaticForcedSubtitlesPref>(&Preferences::default(), None));
+    let legacy: Preferences = serde_json::from_value(json!({ "automatic_forced_subtitles": true })).unwrap();
+    let p = prefs_with(json!([
+        record("kid", STAMP, json!({ "automatic_forced_subtitles": false })),
+        record("guest", STAMP, json!({ "automatic_forced_subtitles": "invalid", "subtitle_size": "large" })),
+    ]));
+    assert!(effective::<AutomaticForcedSubtitlesPref>(&legacy, None));
+    let kid = own_prefs(&p.profile_prefs, "kid", STAMP).unwrap();
+    assert!(!effective::<AutomaticForcedSubtitlesPref>(&legacy, Some(kid)));
+    assert_eq!(serde_json::to_value(kid).unwrap()["automatic_forced_subtitles"], json!(false));
+    let guest = own_prefs(&p.profile_prefs, "guest", STAMP).unwrap();
+    assert!(effective::<AutomaticForcedSubtitlesPref>(&legacy, Some(guest)));
+    assert_eq!(guest.subtitle_size, Some(SubtitleSize::Large), "invalid text does not discard the profile's other settings");
 }
 
 /// A record that picked nothing serializes to nothing, and a session that never picked anything per
@@ -808,8 +841,10 @@ fn corrupt_server_catalog_falls_back_to_empty_without_losing_other_prefs() {
                 {"key":1,"title":"Movies","kind":"movie"},
                 {"key":2,"title":"","kind":"movie"},
                 {"key":3,"title":"Bad","kind":"photo"},
-                {"key":1,"title":"Dup","kind":"movie"}
+                {"key":1,"title":"Dup","kind":"movie"},
+                {"key":6,"title":"Home Videos","kind":"video"}
             ],"live_tv_channels":12},
+            {"machine_id":"m2","sections":[{"key":7,"title":"Clips","kind":"video"}]},
             {"machine_id":"","sections":[{"key":4,"title":"Orphan","kind":"show"}]},
             {"machine_id":"m1","sections":[{"key":5,"title":"DupServer","kind":"show"}]},
             "bad_item"
@@ -818,11 +853,21 @@ fn corrupt_server_catalog_falls_back_to_empty_without_losing_other_prefs() {
     .unwrap();
     assert_eq!(
         partial.server_catalog,
-        vec![CachedServerCatalog {
-            machine_id: "m1".into(),
-            sections: vec![CachedSection { key: 1, title: "Movies".into(), kind: "movie".into() }],
-            live_tv_channels: Some(12),
-        }]
+        vec![
+            CachedServerCatalog {
+                machine_id: "m1".into(),
+                sections: vec![
+                    CachedSection { key: 1, title: "Movies".into(), kind: "movie".into() },
+                    CachedSection { key: 6, title: "Home Videos".into(), kind: "video".into() },
+                ],
+                live_tv_channels: Some(12),
+            },
+            CachedServerCatalog {
+                machine_id: "m2".into(),
+                sections: vec![CachedSection { key: 7, title: "Clips".into(), kind: "video".into() }],
+                live_tv_channels: None,
+            },
+        ]
     );
 }
 

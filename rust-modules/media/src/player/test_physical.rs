@@ -9,68 +9,39 @@
 use super::adapter::PlayerAdapter;
 use plx_base::task::MainThread;
 use plx_play_feed::control::FeedBackend;
-use plx_play_feed::feed_resources::{FeedResources, LoadReceipt};
-use plx_play_feed::native_executor::{FeedHooks, LaunchHooks, NativeHooks, PrepareHooks, ReleaseHooks};
-use plx_play_feed::pcm_lead::PcmLead;
+use plx_play_feed::feed_resources::FeedResources;
+use plx_play_feed::host_sink::HostPacketSink;
+use plx_play_feed::native_executor::FeedEngineHooks;
 use plx_play_feed::physical::FeedSet;
-use plx_play_feed::sf_event::SfEventHooks;
 use plx_play_feed::shared::FEED_SHARED;
-use plx_play_feed::sink_fence::SinkFence;
-use plx_os::tv::sink::{RefusingSink, UnloadTicket, VideoSink};
+use plx_playback_contract::packet_sink::PacketSink;
 use plx_telemetry::telemetry::classes::DemuxExitClass;
-use std::os::raw::c_char;
+use std::sync::Arc;
 
-/// The host sink these fixtures run over: the Feed backend's stand-in with no picture to draw.
-/// (The simulator's own, with its decoded picture, is the application's: `app::adapters::hostsim`.)
-static HOST_SINK: plx_play_feed::ffi_host::HostSink =
-    plx_play_feed::ffi_host::HostSink::new(plx_play_feed::ffi_host::Hooks::over(&plx_play_feed::ffi_host::NoFrames));
+/// Neutral [`DisplayFacts`](plx_playback_contract::feed::DisplayFacts) reported by [`HostPacketSink`].
+pub(crate) fn neutral_display_facts() -> plx_playback_contract::feed::DisplayFacts {
+    HostPacketSink::new_test().display_facts()
+}
 
-/// The seam itself, unfenced: the host sink, in every test build.
-pub(crate) fn raw_sink() -> &'static dyn VideoSink { &HOST_SINK }
-
-const FENCE: SinkFence = SinkFence::new(raw_sink, &RefusingSink(raw_sink));
-
-/// The sink the fixtures reach the seam through, fenced while an off-frame `Unload` owns the
-/// native object: what the application's composition hands the adapter beside the set.
-pub(crate) fn sink() -> &'static dyn VideoSink { FENCE.current() }
-
-/// [`super::diag`] over the fixtures' sink, for a test that holds no adapter.
-pub(crate) fn diag(ps: &crate::route::PlaybackSession) -> super::Diag { super::diag_on(ps, sink()) }
+/// [`super::diag`] over neutral [`HostPacketSink`] facts, for a test that holds no adapter.
+pub(crate) fn diag(ps: &crate::route::PlaybackSession) -> super::Diag {
+    super::diag_with(ps, neutral_display_facts(), false)
+}
 
 thread_local! {
     /// The test feed clock: each read advances it by `FEED_TEST_CLOCK_STEP_US`, which is 0 unless
-    /// a test sets it. At 0, the host seam's near-free `sf_feed` never runs out the slice, so a
-    /// slow or preempted test machine cannot change what one tick feeds.
+    /// a test sets it. At 0, the host sink never runs out the slice, so a slow or preempted test
+    /// machine cannot change what one tick feeds.
     static FEED_TEST_CLOCK_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(crate) static FEED_TEST_CLOCK_STEP_US: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Monotonic µs for the executor's slice; only ever differenced.
-fn feed_clock_us() -> u64 {
+pub(crate) fn feed_clock_us() -> u64 {
     let step = FEED_TEST_CLOCK_STEP_US.with(|s| s.get());
     FEED_TEST_CLOCK_US.with(|c| {
         c.set(c.get() + step);
         c.get()
-    })
-}
-
-fn mirror_playstate(mt: &MainThread, stage: plx_playback_contract::feed::Stage, playing: bool) {
-    super::acb_mirror_playstate_on(sink(), mt, stage, playing);
-}
-
-fn mute_for_preroll(mt: &MainThread) { super::mute_for_preroll_on(sink(), mt); }
-
-/// The Load worker over the fixtures' fenced sink.
-pub(crate) fn load_thread(payload: plx_play_feed::SendPtr<c_char>, native_epoch: u32,
-    receipt: Option<LoadReceipt>, pcm_lead: PcmLead) {
-    plx_play_feed::native_load::load_thread(sink, payload, native_epoch, receipt, pcm_lead);
-}
-
-fn spawn_unload(ticket: UnloadTicket) -> Option<std::thread::JoinHandle<()>> {
-    let worker = plx_play_feed::ffi_host::UnloadWorker::enter();
-    plx_base::task::spawn("sf-unload", move || {
-        let _worker = worker;
-        unsafe { raw_sink().unload(&ticket) }
     })
 }
 
@@ -80,41 +51,25 @@ fn demux_transport() -> plx_play_feed::DemuxTransport {
     plx_play_feed::DemuxTransport::new(crate::curlio::range_factory(), crate::curlio::CREDENTIAL_GATE)
 }
 
-/// The hooks the fixtures' Feed runs over: the application's table (`app::adapters::backends`)
-/// with the host sink and the stepped test clock in place of the television's.
-pub(super) const TEST_HOOKS: NativeHooks = NativeHooks {
-    prepare: PrepareHooks {
-        sink,
-        on_exported_window_create: super::engine::exported_window_created,
-        load_refusal_latch: DemuxExitClass::LoadRefused.latch(),
-        receiver_lease_refused_latch: DemuxExitClass::ReceiverLeaseRefused.latch(),
-        receiver_seam_unavailable_latch: DemuxExitClass::ReceiverSeamUnavailable.latch(),
-        side_reader_job: super::subside::JOB,
-    },
-    launch: LaunchHooks {
-        demux_transport,
-        load_thread,
-        sink,
-    },
-    feed: FeedHooks { sink, mirror_playstate, mute_for_preroll, feed_clock_us },
-    release: ReleaseHooks {
-        raw_sink,
-        plane: plx_os::tv::plane::installed(),
-        on_release_step: super::engine::release_step,
-        on_exported_window_destroy: super::engine::exported_window_destroyed,
-        spawn_unload,
-    },
+/// The hooks the fixtures' Feed runs over: neutral executor hooks with the stepped test clock.
+pub(super) const TEST_HOOKS: FeedEngineHooks = FeedEngineHooks {
+    demux_transport,
+    load_refusal_latch: DemuxExitClass::LoadRefused.latch(),
+    receiver_lease_refused_latch: DemuxExitClass::ReceiverLeaseRefused.latch(),
+    receiver_seam_unavailable_latch: DemuxExitClass::ReceiverSeamUnavailable.latch(),
+    side_reader_job: super::subside::JOB,
+    feed_clock_us,
 };
 
-/// Hand the pipeline callback its hooks, as the application's boot does before the first `Load`.
-pub(super) fn install_sf_event_hooks() {
-    let _ = plx_play_feed::sf_event::install(
-        &SfEventHooks { audio_rebuild_presented: super::audio_rebuild_presented });
-}
-
-/// A Feed set over the process's shared feed state and the fixtures' hooks.
-pub(super) fn feed_set() -> FeedSet {
-    FeedSet::new(FeedBackend::new(FeedResources::new(&FEED_SHARED, &TEST_HOOKS)))
+/// A neutral Feed set backed by a fresh [`HostPacketSink`] instance (no `ffi_host`).
+pub(super) fn neutral_feed_set() -> (FeedSet, Arc<HostPacketSink>) {
+    let sink = Arc::new(HostPacketSink::new_test());
+    let set = FeedSet::new(FeedBackend::new(FeedResources::new(
+        &FEED_SHARED,
+        &TEST_HOOKS,
+        Arc::clone(&sink) as Arc<dyn PacketSink>,
+    )));
+    (set, sink)
 }
 
 /// The start path's hooks over the real Feed, as the application composes them (`app::adapters::backends`).
@@ -126,13 +81,14 @@ pub(super) fn start_hooks() -> super::adapter::StartHooks {
 }
 
 impl PlayerAdapter {
-    /// [`Self::new`] with the Feed set installed (a build with no Feed has none to install).
+    /// [`Self::new`] with a neutral [`HostPacketSink`] Feed set installed.
     pub fn new_fed(mt: MainThread) -> Self {
         let mut adapter = Self::new(mt);
         {
-            install_sf_event_hooks();
-            assert!(adapter.install_physical(Box::new(feed_set()), sink, start_hooks()).is_ok(),
+            let (set, host_sink) = neutral_feed_set();
+            assert!(adapter.install_physical(Box::new(set), start_hooks()).is_ok(),
                 "a fresh adapter takes its physical set");
+            adapter.set_host_sink_for_test(host_sink);
         }
         adapter
     }

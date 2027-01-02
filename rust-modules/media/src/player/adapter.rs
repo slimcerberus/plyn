@@ -22,18 +22,15 @@
 //! live `&mut` to the engine no longer requires a convention: it does not compile. The native
 //! feed owns that borrow; common callers receive addressed facts or coarse physical actions.
 //!
-//! The rest of `player/engine.rs` keeps its `mt: &MainThread` parameters unchanged. They gate a
-//! DIFFERENT thing — the ACB/Starfish seam (`tv::sink::VideoSink`'s methods, whose bind order is a
-//! sequence of calls with no locking behind it) — and that surface is not this module's.
+//! The rest of `player/engine.rs` keeps its `mt: &MainThread` parameters unchanged. They gate the
+//! main-thread-affine native playback seam, and that surface is owned by the backend crates.
 
 #[cfg(test)]
 use plx_play_feed::feed_state::Engine;
 use super::timeline;
 use super::backend;
-use plx_playback_contract::feed::{FeedTransportAction, OpenRequest};
-use plx_playback_contract::feed::{PhysicalSet, UriOnlySet};
+use plx_playback_contract::feed::{DisplayFacts, FeedTransportAction, OpenRequest, PhysicalSet, UriOnlySet};
 use plx_base::task::MainThread;
-use plx_os::tv::sink::{NoSink, VideoSink};
 use std::collections::VecDeque;
 
 const MAX_METRIC_NOTICES: usize = 32;
@@ -100,6 +97,7 @@ struct PendingUriSubtitle {
     command: CommandId,
     ordinal: i32,
     stream_id: i64,
+    sidecar: Option<(String, String)>,
     memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>,
 }
 
@@ -164,41 +162,43 @@ mod composed_backends_tests {
         assert_eq!(session.observer().attempt(), AttemptId::new(1, 1));
     }
 
-    /// The sink a composition installs is asked afresh at every use (the Feed's fence changes its
-    /// answer while an off-frame `Unload` owns the object), and until one is installed the adapter
-    /// reaches the seam through a sink that refuses every verb.
+    /// The adapter defaults to `DisplayFacts::NONE` (`lacks_video_path = true`) until a Feed
+    /// composition or `install_display_facts` supplies the platform's display facts.
     #[test]
-    fn the_adapters_sink_is_inert_until_installed_and_asked_afresh_at_every_use() {
-        use plx_os::tv::sink::{NoSink, VideoSink, VP_NONE};
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        static ASKED: AtomicUsize = AtomicUsize::new(0);
-        fn counted() -> &'static dyn VideoSink {
-            ASKED.fetch_add(1, SeqCst);
-            &NoSink
-        }
+    fn the_adapters_display_facts_default_to_none_and_read_from_installed_facts_or_feed() {
+        let _serial = plx_base::testlock::serial();
         let mut adapter = PlayerAdapter::new(unsafe { MainThread::assume() });
-        assert_eq!(adapter.display_sink().window_mode(), VP_NONE);
-        assert_eq!(ASKED.load(SeqCst), 0, "nothing installed yet: the inert sink answered");
-        assert!(adapter.install_display_sink(counted));
-        let _ = (adapter.display_sink(), adapter.display_sink());
-        assert_eq!(ASKED.load(SeqCst), 2, "the provider is asked at each use, not once at install");
+        assert_eq!(adapter.display_facts(), DisplayFacts::NONE);
+        assert!(adapter.lacks_video_path());
+        let custom = DisplayFacts {
+            lacks_video_path: false,
+            mode_tag: "exported",
+            diag_label: "exported window (webOS 5+)",
+            window_id_present: true,
+        };
+        assert!(adapter.install_display_facts(custom));
+        assert_eq!(adapter.display_facts(), custom);
+        assert!(!adapter.lacks_video_path());
+        let fed = PlayerAdapter::new_fed(unsafe { MainThread::assume() });
+        assert_eq!(fed.display_facts(), crate::player::test_physical::neutral_display_facts());
     }
 
-    /// A set the adapter refuses brings its sink with it: the adapter keeps the one it had.
+    /// A set the adapter refuses leaves the adapter's display facts untouched.
     #[test]
-    fn a_refused_physical_set_leaves_the_adapters_sink_alone() {
-        use plx_os::tv::sink::{NoSink, VideoSink};
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        static ASKED: AtomicUsize = AtomicUsize::new(0);
-        fn counted() -> &'static dyn VideoSink {
-            ASKED.fetch_add(1, SeqCst);
-            &NoSink
-        }
+    fn a_refused_physical_set_leaves_the_adapters_display_facts_alone() {
+        let _serial = plx_base::testlock::serial();
         let mut adapter = PlayerAdapter::new_fed(unsafe { MainThread::assume() });
-        assert!(adapter.install_physical(Box::new(UriOnlySet::new()), counted, crate::player::test_physical::start_hooks()).is_err(),
+        let custom = DisplayFacts {
+            lacks_video_path: false,
+            mode_tag: "acb",
+            diag_label: "ACB (webOS 4)",
+            window_id_present: false,
+        };
+        assert!(adapter.install_display_facts(custom));
+        assert!(adapter.install_physical(Box::new(UriOnlySet::new()), crate::player::test_physical::start_hooks()).is_err(),
             "a Feed is already installed");
-        let _ = adapter.display_sink();
-        assert_eq!(ASKED.load(SeqCst), 0, "the refused set's sink was not installed");
+        assert_eq!(adapter.display_facts(), crate::player::test_physical::neutral_display_facts(),
+            "the Feed set still answers its live display facts");
     }
 
     #[test]
@@ -470,11 +470,6 @@ struct BoundFeed {
     foreground_follows_load: bool,
 }
 
-/// The seam's sink, asked afresh at every use. A provider and not a stored reference because the
-/// Feed's composition hands a fence in front of the real sink, and which of the two answers
-/// changes while an off-frame `Unload` owns the native object.
-pub type SinkProvider = fn() -> &'static dyn VideoSink;
-
 /// Captures the session one demux attempt is handed: the Feed's clock, adaptive actuator, callback
 /// observer and effect sink over the composition's caption half and media hooks
 /// ([`super::demux_session`]). Built by the application, which names the Feed; media asks for it
@@ -490,10 +485,6 @@ pub struct StartHooks {
     /// The reader of the `plxnative-playurl` dev trigger (`None` in a build without `devtriggers`).
     pub play_url: plx_playback_contract::playurl::PlayUrlSource,
 }
-
-/// What an adapter reaches the seam through until the composition installs a sink: every verb
-/// refused ([`NoSink`]).
-fn inert_sink() -> &'static dyn VideoSink { &NoSink }
 
 /// Common coordinator and main-thread proof, as one owned value (`App.adapters.player`).
 /// **A foreground restore of a URI original** (`player::begin_resume`'s URI branch). A URI original plan installs no
@@ -520,10 +511,9 @@ pub struct PlayerAdapter {
     /// no Feed, the set is the contract's [`UriOnlySet`]. The adapter reaches it only through
     /// [`PhysicalSet`].
     pub(super) physical: Box<dyn PhysicalSet>,
-    /// The sink the seam is reached through, composed beside the set ([`Self::install_physical`],
-    /// [`Self::install_display_sink`]) and read through [`Self::display_sink`]. Until the
-    /// composition installs one it refuses every verb ([`inert_sink`]).
-    sink: SinkProvider,
+    /// Fallback display-path facts used when no Feed backend is installed (`UriOnlySet`),
+    /// configured via [`Self::install_display_facts`]; defaults to [`DisplayFacts::NONE`].
+    display_facts: DisplayFacts,
     /// The start path's hooks, composed beside the set ([`Self::install_physical`]); `None` until
     /// then, so a start over the URI-only set that reaches for one is refused.
     start_hooks: Option<StartHooks>,
@@ -531,6 +521,8 @@ pub struct PlayerAdapter {
     /// ([`Self::new_probed`]); `None` on an adapter built by [`Self::new`].
     #[cfg(test)]
     probe: Option<plx_play_feed::physical::probe::Probe>,
+    #[cfg(test)]
+    host_sink: Option<std::sync::Arc<plx_play_feed::host_sink::HostPacketSink>>,
     /// The one neutral attempt owner, over the physical executors above.
     backend: backend::BackendRunner,
     /// Recent typed measurements for local diagnostics. Older notices are evicted; the
@@ -629,10 +621,12 @@ impl PlayerAdapter {
         Self {
             mt,
             physical: Box::new(UriOnlySet::new()),
-            sink: inert_sink,
+            display_facts: DisplayFacts::NONE,
             start_hooks: None,
             #[cfg(test)]
             probe: None,
+            #[cfg(test)]
+            host_sink: None,
             backend: backend::BackendRunner::new(),
             metric_notices: VecDeque::new(),
             next_source_key: 0,
@@ -678,14 +672,46 @@ impl PlayerAdapter {
     #[cfg(test)]
     pub fn new_probed(mt: MainThread) -> Self {
         let mut adapter = Self::new(mt);
-        let (probe, physical) = plx_play_feed::physical::probe::Probe::new(
-            super::test_physical::feed_set());
-        super::test_physical::install_sf_event_hooks();
+        let (set, host_sink) = super::test_physical::neutral_feed_set();
+        let (probe, physical) = plx_play_feed::physical::probe::Probe::new(set);
         adapter.physical = physical;
-        adapter.sink = super::test_physical::sink;
         adapter.start_hooks = Some(super::test_physical::start_hooks());
         adapter.probe = Some(probe);
+        adapter.host_sink = Some(host_sink);
         adapter
+    }
+
+    #[cfg(test)]
+    pub(super) fn drain_feed_events_for_test(&mut self) {
+        if let Some(feed) = self.physical.feed() {
+            feed.drain_events(&self.mt);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_host_sink_for_test(
+        &mut self,
+        sink: std::sync::Arc<plx_play_feed::host_sink::HostPacketSink>,
+    ) {
+        self.host_sink = Some(sink);
+    }
+
+    /// The neutral [`HostPacketSink`] installed behind this test adapter (`new_fed` / `new_probed`).
+    #[cfg(test)]
+    pub(super) fn host_sink(&self) -> &plx_play_feed::host_sink::HostPacketSink {
+        self.host_sink
+            .as_deref()
+            .expect("this fixture needs an adapter built by PlayerAdapter::new_fed or new_probed")
+    }
+
+    /// Cloned `Arc<HostPacketSink>` handle for fixtures that inspect sink state while `&mut pa` is borrowed.
+    #[cfg(test)]
+    pub(super) fn host_sink_arc(&self) -> std::sync::Arc<plx_play_feed::host_sink::HostPacketSink> {
+        std::sync::Arc::clone(
+            self.host_sink
+                .as_ref()
+                .expect("this fixture needs an adapter built by PlayerAdapter::new_fed or new_probed"),
+        )
     }
 
     /// The fixtures' handle on the boxed Feed set.
@@ -991,6 +1017,14 @@ impl PlayerAdapter {
             driver.capabilities(BackendKind::Uri).is_some_and(|caps| caps.subtitle_off))
     }
 
+    /// **Whether an external file of `codec` can be picked in place on the installed URI driver**: the app
+    /// fetches and draws it (`player::sidecar`), so the driver needs no captions of its own, only native
+    /// subtitles it can turn off.
+    pub fn uri_carries_sidecar(&self, codec: &str) -> bool {
+        self.uri_supports_subtitle_off()
+            && crate::route::uri_preflight::SIDECAR_TEXT_CODECS.contains(&codec.to_ascii_lowercase().as_str())
+    }
+
     /// Forget the caption source of the subtitle the app draws for the URI driver (a pick, Off, a new attempt).
     #[cfg(not(feature = "uri-captions"))]
     fn clear_uri_captions(&mut self) {}
@@ -1013,14 +1047,21 @@ impl PlayerAdapter {
     }
 
     pub fn select_uri_subtitle(&mut self, ps: &mut crate::route::PlaybackSession,
-        ordinal: i32, stream_id: i64, has_sidecar: bool,
+        ordinal: i32, stream_id: i64, sidecar: Option<(String, String)>,
         memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> Option<bool> {
         if ps.attempt_view().backend() != Some(super::attempt_view::Backend::Uri) { return None; }
-        // An external sidecar has no native operation in this transport. Off has one whenever the
-        // driver supports disabling subtitles (`subtitle_off`).
+        // Off has a native operation whenever the driver supports disabling subtitles
+        // (`subtitle_off`). External sidecars have no native track in this transport: they are
+        // carried on a driver that supports `subtitle_off`, turning native or embedded cues Off
+        // before `player::sidecar` draws the file ([`Self::uri_carries_sidecar`]).
         let Ok(id) = u64::try_from(stream_id) else { return Some(false); };
-        if has_sidecar { return Some(false); }
-        let choice = if id == 0 {
+        let has_sidecar = sidecar.is_some();
+        let choice = if let Some((ref key, ref codec)) = sidecar {
+            if id == 0 || key.is_empty() || !self.uri_carries_sidecar(codec) {
+                return Some(false);
+            }
+            plx_playback_contract::TrackChoice::Off
+        } else if id == 0 {
             if !self.uri_supports_subtitle_off() { return Some(false); }
             plx_playback_contract::TrackChoice::Off
         } else if ordinal < 0 {
@@ -1028,7 +1069,7 @@ impl PlayerAdapter {
         } else {
             plx_playback_contract::TrackChoice::Selected(id)
         };
-        let ordinal = if id == 0 { -1 } else { ordinal };
+        let ordinal = if id == 0 || has_sidecar { -1 } else { ordinal };
         let Some(route_attempt) = self.uri_route_attempt else { return Some(false); };
         self.refused_uri_subtitle = None;
         let attempt = route_attempt.contract_id();
@@ -1043,7 +1084,7 @@ impl PlayerAdapter {
             (sent.backend, sent.attempt, sent.operation) == (BackendKind::Uri, attempt, operation))
             .map(|sent| sent.command) else { return Some(false); };
         self.pending_uri_subtitle = Some(PendingUriSubtitle {
-            attempt, command, ordinal, stream_id, memo,
+            attempt, command, ordinal, stream_id, sidecar, memo,
         });
         Some(true)
     }
@@ -1062,8 +1103,9 @@ impl PlayerAdapter {
     pub fn commit_subtitle_track(&mut self, ps: &mut crate::route::PlaybackSession,
         ordinal: i32, stream_id: i64, sidecar_key: Option<String>, sidecar_codec: String,
         memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> bool {
+        let sidecar = sidecar_key.as_ref().map(|key| (key.clone(), sidecar_codec.clone()));
         if let Some(accepted) = self.select_uri_subtitle(ps, ordinal, stream_id,
-            sidecar_key.is_some(), memo.clone()) {
+            sidecar, memo.clone()) {
             return accepted;
         }
         if !ps.backends().feed { return false; }
@@ -1129,6 +1171,26 @@ impl PlayerAdapter {
         -> backend::RunResult {
         let result = self.backend.send_at(&mut *self.physical, &self.mt, intent, origin, at);
         let result = self.finish_backend_actions(ps, result, at);
+        if let Intent::Start { backend: BackendKind::Feed, attempt, .. } = intent {
+            let refused = result.playback.iter().any(|notice| matches!(notice,
+                plx_playback_contract::Fx::Rejected {
+                    backend: BackendKind::Feed, attempt: rejected, ..
+                } | plx_playback_contract::Fx::CommandRefused {
+                    backend: BackendKind::Feed, attempt: rejected, ..
+                } if *rejected == attempt));
+            if refused && !self.release.is_busy() {
+                if let Some(plx_playback_contract::feed::ReleaseHandoff { epoch, at: handed_at }) =
+                    self.physical.feed().and_then(|feed| feed.pending_release_handoff())
+                {
+                    let mut fx = Vec::new();
+                    self.release_step(ps, &super::release::ReleaseEvent::UnloadHandedOff {
+                        epoch,
+                        at: handed_at,
+                    }, &mut fx);
+                    self.release_fx.extend(fx);
+                }
+            }
+        }
         {
             if let Intent::Stop { backend: BackendKind::Uri, attempt, .. } = intent {
                 let refused = result.playback.iter().any(|notice| matches!(notice,
@@ -1230,6 +1292,11 @@ impl PlayerAdapter {
         plx_playback_contract::BackendSet::from_capabilities(&*self.physical)
     }
 
+    /// Playback speed capability advertised by the composed Feed backend's packet sink.
+    pub fn composed_feed_rate(&self) -> plx_playback_contract::packet_sink::RateSupport {
+        self.physical.feed_rate_support()
+    }
+
     pub fn backend_exit_disposition(&self) -> ExitDisposition {
         if self.backend.snapshot().phase != plx_playback_contract::Phase::Vacant {
             return ExitDisposition::PreserveNativeOwnership;
@@ -1251,19 +1318,17 @@ impl PlayerAdapter {
     }
 
     /// Install the physical set the application composed (the Feed backend and the URI driver's
-    /// seat) with the sink its verbs go through and the hooks its start path calls, replacing the
-    /// [`UriOnlySet`] and the inert sink the adapter starts with. It is the composition's one call,
-    /// made before the first Start; a set that would lose something is handed back untouched: the
-    /// current set seats a URI driver, a Feed is already installed, or a native attempt is still
-    /// being released.
-    pub fn install_physical(&mut self, set: Box<dyn PhysicalSet>, display_sink: SinkProvider,
+    /// seat) with the hooks its start path calls, replacing the [`UriOnlySet`] the adapter starts
+    /// with. It is the composition's one call, made before the first Start; a set that would lose
+    /// something is handed back untouched: the current set seats a URI driver, a Feed is already
+    /// installed, or a native attempt is still being released.
+    pub fn install_physical(&mut self, set: Box<dyn PhysicalSet>,
         start_hooks: StartHooks) -> Result<(), Box<dyn PhysicalSet>> {
         if self.physical.uri().is_some() || self.physical.feed().is_some()
             || self.backend_exit_disposition() != ExitDisposition::Clean {
             return Err(set);
         }
         self.physical = set;
-        self.sink = display_sink;
         self.start_hooks = Some(start_hooks);
         Ok(())
     }
@@ -1281,22 +1346,28 @@ impl PlayerAdapter {
         self.start_hooks.and_then(|hooks| (hooks.play_url)())
     }
 
-    /// Install the sink of a composition with no Feed set (the URI-only build hands the platform
-    /// sink). False, and nothing changes, while a native attempt is still being released.
-    pub fn install_display_sink(&mut self, display_sink: SinkProvider) -> bool {
+    /// Install the display-path facts of a composition with no Feed set (the URI-only build).
+    /// False, and nothing changes, while a native attempt is still being released.
+    pub fn install_display_facts(&mut self, facts: DisplayFacts) -> bool {
         if self.backend_exit_disposition() != ExitDisposition::Clean { return false; }
-        self.sink = display_sink;
+        self.display_facts = facts;
         true
     }
 
-    /// The composed sink, right now: the Feed's fence answers in its place while an off-frame
-    /// `Unload` owns the native object, so a main-thread verb cannot reach what the worker is
-    /// inside (PLX-NATIVE-1Q). Every media-side verb that is not a hook goes through here.
-    pub fn display_sink(&self) -> &'static dyn VideoSink { (self.sink)() }
+    /// Display-path facts of the composed Feed backend, or the fallback installed via
+    /// [`Self::install_display_facts`].
+    pub fn display_facts(&self) -> DisplayFacts {
+        self.physical.feed_display_facts().unwrap_or(self.display_facts)
+    }
+
+    /// Whether an ACB plane handle has been created for the composed Feed backend.
+    pub(super) fn feed_acb_ok(&self) -> bool {
+        self.physical.feed_acb_ok()
+    }
 
     /// Whether a Load on the composed sink has no video path behind it (the simulator with its clock sink
     /// off): the application's preview admission asks it without naming the sink.
-    pub fn lacks_video_path(&self) -> bool { self.display_sink().lacks_video_path() }
+    pub fn lacks_video_path(&self) -> bool { self.display_facts().lacks_video_path }
 
     /// Escrow an exact resolved URL and its source-specific native track map. The route owner
     /// still has to supply a qualified offer and send an addressed Start through the runner.
@@ -1657,6 +1728,7 @@ impl PlayerAdapter {
                     if self.uri_route_attempt.is_some_and(|route| route.contract_id() == attempt)
                         && self.pending_uri_subtitle.as_ref().is_some_and(|pending|
                             pending.attempt == attempt && pending.command == command
+                                && pending.ordinal >= 0
                                 && u64::try_from(pending.stream_id).ok() == Some(id)) {
                         let pending = self.pending_uri_subtitle.take().expect("matched URI subtitle pick");
                         self.refused_uri_subtitle = None;
@@ -1664,9 +1736,12 @@ impl PlayerAdapter {
                         crate::route::confirm_uri_subtitle_pick(ps, pending.ordinal,
                             pending.stream_id, pending.memo, app_draws);
                         if app_draws {
-                            // The cues of the new track are drawn at its ordinal from a fresh source.
+                            // The cues of the new track are drawn at its ordinal from a fresh source,
+                            // and any external sidecar from an earlier pick stops drawing.
                             self.clear_uri_captions();
+                            super::sidecar::deselect();
                             super::request_subtitle(pending.ordinal);
+                            super::reclamp_subtitle_offset();
                         }
                     }
                 }
@@ -1675,15 +1750,28 @@ impl PlayerAdapter {
                     kind: plx_playback_contract::TrackKind::Subtitle,
                     choice: plx_playback_contract::TrackChoice::Off,
                 } => {
-                    // Only the viewer's own Off (a pending pick); the startup plan's Off settles nothing here.
+                    // Only the viewer's own Off or sidecar pick (a pending pick); the startup plan's Off settles nothing here.
                     if self.uri_route_attempt.is_some_and(|route| route.contract_id() == attempt)
                         && self.pending_uri_subtitle.as_ref().is_some_and(|pending|
-                            pending.attempt == attempt && pending.command == command && pending.stream_id == 0) {
+                            pending.attempt == attempt && pending.command == command
+                                && (pending.stream_id == 0 || pending.sidecar.is_some())) {
                         let pending = self.pending_uri_subtitle.take().expect("matched URI subtitle Off");
                         self.refused_uri_subtitle = None;
-                        crate::route::confirm_uri_subtitle_pick(ps, -1, 0, pending.memo, false);
-                        self.clear_uri_captions();
-                        super::request_subtitle(-1);
+                        if let Some((key, codec)) = pending.sidecar {
+                            if pending.stream_id > 0 {
+                                crate::route::confirm_uri_sidecar_pick(ps, pending.stream_id, pending.memo);
+                                self.clear_uri_captions();
+                                super::request_subtitle(-1);
+                                super::sidecar::select(crate::route::cur_sid(ps), pending.stream_id, key, codec);
+                                super::reclamp_subtitle_offset();
+                            }
+                        } else if pending.stream_id == 0 {
+                            crate::route::confirm_uri_subtitle_pick(ps, -1, 0, pending.memo, false);
+                            self.clear_uri_captions();
+                            super::request_subtitle(-1);
+                            super::sidecar::deselect();
+                            super::reclamp_subtitle_offset();
+                        }
                     }
                 }
                 plx_playback_contract::Fx::CommandRefused {
@@ -1922,9 +2010,16 @@ impl PlayerAdapter {
         feed.open_stage(attempt, key, session)
     }
 
-    /// Drop the parked open of a start that was lost before it was staged.
-    pub(super) fn open_abort(&mut self) {
-        if let Some(feed) = self.physical.feed() { feed.open_abort(); }
+    /// Drop the parked open of a start that was lost before it was staged, handing off any
+    /// resulting async `Unload` to the release machine.
+    pub(super) fn open_abort(&mut self, ps: &mut crate::route::PlaybackSession) {
+        if let Some(plx_playback_contract::feed::ReleaseHandoff { epoch, at }) =
+            self.physical.feed().and_then(|feed| feed.open_abort(&self.mt))
+        {
+            let mut fx = Vec::new();
+            self.release_step(ps, &super::release::ReleaseEvent::UnloadHandedOff { epoch, at }, &mut fx);
+            self.release_fx.extend(fx);
+        }
     }
 
     /// The foreground restore's start was just deferred: follow it.
@@ -2150,6 +2245,10 @@ impl PlayerAdapter {
     /// Address the physical callback snapshot to the current route-owned attempt.
     pub(super) fn publish_feed_attempt_view(&mut self, ps: &mut crate::route::PlaybackSession) {
         let Some(attempt) = self.active_feed_attempt() else { return; };
+        let mt = &self.mt;
+        if let Some(feed) = self.physical.feed() {
+            feed.drain_events(mt);
+        }
         let Some(facts) = self.sample_feed() else { return; };
         let _ = ps.ingest_feed_facts(attempt, facts);
     }
@@ -2196,9 +2295,16 @@ impl PlayerAdapter {
         self.physical.feed().map_or(plx_playback_contract::feed::UserResumeOutcome::NoHold,
             |feed| feed.user_resume(&self.mt))
     }
-    /// The volume a paused preroll's mute saved, taken from the feed; `None` when nothing is muted.
-    pub(super) fn feed_take_preroll_volume(&mut self) -> Option<i32> {
-        self.physical.feed().and_then(|feed| feed.take_preroll_volume())
+    /// Restore the sink volume a paused preroll muted via the feed backend.
+    pub(super) fn feed_restore_preroll_volume(&mut self) {
+        let mt = &self.mt;
+        if let Some(feed) = self.physical.feed() { feed.restore_preroll_volume(mt); }
+    }
+    /// Mirror ACB playstate via the feed backend.
+    pub(super) fn feed_mirror_playstate(&mut self, stage: plx_playback_contract::feed::SinkPhase,
+        playing: bool) {
+        let mt = &self.mt;
+        if let Some(feed) = self.physical.feed() { feed.mirror_playstate(mt, stage, playing); }
     }
     /// Retiring a preview: the feed defers the join of a Load that has not returned and marks the
     /// preview abandoned (see [`FeedLoad::defer_preview_join`]); `true` when it deferred.
@@ -2294,11 +2400,10 @@ impl PlayerAdapter {
     pub(super) fn begin_seek_discontinuity(&mut self) -> bool {
         self.physical.feed().is_some_and(|feed| feed.begin_seek_discontinuity())
     }
-    pub(super) fn apply_inplace_seek_pre(&mut self, target_ns: i64,
-        mode: plx_playback_contract::feed::SeekMode, coalesced: u32) {
+    pub(super) fn apply_inplace_seek_pre(&mut self, target_ns: i64, coalesced: u32) {
         let mt = &self.mt;
         if let Some(feed) = self.physical.feed() {
-            feed.apply_inplace_seek_pre(mt, target_ns, mode, coalesced);
+            feed.apply_inplace_seek_pre(mt, target_ns, coalesced);
         }
     }
     pub(super) fn apply_inplace_seek_post(&mut self, target_ns: i64, now: u32) {
@@ -2318,7 +2423,7 @@ impl PlayerAdapter {
         let mt = &self.mt;
         self.physical.feed().map_or(
             plx_playback_contract::feed::PresentationTick {
-                stage: plx_playback_contract::feed::Stage::Loading, eos_pushed: false,
+                stage: plx_playback_contract::feed::SinkPhase::Opening, eos_pushed: false,
             },
             |feed| feed.tick_presentation(mt, route, immersive))
     }
@@ -2426,6 +2531,15 @@ impl PlayerAdapter {
         let (handle, urgent) = runner.stop();
         self.timeline_urgent_carry = for_reload && (self.timeline_urgent_carry || urgent);
         Some(handle)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bind_test_feed_attempt(&mut self) {
+        self.feed_attempt = Some(BoundFeed {
+            attempt: crate::route::RouteStartAttempt::fixture(),
+            trace_generation: 0,
+            foreground_follows_load: false,
+        });
     }
 
     /// Install the freshly-built session. Overwriting a live slot would DROP an Engine whose
@@ -2549,12 +2663,8 @@ impl PlayerAdapter {
         self.physical.feed().is_some_and(|feed| feed.reap_abandoned_load(&self.mt))
     }
 
-    /// The token, for the ACB/Starfish seam. `tv::sink::VideoSink`'s methods still take one — see the
-    /// module doc for why that surface keeps its own argument.
-    ///
-    /// Does not wait for a pending off-frame release: a caller holding the token may call any verb,
-    /// and while the object is `Releasing` [`Self::display_sink`] answers a sink on which every verb
-    /// is a no-op, so none of them reaches the object the worker is inside.
+    /// The main-thread proof token. Does not wait for a pending off-frame release: the Feed's
+    /// fence refuses main-thread verbs while the worker is inside `Unload`.
     #[inline]
     pub fn mt(&self) -> &MainThread {
         &self.mt
@@ -2637,7 +2747,7 @@ mod uri_stop_refusal_tests {
         fn poll(&mut self, _: &MainThread) -> Vec<BackendEvent> {
             self.0.take().into_iter().collect()
         }
-        fn discard_staged(&mut self, _: BackendKind, _: plx_playback_contract::AttemptId,
+        fn discard_staged(&mut self, _: BackendKind, _: &MainThread, _: plx_playback_contract::AttemptId,
             _: SourceKey) {}
         fn exit_disposition(&self) -> ExitDisposition { ExitDisposition::Clean }
     }
@@ -3109,7 +3219,7 @@ mod load_outcome_tests {
         pa.drain_load_outcomes(&mut ps);
         assert_eq!(crate::route::route_start_status(attempt), crate::route::RouteStartStatus::Pending);
 
-        let mut eng = crate::player::engine::streaming_engine_for_test(8);
+        let mut eng = crate::player::engine::streaming_neutral_engine_for_test(8, pa.host_sink_arc());
         eng.attempt = attempt.contract_id();
         pa.install(eng);
         pa.bind_feed_attempt(attempt, 0);
@@ -3141,7 +3251,7 @@ mod load_outcome_tests {
         let mut ps = crate::route::PlaybackSession::IDLE;
         let mut pa = PlayerAdapter::new_probed(unsafe { MainThread::assume() });
         assert!(!pa.is_live() && pa.active_feed_attempt().is_none());
-        let mut eng = crate::player::engine::streaming_engine_for_test(8);
+        let mut eng = crate::player::engine::streaming_neutral_engine_for_test(8, pa.host_sink_arc());
         eng.attempt = attempt.contract_id();
         pa.install(eng);
         pa.bind_feed_attempt(attempt, 7);
@@ -3167,7 +3277,7 @@ mod load_outcome_tests {
         assert!(!pa.mark_foreground_follows_feed_load(bound), "nothing is bound");
         assert!(!pa.foreground_follows_feed_load());
 
-        let mut eng = crate::player::engine::streaming_engine_for_test(8);
+        let mut eng = crate::player::engine::streaming_neutral_engine_for_test(8, pa.host_sink_arc());
         eng.attempt = bound.contract_id();
         pa.install(eng);
         pa.bind_feed_attempt(bound, 0);
@@ -3202,7 +3312,7 @@ mod load_outcome_tests {
         early.deliver(8, true, Some(123));
         pa.drain_load_outcomes(&mut ps);
 
-        let mut eng = crate::player::engine::streaming_engine_for_test(8);
+        let mut eng = crate::player::engine::streaming_neutral_engine_for_test(8, pa.host_sink_arc());
         eng.attempt = attempt.contract_id();
         pa.install(eng);
         pa.bind_feed_attempt(attempt, 41);

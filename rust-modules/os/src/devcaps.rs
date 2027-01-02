@@ -170,13 +170,15 @@ pub const APP_DECODED: &[AppDecoded] = &[
 pub struct ReceiverAdmission {
     /// Admit 48 kHz DTS (up to 8 channels) for Feed Auto direct play as IEC 61937 DTS 5.1 core.
     pub dts_core: bool,
-    /// Admit DTS-HD/DTS:X (48/96/192 kHz, up to 8 channels) and TrueHD (up to 8 channels) for
-    /// Feed Auto direct play over eARC via `KADP_AUDIO_FeedRenderer` carrier substitution.
+    /// Admit TrueHD (up to 8 channels) for Feed Auto direct play over eARC via carrier substitution
+    /// (`KADP_AUDIO_FeedRenderer` on `liblxa`, `module_appsrc_push_data` on `lgaudiosink`).
     pub hbr: bool,
+    /// Admit DTS-HD/DTS:X (48/96/192 kHz, up to 8 channels) on the same carrier. Never without `hbr`.
+    pub hbr_dts: bool,
 }
 
 impl ReceiverAdmission {
-    pub const NONE: Self = Self { dts_core: false, hbr: false };
+    pub const NONE: Self = Self { dts_core: false, hbr: false, hbr_dts: false };
 }
 
 /// Which lossy [`APP_DECODED`] rows a [`Caps`] value may decode in the app.
@@ -511,6 +513,10 @@ fn refusal_ceiling(channels: u32) -> u32 {
 /// gst's rank file: which decoder elements the firmware leaves switched on.
 const GST_CONF: &str = "/etc/gst/gstcool.conf";
 
+/// gst-omx's decoder table on Realtek and MStar SoCs (absent on LX SoCs; copied into
+/// `jail_native*.conf` for `$rtk == true` and `$mstar == true`).
+const GST_OMX_CONF: &str = "/etc/xdg/gstomx.conf";
+
 /// For each audio codec the pipeline can be fed, the gst decoder elements that can decode it: LG's
 /// hardware `<codec>_audiodec` FIRST (the one [`apply_gst_decoders`] needs listed off before it drops a
 /// codec), then the software decoders (`avdec_dca` is DTS's, which webosbrew's `dts_restore` re-ranks;
@@ -556,6 +562,13 @@ pub fn gst_conf_dts_restored(conf: &str) -> bool {
         .any(|e| ranks.get(*e).is_some_and(|r| *r > 0))
 }
 
+/// Drop `codec` from `caps.audio` and remove its channel ceiling (including the row Force Direct
+/// Play needs for DTS).
+fn drop_audio_codec(caps: &mut Caps, codec: &str) {
+    caps.audio = caps.audio.split(',').filter(|c| *c != codec).collect::<Vec<_>>().join(",");
+    caps.audio_channels.remove(codec);
+}
+
 /// Drop from `caps` the audio codecs that `gstcool.conf` **positively shows are switched off**, and
 /// say what happened as `(dropped, kept because the file never names a decoder for them)`.
 ///
@@ -563,10 +576,13 @@ pub fn gst_conf_dts_restored(conf: &str) -> bool {
 /// the firmware left switched on. **Absence of a line is never evidence**: it means the default rank,
 /// and the software decoders it lists (`avdec_*`, `faad`) are at rank 0 in every conf read, beside
 /// hardware elements at 290, because the pipeline uses LG's hardware ones. The conf never removes
-/// [`BASELINE_AUDIO`]. For other codecs, drop the row only when the hardware element is explicitly off
-/// and every listed decoder for that codec is off. DTS retains the older, conservative rule (#899):
-/// a table can advertise DTS without a working decoder, so if its only listed decoder is
-/// `avdec_dca=0`, remove the row. A dts_restore patch that ranks `avdec_dca` back on keeps it.
+/// [`BASELINE_AUDIO`]. For other codecs — including DTS — drop the row only when the hardware
+/// element (`<codec>_audiodec`) is explicitly off (`<= 0`) and every listed decoder for that codec
+/// is off. Non-LX SoCs (Realtek `W19P`/`W24H` B4 `k24`, MStar `W18A`/`W19R`) and 2017 LX (`W17H`)
+/// never list `*_audiodec` lines at all while keeping `[sw_decoder] avdec_dca=0`, so a
+/// software-only `avdec_dca=0` is never evidence that hardware DTS is absent (#1847); Realtek and
+/// MStar OMX DTS presence is checked separately via [`apply_gst_omx_decoders`]. A `dts_restore`
+/// patch that ranks `avdec_dca` back on keeps DTS even if `dts_audiodec=0`.
 /// A positive rank cannot add a codec to the table. An empty or unreadable file changes nothing.
 /// A dropped codec also loses its channel ceiling, including the row Force Direct Play needs for DTS.
 pub fn apply_gst_decoders(caps: &mut Caps, conf: &str) -> (Vec<&'static str>, Vec<&'static str>) {
@@ -582,16 +598,71 @@ pub fn apply_gst_decoders(caps: &mut Caps, conf: &str) -> (Vec<&'static str>, Ve
             continue;
         }
         let hardware_off = ranks.get(elements[0]).is_some_and(|r| *r <= 0);
-        if (*codec == "dts" || hardware_off)
+        if hardware_off
             && !BASELINE_AUDIO.contains(codec)
             && listed.iter().all(|r| *r <= 0)
         {
-            caps.audio = caps.audio.split(',').filter(|c| *c != *codec).collect::<Vec<_>>().join(",");
-            caps.audio_channels.remove(*codec);
+            drop_audio_codec(caps, codec);
             dropped.push(*codec);
         }
     }
     (dropped, unlisted)
+}
+
+/// Drop DTS from `caps` when `/etc/xdg/gstomx.conf` (present on Realtek and MStar SoCs, absent on
+/// LX) defines OMX audio decoders (`GstOMXAC3Dec` / `GstOMXAACDec` / `[omxac3dec*]` / `[omxaacdec*]`)
+/// without any DTS OMX decoder (`GstOMXDTSDec` / `[omxdtsdec*]`), unless a `dts_restore` /
+/// `dts_restore_plus` patch is installed (`caps.dts_restored`).
+///
+/// Verified across 28 unpacked webOS 3.4–11.2 firmware images (2016–2025):
+/// - Realtek/MStar with hardware DTS (`W16K`, `W18A`, `W19P`, `W19R`, `W24H` LG B4 `k24`) and the
+///   shared 2024/2025 Realtek image (`W25H` `k24n`) define `[omxdtsdec]` or `[omxdtsdec1]`
+///   (`type-name=GstOMXDTSDec`). `rank` is intentionally ignored because 2024–2025 Realtek sets
+///   `rank=0` on every OMX section and registers them dynamically through `libgstrtkcodec`.
+/// - Stock 2020–2022 Realtek/MStar without DTS (`W20H`, `W20P`, `W21A`, `W21P`, `W21U`, `W22P`)
+///   omit `[omxdtsdec]` completely while keeping all other OMX audio decoders.
+/// - Empty, malformed, or video-only files fail open and change nothing.
+pub fn apply_gst_omx_decoders(caps: &mut Caps, conf: &str) -> Vec<&'static str> {
+    if !caps.audio_has("dts") || caps.dts_restored {
+        return Vec::new();
+    }
+    let mut in_section = false;
+    let mut has_other_audio_omx = false;
+    let mut has_dts_omx = false;
+    for raw in conf.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_section = true;
+            let name = section.trim().to_ascii_lowercase();
+            if name.starts_with("omxdtsdec") {
+                has_dts_omx = true;
+            } else if name.starts_with("omxac3dec") || name.starts_with("omxaacdec") {
+                has_other_audio_omx = true;
+            }
+        } else if in_section {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim().eq_ignore_ascii_case("type-name") {
+                    let ty = value.trim();
+                    if ty.eq_ignore_ascii_case("GstOMXDTSDec") {
+                        has_dts_omx = true;
+                    } else if ty.eq_ignore_ascii_case("GstOMXAC3Dec")
+                        || ty.eq_ignore_ascii_case("GstOMXAACDec")
+                    {
+                        has_other_audio_omx = true;
+                    }
+                }
+            }
+        }
+    }
+    if has_other_audio_omx && !has_dts_omx {
+        drop_audio_codec(caps, "dts");
+        vec!["dts"]
+    } else {
+        Vec::new()
+    }
 }
 
 
@@ -856,16 +927,15 @@ impl Caps {
             return false;
         }
         let id = audio_codec_id(codec);
-        if self.receiver.hbr {
-            if id == "truehd" {
-                return true;
-            }
-            if id == "dts"
-                && dts_extension
-                && matches!(sample_rate, 48_000 | 96_000 | 192_000)
-            {
-                return true;
-            }
+        if self.receiver.hbr && id == "truehd" {
+            return true;
+        }
+        if self.receiver.hbr_dts
+            && id == "dts"
+            && dts_extension
+            && matches!(sample_rate, 48_000 | 96_000 | 192_000)
+        {
+            return true;
         }
         self.receiver.dts_core
             && id == "dts"
@@ -1023,6 +1093,30 @@ impl Caps {
     /// been seen playing a 7.1 DTS-HD MA as its core through it, so the row bounds the layout.
     pub fn audio_layout_supports(&self, codec: &str, channels: i64) -> bool {
         self.supports_channels(codec, channels, false)
+    }
+
+    /// Whether the set's own player MAY carry a Profile 7 MKV or MP4 to the picture as Dolby Vision. LG's
+    /// demuxers show one as HDR10; `dts_restore_plus`, which adds the `TRUEHD` row, replaces them with ones that
+    /// can, but the viewer can switch that part off and its marker is outside the app's jail. So this is only
+    /// a reason to try: the URI engine holds the play to what the service then reports. `dv_matroska` stands
+    /// for webOS 10.3 here, MP4 included: no patched set before it has been tried.
+    pub fn player_may_carry_dv_p7(&self) -> bool {
+        self.dv_matroska && self.table_truehd_channels().is_some()
+    }
+
+    /// The set's OWN player decodes this TrueHD track from a file it reads whole (the URI backend's
+    /// original): the table has a `TRUEHD` row, which LG's tables lack and `dts_restore_plus` adds with
+    /// the decoder (see [`Caps::dts_restored`]), and the row holds the track's width. TrueHD stays out of
+    /// [`Caps::audio`] on every set, because the app's own feed has no such path (#1832).
+    pub fn player_decodes_truehd(&self, codec: &str, channels: i64) -> bool {
+        audio_codec_id(codec) == "truehd"
+            && self.table_truehd_channels().is_some_and(|limit| channels <= i64::from(limit))
+    }
+
+    /// The width of the device table's own `TRUEHD` row. [`Caps::with_app_lossy_for`] writes a `truehd`
+    /// width for the app's decoder, which says nothing about the set's.
+    fn table_truehd_channels(&self) -> Option<u32> {
+        self.audio_channels.get("truehd").copied().filter(|_| !self.app_lossy_in_force.contains("truehd"))
     }
 
     fn supports_channels(&self, codec: &str, channels: i64, dts_fed_as_core: bool) -> bool {
@@ -1296,7 +1390,7 @@ pub fn audio_codec_id(codec: &str) -> Cow<'_, str> {
         return Cow::Owned(audio_codec_id(&codec.to_ascii_lowercase()).into_owned());
     }
     match codec {
-        "dca" | "dtshd" | "dtsma" => Cow::Borrowed("dts"),
+        "dca" | "dca-ma" | "dca_ma" | "dtshd" | "dts-hd" | "dts_hd" | "dtsma" | "dts-ma" | "dts_ma" | "dts_hd_ma" | "dts-hd-ma" | "dts:x" | "dtsx" => Cow::Borrowed("dts"),
         "ec-3" => Cow::Borrowed("eac3"),
         // Every LPCM flavour the bundled FFmpeg decodes is one codec to the planner: PMS names the
         // media's `pcm` and the stream's `pcm_s16le`, `pcm_s24le`, … The flavour is the demuxer's
@@ -1696,6 +1790,10 @@ fn read_caps(files: &Files) -> (Caps, bool) {
                 plx_base::eventlog::log(&format!(
                     "devcaps: gstcool dropped={gst_dropped:?} kept-unlisted={gst_unlisted:?}"
                 ));
+                if let Ok(omx_conf) = (files.read)(GST_OMX_CONF) {
+                    let omx_dropped = apply_gst_omx_decoders(&mut c, &omx_conf);
+                    plx_base::eventlog::log(&format!("devcaps: gstomx dropped={omx_dropped:?}"));
+                }
                 plx_base::eventlog::log(&format!(
                     "devcaps: hevc={} {}x{} vp9={} av1={} audio={} rows: h264={}x{}@{} hevc={}x{}@{}{vp9_row}{av1_row} vp9bits={} (device table)",
                     c.hevc,
@@ -1731,32 +1829,9 @@ fn read_caps(files: &Files) -> (Caps, bool) {
     (caps, measured)
 }
 
-/// Read the table once and log what was derived. Called at boot right after `webos::probe`,
-/// before anything can fail; safe when the file does not exist (older/odd firmware → assumed).
-/// The files are read the platform's way (`tv::device::files`); this model only parses them.
-pub fn probe() {
-    let files = crate::tv::device::files();
-    let (caps, measured) = read_caps(&files);
-    let _ = MEASURED.set(measured);
-    let info = crate::tv::device::info();
-    let (wide, learn, forget) = (
-        plx_base::devtrig::flag("nativeaudiowide"),
-        plx_base::devtrig::flag("nativeaudiolearn"),
-        plx_base::devtrig::flag("nativeaudioforget"),
-    );
-    // The layers in order: the table, minus the codecs gstcool.conf lists as switched off (above), minus
-    // [`EXCLUSIONS`]. That is the boot snapshot, and it is final. The refusals this install learned
-    // come after, from the stored record alone, at each play's start ([`start_caps`]): named or
-    // proved, a refusal reaches a play only once its queued write has landed. `nativeaudiowide` skips
-    // the AUDIO exclusions (a row's `dv_first_picture` stays, it is not an audio fact) and the learned
-    // layer (`nativeaudiolearn` beside it keeps the layer),
-    // `nativeaudioforget` the record.
-    let stack = audio_stack_from(|path| (files.exists)(path));
-    let _ = AUDIO_STACK.set(stack);
-    let mut boot = caps.clone();
-    let excluded = apply_exclusions(&mut boot, &info.webos.codename, wide, EXCLUSIONS);
-    if plx_base::devtrig::flag("appdecodelossy") {
-        boot = boot.with_app_lossy();
+fn apply_boot_devtriggers(boot: &mut Caps, app_decode_lossy: bool, dv_first_picture: Option<&str>) {
+    if app_decode_lossy {
+        *boot = boot.clone().with_app_lossy();
         #[cfg(feature = "devtriggers")]
         plx_base::eventlog::log(&format!(
             "devcaps: appdecodelossy trigger: every lossy APP_DECODED row decoded in the app (All, in force: {:?})",
@@ -1766,41 +1841,145 @@ pub fn probe() {
     // `dvfirstpicture` (a file holding `idr` or `any`) overrides the firmware row for this run: `idr`
     // forces it on, to exercise the landing guard on the dev set; `any` forces it off, so the no-picture
     // watchdog can be exercised on a set the row covers.
-    match plx_base::devtrig::read("dvfirstpicture").as_deref() {
+    match dv_first_picture {
         Some("idr") => boot.dv_first_picture = DvFirstPicture::IdrOnly,
         Some("any") => boot.dv_first_picture = DvFirstPicture::AnyIrap,
         _ => {}
     }
     #[cfg(feature = "devtriggers")]
-    if plx_base::devtrig::read("dvfirstpicture").is_some() {
+    if dv_first_picture.is_some() {
         plx_base::eventlog::log(&format!(
             "devcaps: dvfirstpicture trigger: the Dolby Vision splitter takes {:?} first",
             boot.dv_first_picture
         ));
     }
-    let lossy_rows = || APP_DECODED.iter().filter(|r| r.lossy);
-    plx_base::eventlog::log(&format!(
-        "devcaps: app lossy decode {:?}: enabled [{}] unmeasured [{}]",
-        boot.app_lossy,
-        lossy_rows().filter(|r| lossy_row_enabled(r, boot.app_lossy)).map(|r| r.id).collect::<Vec<_>>().join(","),
-        lossy_rows().filter(|r| r.measured.is_none()).map(|r| r.id).collect::<Vec<_>>().join(","),
-    ));
-    plx_base::eventlog::log(&format!(
-        "devcaps: firmware={:?} build={:?} audio stack={} audio layers: table+gst={} | exclusions: {} | -> audio={}{}{}",
-        info.webos.codename,
-        info.build,
-        stack.label(),
-        caps.audio,
-        if excluded.is_empty() { "none".to_string() } else { excluded.join(" ") },
-        boot.audio,
-        match (wide, learn) {
-            (true, true) => " (nativeaudiowide: audio exclusions ignored; nativeaudiolearn: refusals still learned)",
-            (true, false) => " (nativeaudiowide: audio exclusions and learned entries ignored)",
-            _ => "",
+}
+
+struct BootTriggers {
+    wide: bool,
+    learn: bool,
+    forget: bool,
+    app_decode_lossy: bool,
+    dv_first_picture: Option<String>,
+}
+
+fn format_video_rows(c: &Caps) -> String {
+    let av1_row = if c.av1 {
+        format!(" av1={}x{}@{}", c.av1_row.0, c.av1_row.1, c.av1_row.2)
+    } else {
+        String::new()
+    };
+    let vp9_row = if c.vp9 {
+        format!(" vp9={}x{}@{}", c.vp9_row.0, c.vp9_row.1, c.vp9_row.2)
+    } else {
+        String::new()
+    };
+    format!(
+        "hevc={} {}x{} vp9={} av1={} audio={} rows: h264={}x{}@{} hevc={}x{}@{}{vp9_row}{av1_row} vp9bits={}",
+        c.hevc,
+        c.hevc_max.0,
+        c.hevc_max.1,
+        c.vp9,
+        c.av1,
+        c.audio,
+        c.h264_row.0,
+        c.h264_row.1,
+        c.h264_row.2,
+        c.hevc_row.0,
+        c.hevc_row.1,
+        c.hevc_row.2,
+        c.vp9_bit_depth
+    )
+}
+
+fn probe_from(
+    source: crate::tv::CapsSource,
+    files: &Files,
+    info: &crate::tv::device::Info,
+    triggers: &BootTriggers,
+) -> (Boot, AudioStack, bool) {
+    match source {
+        crate::tv::CapsSource::WebosTable => {
+            let (caps, measured) = read_caps(files);
+            let (wide, learn, forget) = (triggers.wide, triggers.learn, triggers.forget);
+            // The layers in order: the table, minus the codecs gstcool.conf lists as switched off (above), minus
+            // [`EXCLUSIONS`]. That is the boot snapshot, and it is final. The refusals this install learned
+            // come after, from the stored record alone, at each play's start ([`start_caps`]): named or
+            // proved, a refusal reaches a play only once its queued write has landed. `nativeaudiowide` skips
+            // the AUDIO exclusions (a row's `dv_first_picture` stays, it is not an audio fact) and the learned
+            // layer (`nativeaudiolearn` beside it keeps the layer),
+            // `nativeaudioforget` the record.
+            let stack = audio_stack_from(|path| (files.exists)(path));
+            let mut boot = caps.clone();
+            let excluded = apply_exclusions(&mut boot, &info.webos.codename, wide, EXCLUSIONS);
+            apply_boot_devtriggers(&mut boot, triggers.app_decode_lossy, triggers.dv_first_picture.as_deref());
+            let lossy_rows = || APP_DECODED.iter().filter(|r| r.lossy);
+            plx_base::eventlog::log(&format!(
+                "devcaps: app lossy decode {:?}: enabled [{}] unmeasured [{}]",
+                boot.app_lossy,
+                lossy_rows().filter(|r| lossy_row_enabled(r, boot.app_lossy)).map(|r| r.id).collect::<Vec<_>>().join(","),
+                lossy_rows().filter(|r| r.measured.is_none()).map(|r| r.id).collect::<Vec<_>>().join(","),
+            ));
+            plx_base::eventlog::log(&format!(
+                "devcaps: firmware={:?} build={:?} audio stack={} audio layers: table+gst={} | exclusions: {} | -> audio={}{}{}",
+                info.webos.codename,
+                info.build,
+                stack.label(),
+                caps.audio,
+                if excluded.is_empty() { "none".to_string() } else { excluded.join(" ") },
+                boot.audio,
+                match (wide, learn) {
+                    (true, true) => " (nativeaudiowide: audio exclusions ignored; nativeaudiolearn: refusals still learned)",
+                    (true, false) => " (nativeaudiowide: audio exclusions and learned entries ignored)",
+                    _ => "",
+                },
+                if forget { " (nativeaudioforget: stored refusals ignored this run)" } else { "" },
+            ));
+            (Boot::new(boot, info.webos.codename.clone(), info.build.clone(), (wide, learn, forget)), stack, measured)
+        }
+        crate::tv::CapsSource::Computed { build, measured } => {
+            let mut boot = build();
+            let stack = AudioStack::Other;
+            apply_boot_devtriggers(&mut boot, triggers.app_decode_lossy, triggers.dv_first_picture.as_deref());
+            plx_base::eventlog::log(&format!(
+                "devcaps: {} (platform, measured={measured}, audio stack={})",
+                format_video_rows(&boot),
+                stack.label(),
+            ));
+            (Boot::new(boot, info.webos.codename.clone(), info.build.clone(), (false, false, false)), stack, measured)
+        }
+    }
+}
+
+/// Probe and log the device's decode capabilities once at boot. Called right after `webos::probe`,
+/// before anything can fail; safe when the table does not exist (older/odd firmware → assumed).
+/// Dispatches on [`tv::device::caps_source`]: [`CapsSource::WebosTable`](crate::tv::CapsSource::WebosTable)
+/// reads the platform's files (`tv::device::files`), while
+/// [`CapsSource::Computed`](crate::tv::CapsSource::Computed) constructs the platform-supplied capabilities directly.
+pub fn probe() {
+    let source = crate::tv::device::caps_source();
+    let files = crate::tv::device::files();
+    let info = crate::tv::device::info();
+    let triggers = match source {
+        crate::tv::CapsSource::WebosTable => BootTriggers {
+            wide: plx_base::devtrig::flag("nativeaudiowide"),
+            learn: plx_base::devtrig::flag("nativeaudiolearn"),
+            forget: plx_base::devtrig::flag("nativeaudioforget"),
+            app_decode_lossy: plx_base::devtrig::flag("appdecodelossy"),
+            dv_first_picture: plx_base::devtrig::read("dvfirstpicture"),
         },
-        if forget { " (nativeaudioforget: stored refusals ignored this run)" } else { "" },
-    ));
-    let _ = BOOT.set(Boot::new(boot, info.webos.codename.clone(), info.build.clone(), (wide, learn, forget)));
+        crate::tv::CapsSource::Computed { .. } => BootTriggers {
+            wide: false,
+            learn: false,
+            forget: false,
+            app_decode_lossy: plx_base::devtrig::flag("appdecodelossy"),
+            dv_first_picture: plx_base::devtrig::read("dvfirstpicture"),
+        },
+    };
+    let (boot, stack, measured) = probe_from(source, &files, info, &triggers);
+    let _ = MEASURED.set(measured);
+    let _ = AUDIO_STACK.set(stack);
+    let _ = BOOT.set(boot);
 }
 
 /// Whether [`caps`] reflects THIS set's table or the assumed profile — see [`MEASURED`].
@@ -2390,12 +2569,16 @@ mod tests {
     }
 
     #[test]
-    fn dts_loses_its_row_when_its_only_listed_decoder_is_off() {
+    fn software_only_avdec_dca_zero_without_hardware_line_keeps_dts() {
+        // Realtek (`W19P`, `W24H` LG B4 `k24`), MStar (`W18A`, `W19R`) and 2017 LX (`W17H`) list
+        // `avdec_dca=0` in `[sw_decoder]` without any LX `dts_audiodec` entry (#1847).
         let conf = GST_C1.replace("dts_audiodec=290\n", "");
         let mut c = native_set();
+        let before = c.clone();
         let (dropped, _) = apply_gst_decoders(&mut c, &conf);
-        assert_eq!(dropped, ["dts"]);
-        assert!(!c.audio_has("dts") && !c.forced_admits_dts());
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(c, before);
+        assert!(c.audio_has("dts") && c.forced_admits_dts());
     }
 
     #[test]
@@ -2453,12 +2636,13 @@ mod tests {
     }
 
     #[test]
-    fn a_conf_with_only_software_audio_decoders_keeps_the_baseline() {
+    fn a_conf_with_only_software_audio_decoders_drops_nothing() {
         let mut c = native_set();
+        let before = c.clone();
         let (dropped, _) = apply_gst_decoders(&mut c, GST_SOFTWARE_ONLY);
-        assert_eq!(dropped, ["dts"]);
-        assert_eq!(c.audio, "aac,ac3,eac3,opus,flac,alac,pcm");
-        assert!(!c.forced_admits_dts());
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(c, before);
+        assert!(c.audio_has("dts") && c.forced_admits_dts());
     }
 
     /// **The floor.** Even where a hardware element IS listed at rank 0 (and the software one too),
@@ -3406,7 +3590,19 @@ mod tests {
       "name" : "TRUEHD",
       "channels" : 8"#,
         );
-        assert!(parse(&truehd_table).unwrap().dts_restored);
+        let truehd = parse(&truehd_table).unwrap();
+        assert!(truehd.dts_restored);
+        // The row speaks for the set's own player only: the app's feed list does not gain the codec.
+        assert!(truehd.player_decodes_truehd("TrueHD", 8) && !truehd.audio_has("truehd"));
+        assert!(!truehd.player_decodes_truehd("truehd", 10), "wider than the row");
+        assert!(!truehd.player_decodes_truehd("eac3", 6), "another codec");
+        assert!(!parse(REAL).unwrap().player_decodes_truehd("truehd", 8), "a stock table has no row");
+        // `appdecodelossy` writes its own `truehd` width: that is the app's decoder, not the set's.
+        let in_app = parse(REAL).unwrap().with_app_lossy();
+        assert!(in_app.audio_channels.contains_key("truehd") && !in_app.player_decodes_truehd("truehd", 8));
+        assert!(!Caps { dv_matroska: true, ..in_app }.player_may_carry_dv_p7());
+        assert!(!Caps { dv_matroska: false, ..truehd.clone() }.player_may_carry_dv_p7(), "before webOS 10.3");
+        assert!(Caps { dv_matroska: true, ..truehd }.player_may_carry_dv_p7());
 
         let files = Files {
             read: |path| match path {
@@ -3421,6 +3617,162 @@ mod tests {
         assert!(restored_caps.dts_restored);
     }
 
+    /// The LG B4 OLED (`k24`, Realtek, webOS 9.2.4-48 `ombre-okapi`, software 23.23.30,
+    /// `HE_DTV_W24H_AFADATAA`, #1847): `gstcool.conf` has no LX `*_audiodec` lines and lists
+    /// `avdec_dca=0` in `[sw_decoder]`, while `/etc/xdg/gstomx.conf` defines `[omxdtsdec1]`
+    /// (`GstOMXDTSDec`, `rank=0` like every OMX codec under `rtkcodecbin`). Must keep DTS.
+    #[test]
+    fn lg_b4_k24_keeps_dts_across_gstcool_and_gstomx() {
+        const B4_GSTCOOL: &str = "\
+[rank]\n\
+mpegpsdemux=310\n\
+alsasink=0\n\
+pulsesink=0\n\
+decproxy=300\n\
+mediainfo=64\n\
+osssink=0\n\
+oss4sink=0\n\
+omxlpcmdec=290\n\
+dvdlpcmdec=0\n\
+adpcmdec=256\n\
+avenc_ac3=0\n\
+avenc_eac3=0\n\
+\n\
+[sw_decoder]\n\
+avdec_mp3=0\n\
+avdec_aac=0\n\
+avdec_ac3=0\n\
+avdec_dca=0\n\
+avdec_eac3=0\n\
+faad=0\n\
+vorbisdec=0\n\
+\n\
+[default_sink]\n\
+video=dvovideosink\n\
+audio=rtkalsasink\n";
+        const B4_GSTOMX: &str = "\
+[omxaacdec1]\n\
+type-name=GstOMXAACDec\n\
+core-name=/usr/lib/libomx_core.so\n\
+component-name=omx_adec\n\
+rank=0\n\
+\n\
+[omxac3dec1]\n\
+type-name=GstOMXAC3Dec\n\
+core-name=/usr/lib/libomx_core.so\n\
+component-name=omx_adec\n\
+rank=0\n\
+\n\
+[omxdtsdec1]\n\
+type-name=GstOMXDTSDec\n\
+core-name=/usr/lib/libomx_core.so\n\
+component-name=omx_adec\n\
+rank=0\n";
+        let files = Files {
+            read: |path| match path {
+                CAPS_TABLE => Ok(REAL.to_owned()),
+                GST_CONF => Ok(B4_GSTCOOL.to_owned()),
+                GST_OMX_CONF => Ok(B4_GSTOMX.to_owned()),
+                _ => Err(std::io::ErrorKind::NotFound.into()),
+            },
+            exists: |_| false,
+        };
+        let (caps, measured) = read_caps(&files);
+        assert!(measured);
+        assert!(caps.audio_has("dts"), "B4 k24 must keep DTS (got {})", caps.audio);
+        assert!(caps.audio_supports("dca", 6), "B4 k24 must direct-play DTS 5.1");
+        assert!(caps.forced_admits_dts(), "B4 k24 must admit DTS in Force Direct Play");
+    }
+
+    /// Realtek & MStar OMX decoder table (`/etc/xdg/gstomx.conf`) across firmware generations:
+    /// - 2016–2019 Realtek/MStar (`W16K`, `W18A`, `W19P`, `W19R`) have `[omxdtsdec]` -> keep DTS.
+    /// - 2020–2022 Realtek/MStar (`W20H`, `W20P`, `W21A`, `W21P`, `W21U`, `W22P`) omit it while
+    ///   listing other OMX audio decoders -> drop DTS (and Force Direct Play loses its DTS row).
+    /// - Patched `dts_restore` / `dts_restore_plus` sets keep DTS even without `[omxdtsdec]`.
+    /// - Empty, malformed, comment-only, or video-only `gstomx.conf` fails open.
+    #[test]
+    fn gstomx_conf_distinguishes_realtek_mstar_dts_generations_and_fails_open() {
+        const OMX_2019_RTK_WITH_DTS: &str = "\
+[omxaacdec]\ntype-name=GstOMXAACDec\nrank=257\n\
+[omxac3dec]\ntype-name=GstOMXAC3Dec\nrank=257\n\
+[omxdtsdec]\ntype-name=GstOMXDTSDec\nrank=257\n";
+        const OMX_2021_MSTAR_NO_DTS: &str = "\
+[omxac3dec]\ntype-name=GstOMXAC3Dec\ncomponent-name=OMX.MS.AC3.Decoder\nrank=256\n\
+[omxaacdec]\ntype-name=GstOMXAACDec\ncomponent-name=OMX.MS.AAC.Decoder\nrank=256\n";
+        const OMX_COMMENTED_OUT_DTS: &str = "\
+[omxaacdec]\ntype-name=GstOMXAACDec\nrank=257\n\
+# [omxdtsdec]\n; type-name=GstOMXDTSDec\n";
+        const OMX_VIDEO_ONLY: &str = "\
+[omxh264dec]\ntype-name=GstOMXH264Dec\nrank=257\n\
+[omxh265dec]\ntype-name=GstOMXH265Dec\nrank=257\n";
+
+        // 2019 Realtek with `[omxdtsdec]` keeps DTS.
+        let mut c = native_set();
+        let before = c.clone();
+        assert!(apply_gst_omx_decoders(&mut c, OMX_2019_RTK_WITH_DTS).is_empty());
+        assert_eq!(c, before);
+
+        // 2021 MStar / 2020-2022 Realtek without `[omxdtsdec]` drops DTS and its forced row.
+        let mut c = native_set();
+        assert_eq!(apply_gst_omx_decoders(&mut c, OMX_2021_MSTAR_NO_DTS), ["dts"]);
+        assert!(!c.audio_has("dts") && !c.forced_admits_dts());
+        assert!(c.audio_has("ac3") && c.audio_has("aac") && c.audio_has("opus"));
+
+        // Commented-out `[omxdtsdec]` does not count as present.
+        let mut c = native_set();
+        assert_eq!(apply_gst_omx_decoders(&mut c, OMX_COMMENTED_OUT_DTS), ["dts"]);
+        assert!(!c.audio_has("dts"));
+
+        // Patched `dts_restore` set keeps DTS even when `gstomx.conf` lacks `[omxdtsdec]`.
+        let files_restored = Files {
+            read: |path| match path {
+                CAPS_TABLE => Ok(REAL.to_owned()),
+                GST_CONF => Ok("[sw_decoder]\navdec_dca=290\n".to_owned()),
+                GST_OMX_CONF => Ok(OMX_2021_MSTAR_NO_DTS.to_owned()),
+                _ => Err(std::io::ErrorKind::NotFound.into()),
+            },
+            exists: |_| false,
+        };
+        let (restored, measured) = read_caps(&files_restored);
+        assert!(measured && restored.dts_restored);
+        assert!(restored.audio_has("dts") && restored.forced_admits_dts());
+
+        // Stock 2020-2022 Realtek/MStar end-to-end through `read_caps`: `gstcool.conf` has
+        // `avdec_dca=0` (drops nothing), `gstomx.conf` lacks `[omxdtsdec]` (drops DTS).
+        let files_stock_no_dts = Files {
+            read: |path| match path {
+                CAPS_TABLE => Ok(REAL.to_owned()),
+                GST_CONF => Ok(GST_SOFTWARE_ONLY.to_owned()),
+                GST_OMX_CONF => Ok(OMX_2021_MSTAR_NO_DTS.to_owned()),
+                _ => Err(std::io::ErrorKind::NotFound.into()),
+            },
+            exists: |_| false,
+        };
+        let (stock_no_dts, measured) = read_caps(&files_stock_no_dts);
+        assert!(measured && !stock_no_dts.dts_restored);
+        assert!(!stock_no_dts.audio_has("dts") && !stock_no_dts.forced_admits_dts());
+
+        // 2017 LX (`W17H`: `audiodec=290`, `avdec_dca=0`, no `gstomx.conf`) keeps DTS.
+        let files_w17h = Files {
+            read: |path| match path {
+                CAPS_TABLE => Ok(REAL.to_owned()),
+                GST_CONF => Ok("[rank]\naudiodec=290\n[sw_decoder]\navdec_ac3=0\navdec_dca=0\n".to_owned()),
+                _ => Err(std::io::ErrorKind::NotFound.into()),
+            },
+            exists: |_| false,
+        };
+        let (w17h, measured) = read_caps(&files_w17h);
+        assert!(measured && w17h.audio_has("dts") && w17h.forced_admits_dts());
+
+        // Empty, garbage, or video-only `gstomx.conf` fails open.
+        for bad in ["", "\n\n", "garbage", OMX_VIDEO_ONLY] {
+            let mut c = native_set();
+            let before = c.clone();
+            assert!(apply_gst_omx_decoders(&mut c, bad).is_empty(), "{bad:?}");
+            assert_eq!(c, before, "{bad:?}");
+        }
+    }
+
     #[test]
     fn receiver_admission_takes_admitted_tracks_and_never_mutates_caps_audio() {
         let base = Caps::assumed();
@@ -3430,7 +3782,7 @@ mod tests {
 
         let core = base
             .clone()
-            .with_receiver_admission(ReceiverAdmission { dts_core: true, hbr: false });
+            .with_receiver_admission(ReceiverAdmission { dts_core: true, hbr: false, hbr_dts: false });
         assert_eq!(core.audio, base.audio, "Caps::audio must not be mutated");
         assert_eq!(core.audio_channels, base.audio_channels, "Caps::audio_channels must not be mutated");
         assert_eq!(core.app_lossy_in_force, base.app_lossy_in_force);
@@ -3445,7 +3797,7 @@ mod tests {
 
         let hbr = base
             .clone()
-            .with_receiver_admission(ReceiverAdmission { dts_core: false, hbr: true });
+            .with_receiver_admission(ReceiverAdmission { dts_core: false, hbr: true, hbr_dts: true });
         assert_eq!(hbr.audio, base.audio, "Caps::audio must not be mutated");
         assert!(hbr.receiver_takes("truehd", 8, 48_000, false));
         assert!(hbr.receiver_takes("truehd", 6, 96_000, false));
@@ -3456,13 +3808,137 @@ mod tests {
         assert!(hbr.receiver_takes("dtsma", 8, 48_000, true));
         assert_eq!(audio_codec_id("dtshd"), "dts");
         assert_eq!(audio_codec_id("DTSMA"), "dts");
+        for alias in [
+            "dca-ma", "dca_ma", "DCA-MA", "dts-hd", "dts_hd", "dts-ma", "dts_ma", "dts_hd_ma",
+            "dts-hd-ma", "DTS_HD_MA", "DTS-HD-MA", "dts:x", "dtsx",
+        ] {
+            assert_eq!(audio_codec_id(alias), "dts", "alias {alias:?} must map to dts");
+        }
         assert!(!hbr.receiver_takes("dca", 8, 96_000, false), "96 kHz plain DTS without EXSS stays refused");
         assert!(!hbr.receiver_takes("dca", 6, 48_000, false), "plain 48 kHz DTS is not admitted when dts_core is off (#1784)");
         assert!(!hbr.receiver_takes("ac3", 6, 48_000, false));
+
+        let truehd_only = base
+            .clone()
+            .with_receiver_admission(ReceiverAdmission { dts_core: false, hbr: true, hbr_dts: false });
+        assert!(truehd_only.receiver_takes("truehd", 8, 48_000, false));
+        assert!(!truehd_only.receiver_takes("dtshd", 8, 48_000, true));
+        assert!(!truehd_only.receiver_takes("dts", 6, 48_000, false));
 
         let stripped = hbr.without_receiver_admission();
         assert_eq!(stripped, base);
         assert!(!stripped.receiver_takes("dts", 6, 48_000, true));
         assert!(!stripped.receiver_takes("truehd", 8, 48_000, false));
+    }
+
+    #[test]
+    fn computed_caps_source_skips_webos_files_and_logs_platform_summary() {
+        let panicking_files = Files {
+            read: |path| panic!("Computed must not read webOS file {path}"),
+            exists: |path| panic!("Computed must not stat webOS path {path}"),
+        };
+        let info = crate::tv::device::Info::default();
+        let triggers = BootTriggers {
+            wide: false,
+            learn: false,
+            forget: false,
+            app_decode_lossy: false,
+            dv_first_picture: None,
+        };
+        let log = plx_base::eventlog::with_private_log(|| {
+            let (boot, stack, measured) = probe_from(
+                crate::tv::CapsSource::Computed { build: Caps::assumed, measured: false },
+                &panicking_files,
+                &info,
+                &triggers,
+            );
+            assert!(!measured);
+            assert_eq!(stack, AudioStack::Other);
+            assert_eq!(*boot.caps, Caps::assumed());
+            assert!(!boot.learns);
+            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default()
+        });
+        assert!(!log.contains("49SM9000PLA"), "no bogus 49SM9000PLA log line: {log}");
+        assert!(!log.contains(CAPS_TABLE), "no webOS table path logged: {log}");
+        assert!(
+            log.contains("devcaps: hevc=true 3840x2176") && log.contains("(platform, measured=false, audio stack=other)"),
+            "expected clean platform devcaps summary: {log}"
+        );
+    }
+
+    #[test]
+    fn computed_caps_source_honors_measured_flag_and_devtriggers() {
+        fn custom_caps() -> Caps {
+            Caps {
+                av1: true,
+                av1_row: (3840, 2176, 60),
+                ..Caps::assumed()
+            }
+        }
+        let info = crate::tv::device::Info::default();
+        let triggers = BootTriggers {
+            wide: false,
+            learn: false,
+            forget: false,
+            app_decode_lossy: true,
+            dv_first_picture: Some("idr".to_owned()),
+        };
+        let log = plx_base::eventlog::with_private_log(|| {
+            let (boot, stack, measured) = probe_from(
+                crate::tv::CapsSource::Computed { build: custom_caps, measured: true },
+                &Files::NONE,
+                &info,
+                &triggers,
+            );
+            assert!(measured);
+            assert_eq!(stack, AudioStack::Other);
+            assert!(boot.caps.av1);
+            assert_eq!(boot.caps.av1_row, (3840, 2176, 60));
+            assert_eq!(boot.caps.app_lossy, AppLossy::All);
+            assert_eq!(boot.caps.dv_first_picture, DvFirstPicture::IdrOnly);
+            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default()
+        });
+        assert!(
+            log.contains("av1=3840x2176@60") && log.contains("(platform, measured=true, audio stack=other)"),
+            "expected measured platform summary: {log}"
+        );
+    }
+
+    #[test]
+    fn webos_table_caps_source_preserves_table_and_exclusion_logs() {
+        let info = crate::tv::device::Info {
+            release: "6.5.3".into(),
+            build: "6.5.3-47".into(),
+            major: 6,
+            webos: crate::tv::device::WebosDetail {
+                codename: "kisscurl-koli".into(),
+                api: "6.5.3".into(),
+                name: "webOS TV".into(),
+            },
+        };
+        let triggers = BootTriggers {
+            wide: false,
+            learn: false,
+            forget: false,
+            app_decode_lossy: false,
+            dv_first_picture: None,
+        };
+        let log = plx_base::eventlog::with_private_log(|| {
+            let (boot, stack, measured) = probe_from(
+                crate::tv::CapsSource::WebosTable,
+                &SERVES_TABLE_AND_CONF,
+                &info,
+                &triggers,
+            );
+            assert!(measured);
+            assert_eq!(stack, AudioStack::Liblxa);
+            assert!(!boot.caps.audio_has("dts"));
+            assert_eq!(boot.caps.audio_channels.get("opus"), Some(&2));
+            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default()
+        });
+        assert!(log.contains("(device table)"), "{log}");
+        assert!(log.contains("devcaps: app lossy decode"), "{log}");
+        assert!(log.contains("devcaps: firmware=\"kisscurl-koli\" build=\"6.5.3-47\" audio stack=liblxa"), "{log}");
+        assert!(log.contains("exclusions: opus<=2"), "{log}");
     }
 }

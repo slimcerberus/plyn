@@ -118,15 +118,19 @@ pub struct AudioRoute<'a> {
 }
 
 /// **What only the route knows about the Subtitles page**: the Timing read-out, whether the server draws the
-/// subtitle, and the remembered-subtitle note. Passed to [`subtitles_page`] while playing, never otherwise.
+/// subtitle, and whether a pre-chosen subtitle was withheld on a copy remux. Passed to [`subtitles_page`]
+/// while playing, never otherwise.
 pub struct SubtitleRoute {
     /// The Timing row's read-out, in ms.
     pub offset_ms: i64,
     /// Why the server draws the subtitle into the picture, when it does (Timing and Style are then disabled).
     pub burn: Option<plx_media::route::BurnReason>,
-    /// The show's remembered subtitle was chosen for this play and the route shows none of it: one inert note
-    /// closes the first group.
-    pub memory_note: bool,
+    /// A subtitle chosen ahead of playback (remembered for the show, or explicitly picked on Detail)
+    /// could not be shown on this copy remux: one inert note closes the first group.
+    pub withheld: Option<plx_media::route::SubtitleWithheld>,
+    /// Whether video transcoding is disabled on the playing item's Plex server
+    /// (`plx_media::route::cur_video_remux_only`). Refines the withheld-subtitle note copy.
+    pub transcoding_off: bool,
 }
 
 /// **The context a page's rows are built for**: what every page reads, the checked audio and subtitle.
@@ -310,8 +314,24 @@ pub fn subtitles_page(cx: &TrackCx<'_>, model: &SubModel, route: Option<&Subtitl
                 }
             }
         });
-        let remembered = route.is_some_and(|r| r.memory_note);
-        form.section(if at == 0 && remembered { out.note(msg::widgets_tracks_sub_remembered_note()) } else { out })
+        let withheld = route.and_then(|r| r.withheld);
+        let transcoding_off = route.is_some_and(|r| r.transcoding_off);
+        let out = match (at, withheld, transcoding_off) {
+            (0, Some(plx_media::route::SubtitleWithheld::Remembered), true) => {
+                out.note(msg::widgets_tracks_sub_remembered_transcoding_off_note())
+            }
+            (0, Some(plx_media::route::SubtitleWithheld::Remembered), false) => {
+                out.note(msg::widgets_tracks_sub_remembered_note())
+            }
+            (0, Some(plx_media::route::SubtitleWithheld::Preselected), true) => {
+                out.note(msg::widgets_tracks_sub_selected_transcoding_off_note())
+            }
+            (0, Some(plx_media::route::SubtitleWithheld::Preselected), false) => {
+                out.note(msg::widgets_tracks_sub_selected_note())
+            }
+            _ => out,
+        };
+        form.section(out)
     });
     let initial = match sub {
         SubState::ForcedOnly { .. } => TrackRow::SubForcedOnly,

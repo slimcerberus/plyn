@@ -91,7 +91,7 @@
   "browse.login.slow": "这比平时花费的时间更长。",
   "browse.login.title": "登录 Plex",
   "browse.login.instructions": "用手机摄像头扫描代码，或使用此处显示的地址和代码在此电视上手动关联。",
-  "browse.search.placeholder": "搜索你的媒体库",
+  "browse.search.placeholder": "搜索电影和电视剧",
   "browse.search.one_more": "还需 1 个字符",
   "browse.search.recents": "最近搜索",
   "browse.search.clear": "清除最近搜索",
@@ -101,6 +101,7 @@
   "browse.search.results": "搜索结果",
   "browse.search.your_server": "你的服务器",
   "browse.search.shared_server": "共享服务器",
+  "browse.search.catalog": "Plex 目录",
   "browse.home.loading": "正在加载你的媒体库…",
   "browse.login.failed": "无法登录",
   "browse.login.finding": "正在查找你的服务器…",
@@ -296,6 +297,12 @@
   "browse.livetv.channel_count": {
     "other": "{count} 个频道"
   },
+  "browse.kind.other_videos": "其他视频",
+  "browse.kind.videos": "视频",
+  "browse.library.videos": {
+    "other": "{count} 个视频"
+  },
+  "browse.library.no_videos": "{library} 中没有视频",
   "browse.server_setup.title": "连接到你的 Plex 服务器",
   "browse.server_setup.instructions": "在局域网中查找服务器，或输入其本地地址。",
   "browse.server_setup.address": "服务器地址",

@@ -61,7 +61,7 @@ mod playback_options;
 pub use playback_options::{DetailAutoplay, DolbyVisionMode, InstantDpadSeeking, MarkerSkipMode, ReceiverAudio, RemoteControl, UriEngine};
 
 pub use prefs::{IntroSkipPref, CreditsSkipPref, DetailAutoplayPref, DolbyVisionModePref, InstantDpadSeekingPref, ReceiverAudioPref, RemoteControlPref, UriEnginePref, HoldHintTaughtPref, effective, effective_hud, normalize_server_catalog, own_prefs, persist_profile_grants, persist_profile_hud, persist_profile_pref, persist_profile_server_catalog, persist_profile_watch_party_notice, put_own, stored_marker_grants, stored_server_catalog, stored_watch_party_notice, stored_effective, stored_effective_hud, tenure, CachedSection, CachedServerCatalog, HudSelectionPref, AudioEnhancementsPref,
-    DeckPressPref, DirectPlayModePref, HdrOverlayBrightnessPref, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsPref,
+    AutomaticForcedSubtitlesPref, DeckPressPref, DirectPlayModePref, HdrOverlayBrightnessPref, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsPref,
     ProfilePrefsRecord, ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipIntervalPref,
     SubtitleBackgroundPref, SubtitleEdgePref, SubtitleFontPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UiResolutionPref, UnderPostersPref};
 use prefs::ProfileMemory;
@@ -2564,9 +2564,11 @@ pub struct LastLibrary {
 
 /// One remembered library, tagged with the TYPE whose tab it answers for.
 ///
-/// `kind` is the wire's own `Directory.type` string (`movie` / `show`) rather than an enum
+/// `kind` is the app's own code for the type (`SecKind::wire`: `movie` / `show` / `video`, where
+/// `video` is Plex's Other Videos, whose wire `Directory.type` is `movie`) rather than an enum
 /// discriminant, so a reordered `SecKind` cannot silently repoint an entry written by an older
-/// build — the same reason [`PinnedLib`] keys on a machine id rather than a roster position.
+/// build — the same reason [`PinnedLib`] keys on a machine id rather than a roster position. A code
+/// a build does not know is skipped when read and kept when the list is rewritten.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct TypedLib {

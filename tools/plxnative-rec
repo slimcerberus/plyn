@@ -94,7 +94,7 @@ UI_ENUMS = {
     'skip_interval': ('5s', '10s', '15s', '30s', '60s'),
     'instant_dpad_seeking': ('off', 'on'),
     'uri_engine': ('off', 'on'),
-    'dolby_vision_mode': ('auto', 'off'),
+    'dolby_vision_mode': ('p81', 'auto', 'off'),
     'deck_press': ('details', 'play'),
 }
 # The two caption settings a profile may also hold as a number: a size as the face's px and a position as
@@ -104,7 +104,7 @@ UI_NUMBERS = {
     'subtitle_size': (18, 72, 1),
     'subtitle_position': (10, 420, 10),
 }
-LANGUAGE_ENUM = ('system', 'en', 'es', 'be', 'ca', 'fr', 'it', 'pt', 'de', 'hu', 'ru', 'pl', 'nl', 'hr', 'sq', 'zh')
+LANGUAGE_ENUM = ('system', 'en', 'es', 'be', 'ca', 'fr', 'it', 'pt', 'de', 'hu', 'ru', 'pl', 'nl', 'hr', 'sq', 'zh', 'ko', 'cs')
 POSTER_LADDER = ('year_length', 'genre', 'video', 'age_rating_score', 'none')
 POSTER_PARTS = {
     'detail_parts': ('year', 'length', 'genre', 'video_quality', 'age_rating', 'score'),
@@ -115,7 +115,7 @@ POSTER_PARTS = {
 # Shape of the actual producer's permanent V13 anchor: keys, scalar types and array
 # arities only, never values. This closes new initial-state domains without granting
 # arbitrary strings permission. The raw anchor hash is pinned independently in tests.
-CURRENT_FP = 3772608885829533727  # Current V13 producer fingerprint.
+CURRENT_FP = 16142053997024491485  # Current V13 producer fingerprint.
 CURRENT_MANIFEST_SHAPE = '59120bd99cf7687b732343385c8623508aa21f86e3268fae175987a3f6a773fc'
 
 

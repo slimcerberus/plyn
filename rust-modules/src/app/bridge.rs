@@ -62,7 +62,7 @@ use plx_ui::containers::modal::{HostRender, HostUpdate, Phase, Style};
 use plx_ui::dispatch::{CxParts, Dispatcher, FrameReport, Rig, Split};
 #[cfg(test)]
 use plx_screens::registry::every_surface_arg;
-#[cfg(test)]
+#[cfg(any(test, all(feature = "test-support", feature = "sim")))]
 use plx_ui::dispatch::NoTap;
 use plx_ui::frame::Budget;
 use plx_machine::machine::{
@@ -207,6 +207,9 @@ pub(crate) struct AppViews<'a> {
     pub(crate) metadata: plx_data::metadata::MetadataView<'a>,
     /// The player's subtitle search (`plx_data::subsearch`).
     pub(crate) subtitle_search: plx_data::subsearch::SubSearchView<'a>,
+    /// The catalog page's read (discussion #1659): the Detail page of a title no server holds reads
+    /// its record, load and Watchlist membership here (`MetadataLike::catalog`).
+    pub(crate) catalog: plx_data::catalog::CatalogView<'a>,
     /// **The playback session, as this frame's publication** (spec §2.3, phase 9). The Player
     /// machine (`App.player`) owns the value; `Split` can only lend what the RIG owns, so the loop
     /// copies the decisions in once per frame ([`plx_media::route::PlaybackSession::publication`]) and
@@ -248,7 +251,7 @@ impl Bridge<'_> {
         AppViews { inputs: &self.retained.screen_inputs, native_preview_available: self.retained.live_screen_inputs, clock: &self.retained.clock_facts, marker_prefs: self.retained.marker_prefs, auth: self.session.read(), hubs: self.retained.hubs.view(), listing: self.retained.listing.view(),
             directory: self.retained.directory.view(), section_hubs: self.retained.section_hubs.view(),
             search: self.retained.search.view(), metadata: self.stores.metadata_view(),
-            person: self.stores.person_view(), collection: self.stores.collection_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session,
+            person: self.stores.person_view(), collection: self.stores.collection_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), catalog: self.stores.catalog_view(), session,
             transport_paused: self.retained.transport_paused,
             today: self.retained.today, wall: self.retained.wall(), instant: self.retained.instant(), beneath: None }
     }
@@ -395,12 +398,16 @@ impl plx_screens::registry::LibraryLike for AppHost {
 
 impl plx_screens::registry::PersonLike for AppHost {
     fn person<'a>(cx: &Cx<'a, Self>) -> plx_data::person::PersonView<'a> { cx.views.person }
+    fn art_server(cx: &Cx<'_, Self>) -> Option<plx_plex::plex::ServerId> { cx.views.catalog.art_server }
 }
 
 impl plx_screens::registry::MetadataLike for AppHost {
     fn metadata<'a>(cx: &Cx<'a, Self>) -> plx_data::metadata::MetadataView<'a> { cx.views.metadata }
     fn subtitle_search<'a>(cx: &Cx<'a, Self>) -> Option<plx_data::subsearch::SubSearchView<'a>> {
         Some(cx.views.subtitle_search)
+    }
+    fn catalog<'a>(cx: &Cx<'a, Self>) -> Option<plx_data::catalog::CatalogView<'a>> {
+        Some(cx.views.catalog)
     }
 }
 
@@ -623,6 +630,12 @@ struct StoreSessionCapture {
     household: Vec<i64>,
     controlled: bool,
     tape_active: bool,
+    /// The plex.tv identity the Search catalog lane asks as (`SearchInput::account`): what
+    /// [`Bridge::watchlist_input`] would build, read in the same fenced capture as the profile it
+    /// belongs to and kept until the session or the profile publication moves, so a Search pump
+    /// running every frame reads no credential. `None` in a controlled run (a recording or a replay
+    /// asks plex.tv nothing) and with no plex.tv credential seated.
+    account: Option<plx_data::watchlist::WatchlistAuth>,
 }
 
 impl StoreSessionCapture {
@@ -637,6 +650,8 @@ impl StoreSessionCapture {
         let visible_generation = session::visible_generation();
         let tenure = session::tenure();
         let profile = session::current_snapshot();
+        let credential = profile.user.as_ref().and_then(session::plex_tv_credential);
+        let client_id = session::peek().client_id.clone();
         if revision() != before { return false; }
         if !std::sync::Arc::ptr_eq(&self.observed, &observed) {
             self.household = observed.household_ids();
@@ -648,14 +663,18 @@ impl StoreSessionCapture {
         self.visible_generation = visible_generation;
         self.tenure = tenure;
         self.profile_generation = profile.generation;
+        self.account = plx_data::watchlist::WatchlistInput::new(profile, credential, &client_id).auth().cloned();
         self.revision = Some(before);
         true
     }
+    /// The account rides only while it belongs to the profile this capture publishes: a Bridge whose
+    /// session publisher is scoped can seat another profile than the global one it was read from.
     fn search_input<'a>(&'a self, keys: &'a plx_plex::plex::ClientKeys) -> plx_data::search::SearchInput<'a> {
         plx_data::search::SearchInput { keys, recents: plx_data::search::recents::Input {
             session: &self.observed, settled: self.session.is_some(),
             profile_generation: self.profile_generation, session_generation: self.visible_generation, tenure: self.tenure,
-            profile_key: &self.profile_key } }
+            profile_key: &self.profile_key },
+            account: self.account.as_ref().filter(|auth| !self.controlled && auth.generation == self.profile_generation) }
     }
 }
 
@@ -681,6 +700,8 @@ pub(crate) struct Bridge<'a> {
 type CatalogKey = (u64, String, String, Vec<plx_plex::plex::session::CachedServerCatalog>);
 
 pub(crate) struct BridgeRetained {
+    /// A foreground idle presentation covers the page for this turn only.
+    pub(super) page_covered: bool,
     #[cfg(feature = "devtriggers")]
     api_profile_correlation: u32,
     #[cfg(feature = "devtriggers")]
@@ -957,7 +978,7 @@ impl BridgeRetained {
             hubs: self.hubs.view(), listing: self.listing.view(), directory: self.directory.view(),
             section_hubs: self.section_hubs.view(), search: self.search.view(),
             metadata: stores.metadata_view(), person: stores.person_view(), collection: stores.collection_view(),
-            subtitle_search: stores.subtitle_search_view(), livetv: stores.livetv_view(), session: &self.playback,
+            subtitle_search: stores.subtitle_search_view(), catalog: stores.catalog_view(), livetv: stores.livetv_view(), session: &self.playback,
             transport_paused: self.transport_paused, today: self.today, wall: self.wall(), instant: self.instant(), beneath: None }
     }
 
@@ -1022,14 +1043,15 @@ impl BridgeRetained {
     /// The same bridge over a measure that needs no fonts — the ONLY constructor a host test may
     /// use. See [`Bridge::measure`] for what happens to a test that reaches for `new` instead: it
     /// dies inside `text.rs` on a `debug_assert!`, several frames away from anything it asserted.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(all(not(test), feature = "test-support"), allow(dead_code))]
     pub(crate) fn for_test(now_us: fn() -> u64) -> (super::runtime_owners::RuntimeOwners, Self) {
         Self::for_test_on(now_us, super::platform::Platform::HOST_TEST.shell)
     }
 
     /// [`Self::for_test`] on a given platform's shell, for a test that counts what the bridge's
     /// callers ask of the shell (the PLAY key's and Back's pointer hide).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn for_test_on(now_us: fn() -> u64, shell: &'static dyn Shell)
         -> (super::runtime_owners::RuntimeOwners, Self) {
         static FIXTURE: plx_ui::fixture::FixtureMeasure = plx_ui::fixture::FixtureMeasure;
@@ -1144,6 +1166,7 @@ impl BridgeRetained {
         let mut runtime = super::runtime_owners::RuntimeOwners::new(
             init, session_adapter, consent, consent_adapter, stores, store_runner, companion, update);
         let mut retained = Self {
+            page_covered: false,
             session_cache_generation: plx_plex::plex::session::visible_generation(),
             plex_visual_inputs: Default::default(),
             cache_refresh_begun: None,
@@ -1345,13 +1368,24 @@ impl Bridge<'_> {
         Some((item, plx_ui::popover::Opener { rect: Some(card.rest_rect?) }))
     }
 
+    /// The catalog title (the Search page's Plex catalog row) `focus` is on, read from the page as
+    /// [`Self::search_selection`] reads a server result, and where it is drawn.
+    pub(crate) fn search_catalog_selection(&self, d: &Dispatcher<AppHost>, entry: EntryId, focus: Option<FocusKey<u32>>)
+        -> Option<(plx_data::search::catalog::CatalogHit, plx_ui::popover::Opener)> {
+        let e = d.nav.entry(entry).filter(|e| e.arg == AppArg::Search)?;
+        let screen = &e.inst.as_ref()?.screen;
+        let parts = CxParts { tick: Tick::default(), press: Default::default(),
+            focus: plx_machine::machine::FocusRead { current: focus, ..Default::default() }, owner: InputOwner::Entry(entry),
+            ..d.parts(Tick::default()) };
+        let cx = parts.cx::<AppHost>(self.views(), &self.retained.measure);
+        let card = screen.focused_card(&cx, focus, Some(At::Drawn))?;
+        let hit = card.item.downcast_ref::<plx_data::search::catalog::CatalogHit>()?.clone();
+        Some((hit, plx_ui::popover::Opener { rect: Some(card.rest_rect?) }))
+    }
+
     pub(crate) fn search_tab_available(&self, tab: HomeTab) -> bool {
-        match tab {
-            HomeTab::Movies => self.retained.directory.view().preferred(plx_data::browse::SecKind::Movie).is_some(),
-            HomeTab::Shows => self.retained.directory.view().preferred(plx_data::browse::SecKind::Show).is_some(),
-            HomeTab::LiveTv => self.livetv_available(),
-            _ => true,
-        }
+        if tab == HomeTab::LiveTv { return self.livetv_available(); }
+        tab.section().is_none_or(|kind| self.retained.directory.view().preferred(kind).is_some())
     }
 
     pub(crate) fn library_selection(&self, d: &Dispatcher<AppHost>, entry: EntryId, focus: Option<FocusKey<u32>>)
@@ -1552,8 +1586,8 @@ impl Bridge<'_> {
 
     /// Restore a detail page that is about to mount to a `Spot` no `ReturnState` holds — see
     /// [`plx_screens::registry::DetailSeed`].
-    pub(crate) fn seed_detail(&mut self, sid: plx_plex::plex::ServerId, rk: &str, spot: plx_data::metadata::Spot) {
-        self.mounter.seed = Some(plx_screens::registry::DetailSeed { sid, rk: rk.to_string(), spot });
+    pub(crate) fn seed_detail(&mut self, sid: plx_plex::plex::ServerId, rk: &str, spot: plx_data::metadata::Spot, art: String) {
+        self.mounter.seed = Some(plx_screens::registry::DetailSeed { sid, rk: rk.to_string(), spot, art });
     }
 
     /// Where the next player instance returns to — see `AppMounter::player_origin`.
@@ -1733,6 +1767,11 @@ impl Bridge<'_> {
         self.mounter.player_menu_anchor = anchor;
     }
 
+    /// The HUD button the next player menu morphs from — see [`AppMounter::player_menu_opener`].
+    pub(crate) fn seed_player_menu_opener(&mut self, opener: Option<plx_screens::player::overlay::PlayerMenuOpener>) {
+        self.mounter.player_menu_opener = opener;
+    }
+
     /// The folded rows the next More menu lists — see [`AppMounter::player_more_folds`]. Empty clears them, for the
     /// reason [`Self::seed_player_menu_anchor`] clears its rect.
     pub(crate) fn seed_player_more_folds(&mut self, folded: Vec<plx_appkit::more_menu::FoldedRow>) {
@@ -1896,7 +1935,7 @@ impl Bridge<'_> {
         if !self.retained.live_screen_inputs { return false; }
         let mut next = self.watch_party.view(now);
         next.carry_from(&self.retained.screen_inputs.watch_party);
-        next.name = self.seated_profile_title().and_then(super::watch_party_ui::party_name).unwrap_or_default();
+        next.name = self.seated_name().unwrap_or_default();
         next.notice_due = !self.watch_party_notice_accepted();
         next.offered = self.retained.screen_inputs.settled && plx_net::net::threaded_tls_ready();
         let waiting = next.phase == plx_appkit::watch_party::Phase::Reconnecting;
@@ -2408,6 +2447,7 @@ impl Bridge<'_> {
             capture.profile_generation = profile.generation;
             if capture.profile_key != key { capture.profile_key.clear(); capture.profile_key.push_str(key); }
             capture.revision = None;
+            capture.account = None;
         } else {
             if !capture.refill_store_session(session::screen_input_revision) { return false; }
             if !self.session_adapter.publishes_globally() {
@@ -2657,9 +2697,28 @@ impl Bridge<'_> {
     /// The catalog page mounted (or read again) for `hex`: the store's `open` handed
     /// `watchlist_input()`, then its read started in this call.
     pub(crate) fn catalog_open(&mut self, hex: [u8; 12]) {
-        let input = Self::watchlist_input();
+        let input = self.catalog_input();
         { let _step = plx_base::step::StepScope::enter(); self.stores.catalog.open(hex, &input); }
         self.start_store_jobs_of(StoreId::Catalog);
+    }
+
+    /// The identity the catalog page's read asks as. A controlled run (a recording, a replay, a capture
+    /// without live screen inputs) asks plex.tv nothing, as Search's catalog lane and the Person page
+    /// do: it carries no credential, so the store emits no job and reads the title as unreachable.
+    fn catalog_input(&self) -> plx_data::watchlist::WatchlistInput {
+        let controlled = !self.retained.live_screen_inputs || plx_data::stores::tape::active();
+        if controlled {
+            plx_data::watchlist::WatchlistInput::new(Self::seated_profile(), None, "")
+        } else {
+            Self::watchlist_input()
+        }
+    }
+
+    /// [`Self::catalog_open`] without starting the job it emits: a test reads the outbox.
+    #[cfg(test)]
+    pub(crate) fn catalog_open_held_for_test(&mut self, hex: [u8; 12]) {
+        let input = self.catalog_input();
+        self.stores.catalog.open(hex, &input);
     }
 
     /// The catalog page went away (or the profile changed): forget the title. A reset emits no
@@ -2827,7 +2886,8 @@ fn start_jobs(&mut self, jobs: Vec<plx_data::stores::StoreJob>) -> usize {
     /// backstop would start it a frame late), and a nonzero `late_store_jobs` is a sender the
     /// backstop has ALREADY rescued, which the job check alone cannot see once `update()` has run
     /// its pump.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
+    #[cfg_attr(all(not(test), feature = "test-support"), allow(dead_code))]
     pub(crate) fn assert_no_store_jobs_left_for_test(&self) {
         assert!(!self.stores.has_jobs(),
             "a store job sits on an outbox: its sender neither ran through its store's Bridge drain (metadata_run / metadata_pump_season / person_pump / collection_pump / livetv_run / livetv_pump / catalog_open / catalog_pump / subsearch_pump / search_run / search_pump / reconcile_pump / browse_run / browse_discover_pump / hubs_run / viewstate_run / viewstate_pump / notify_pump / start_store_jobs_in / start_store_jobs_of) nor drained with Bridge::start_store_jobs");
@@ -3518,7 +3578,7 @@ impl Bridge<'_> {
             let publication = self.session.publication();
             let cx = parts.cx::<AppHost>(AppViews { inputs: &self.retained.screen_inputs, native_preview_available: self.retained.live_screen_inputs, clock: &self.retained.clock_facts, marker_prefs: self.retained.marker_prefs, auth: publication.read(),
                 hubs: self.retained.hubs.view(), listing: self.retained.listing.view(), directory: self.retained.directory.view(),
-                section_hubs: self.retained.section_hubs.view(), search: self.retained.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), session: &self.retained.playback,
+                section_hubs: self.retained.section_hubs.view(), search: self.retained.search.view(), metadata: self.stores.metadata_view(), person: self.stores.person_view(), collection: self.stores.collection_view(), livetv: self.stores.livetv_view(), subtitle_search: self.stores.subtitle_search_view(), catalog: self.stores.catalog_view(), session: &self.retained.playback,
                 transport_paused: self.retained.transport_paused,
                 today: self.retained.today, wall: self.retained.wall(), instant: self.retained.instant(), beneath: None,
             }, &self.retained.measure);
@@ -3809,6 +3869,7 @@ struct CommandRig<'turn, 'owners, 'resources> {
 }
 
 impl Rig<AppHost> for CommandRig<'_, '_, '_> {
+    fn page_updates(&self) -> bool { self.bridge.page_updates() }
     fn dispatch_tap(&mut self) -> plx_ui::dispatch::FrameObservers<'_, AppHost> {
         if matches!(self.resources.rec, super::recorder::Recplay::Off) { plx_ui::dispatch::FrameObservers::Caller }
         else { plx_ui::dispatch::FrameObservers::Replay(self.resources.rec) }
@@ -4084,6 +4145,7 @@ impl Drop for ExtensionRig<'_, '_, '_, '_> {
 }
 
 impl Rig<AppHost> for ExtensionRig<'_, '_, '_, '_> {
+    fn page_updates(&self) -> bool { self.command_rig.page_updates() }
     fn dispatch_tap(&mut self) -> plx_ui::dispatch::FrameObservers<'_, AppHost> {
         self.command_rig.dispatch_tap()
     }
@@ -4186,6 +4248,7 @@ impl Rig<AppHost> for ExtensionRig<'_, '_, '_, '_> {
 }
 
 impl Rig<AppHost> for Bridge<'_> {
+    fn page_updates(&self) -> bool { !self.retained.page_covered }
     fn draw_chrome(&mut self, arg: &AppArg, _parts: &CxParts<u32>,
         nav: plx_ui::screen::NavPresentation,
         glass: Option<&mut plx_ui::frame::glass::GlassPlan>,
@@ -4368,7 +4431,7 @@ impl Bridge<'_> {
                 person: stores.person_view(),
                 collection: stores.collection_view(),
                 livetv: stores.livetv_view(),
-                subtitle_search: stores.subtitle_search_view(),
+                subtitle_search: stores.subtitle_search_view(), catalog: stores.catalog_view(),
                 session: &retained.playback,
                 transport_paused: retained.transport_paused,
                 today: retained.today,
@@ -4435,12 +4498,10 @@ impl Bridge<'_> {
         super::playback::room_allows(self.watch_party.seat())
     }
 
-    pub(crate) fn seated_profile_title(&self) -> Option<&str> {
+    pub(crate) fn seated_name(&self) -> Option<String> {
         let inputs = &self.retained.screen_inputs;
-        match inputs.profile.user.as_ref() {
-            Some(user) => Some(user.title.as_str()),
-            None => inputs.settled.then_some(inputs.session.user.title.as_str()),
-        }
+        let user = inputs.profile.user.as_ref();
+        (user.is_some() || inputs.settled).then(|| super::watch_party_ui::seat_name(&inputs.session, user)).flatten()
     }
 
     pub(crate) fn watch_party_notice_accepted(&self) -> bool {
@@ -4812,16 +4873,17 @@ pub(crate) fn frame_with_tap(
 }
 
 /// App-backed hostsim frames borrow the same player/resources as the shipping loop.
-#[cfg(all(test, feature = "sim"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "sim"))]
 pub(crate) fn app_frame(app: &mut super::App, tick: Tick, inputs: Vec<InputEvent<u32>>) -> (&'static str, FrameReport) {
     app_frame_with_tap(app, tick, inputs, &mut NoTap)
 }
 
-#[cfg(all(test, feature = "sim"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "sim"))]
 pub(crate) fn app_frame_with_tap(app: &mut super::App, tick: Tick, inputs: Vec<InputEvent<u32>>,
     tap: &mut dyn plx_ui::dispatch::Tap<AppHost>) -> (&'static str, FrameReport) {
     let mut bridge = app.runtime.bridge(&mut app.bridge);
-        frame_with_commands(&mut app.pages, &mut bridge, &mut super::content::CommandResources {
+    bridge.retained.page_covered = app.idle_art.covers_page();
+    frame_with_commands(&mut app.pages, &mut bridge, &mut super::content::CommandResources {
         player: &mut app.player, adapters: &mut app.adapters, menu_play_await: &mut app.menu_play_await,
         playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs, ptr: &mut app.ptr,
@@ -6257,7 +6319,6 @@ pub(crate) fn nav_tab(
     focus_pill: Option<crate::app::chrome::Pill>,
     ret: Option<ReturnState<u32, PageMemory>>,
 ) {
-    use crate::app::chrome::Pill;
     if tab == HomeTab::LiveTv && !rig.livetv_available() { return; }
     let arg = match tab {
         HomeTab::Home => {
@@ -6265,20 +6326,12 @@ pub(crate) fn nav_tab(
             // pill can appear or disappear while the dip runs, and `HomeCmd::FocusStrip` is
             // delivered when Home MOUNTS, not now.
             if let Some(pill) = focus_pill.filter(|pill| crate::app::chrome::pill_of(rig.retained.directory.view(), rig.livetv_available(), *pill).is_some()) {
-                let want = match pill {
-                    Pill::Home => HomeTab::Home,
-                    Pill::Search => HomeTab::Search,
-                    Pill::Watchlist => HomeTab::Watchlist,
-                    Pill::LiveTv => HomeTab::LiveTv,
-                    Pill::Section(plx_data::browse::SecKind::Movie) => HomeTab::Movies,
-                    Pill::Section(plx_data::browse::SecKind::Show) => HomeTab::Shows,
-                };
-                rig.home_command(HomeCmd::FocusStrip(want));
+                rig.home_command(HomeCmd::FocusStrip(pill.tab()));
             }
             AppArg::Home
         }
-        HomeTab::Movies | HomeTab::Shows => {
-            let kind = if tab == HomeTab::Movies { plx_data::browse::SecKind::Movie } else { plx_data::browse::SecKind::Show };
+        HomeTab::Movies | HomeTab::Shows | HomeTab::Videos => {
+            let Some(kind) = tab.section() else { return };
             if let Some((child, machine, key)) = rig.remembered_library_child(kind) {
                 let already_open = rig.retained.library_page_visit.as_ref().is_some_and(|visit|
                     d.nav.top_page().is_some_and(|entry| entry.id == visit.entry)
@@ -6343,6 +6396,31 @@ fn nav_peer(d: &mut Dispatcher<AppHost>, arg: AppArg, ret: Option<ReturnState<u3
     }
 }
 
+fn card_media(item: &dyn std::any::Any) -> Option<&plx_data::pms::PmsMovie> {
+    item.downcast_ref::<plx_data::pms::PmsMovie>().or_else(|| {
+        match item.downcast_ref::<plx_data::search::Item>()? {
+            plx_data::search::Item::Media(item) => Some(item),
+            _ => None,
+        }
+    })
+}
+
+/// One speculative image for the focused card. The ordinary poster queue owns
+/// admission, eviction and upload. No metadata or logo requests before OK.
+pub(crate) fn warm_detail(d: &Dispatcher<AppHost>, rig: &Bridge) {
+    let Some(focus) = d.focus() else { return };
+    let Some(page) = d.nav.top_page().filter(|e| e.id == focus.entry) else { return };
+    if d.nav.tabs.stack.transition.in_flight() || !plx_ui::tex::source_idle() { return; }
+    let cx = d.page_cx(Tick::default(), page.id, rig.views(), &rig.retained.measure);
+    let Some(item) = page.inst.as_ref()
+        .and_then(|i| i.screen.focused_card(&cx, Some(focus), None))
+        .and_then(|c| card_media(c.item)) else { return };
+    let path = plx_screens::detail::card_backdrop(item);
+    if !path.is_empty() {
+        plx_ui::widgets::warm_tex_on(item.sid.raw(), path, 1920, 1080, 0);
+    }
+}
+
 /// **Open a DETAIL page** — the one forward entry, so a new way in cannot push without seeding or
 /// seed without pushing (`app::nav::nav_open` + `to_detail` + `seed_node`, in one call).
 ///
@@ -6354,23 +6432,53 @@ pub(crate) fn open_detail(
     sid: plx_plex::plex::ServerId, rk: &str, season: Option<std::os::raw::c_int>,
     ret: Option<ReturnState<u32, PageMemory>>,
 ) {
-    use plx_ui::screen::ScreenArg;
-    let arg = AppArg::Content(ContentArg::Detail { sid, rk: rk.to_string() });
+    push_content(d, rig, ContentArg::Detail { sid, rk: rk.to_string() }, season,
+        ret.unwrap_or_else(|| d.return_state()));
+}
+
+pub(crate) fn push_content(
+    d: &mut Dispatcher<AppHost>, rig: &mut Bridge, target: ContentArg,
+    season: Option<std::os::raw::c_int>, ret: ReturnState<u32, PageMemory>,
+) {
     // The page is already on its way (a second press inside the push's dip-out): the pending push
     // is inert against its twin (`NavStack::is_inert`) and its prepared body has spent its seed,
     // so a seed written now would only linger for some later, unseeded mount of this item. The
     // player's `enter_player` answers the same question the same way.
-    if d.nav.tabs.stack.pending_dest().is_some_and(|pending| pending.same_instance(&arg)) {
+    if matches!(d.nav.tabs.stack.pending_dest(), Some(AppArg::Content(pending)) if pending.same_item(&target)) {
         return;
     }
     let spot = plx_data::metadata::Spot {
         season: season.map(|s| s as i64),
         ..Default::default()
     };
-    rig.seed_detail(sid, rk, spot);
-    match ret {
-        Some(ret) => nav_push_with_return(d, arg, ret),
-        None => nav_push(d, arg),
+    let card = d.nav.top_page().and_then(|page| {
+        if d.nav.input_owner() != Some(InputOwner::Entry(page.id)) || ret.focus != d.focus() {
+            return None;
+        }
+        let cx = d.page_cx(Tick::default(), page.id, rig.views(), &rig.retained.measure);
+        let screen = &page.inst.as_ref()?.screen;
+        if let Some(detail) = screen.as_any().and_then(|s| s.downcast_ref::<plx_screens::detail::DetailScreen>()) {
+            if let Some(opener) = detail.child_opener(ret.focus, &cx, &target) {
+                return Some(opener);
+            }
+        }
+        let ContentArg::Detail { sid, rk } = &target else { return None };
+        let card = screen.focused_card(&cx, ret.focus, Some(At::Drawn))?;
+        // A deep link can push Detail while an unrelated poster has focus.
+        let item = card_media(card.item)?;
+        let rect = card.rect.filter(|_| item.sid == *sid && (item.rk == *rk || (season.is_some() && item.show_rk == *rk)))?;
+        let art = plx_screens::detail::card_backdrop(item).to_owned();
+        Some((rect, art))
+    });
+    let (rect, art) = card.unzip();
+    if let ContentArg::Detail { sid, rk } = &target {
+        rig.seed_detail(*sid, rk, spot, art.unwrap_or_default());
+    }
+    let arg = AppArg::Content(target);
+    if let Some(rect) = rect {
+        d.push_from_card(arg, ret, rect);
+    } else {
+        nav_push_with_return(d, arg, ret);
     }
 }
 
@@ -7160,6 +7268,10 @@ mod search_owned_tests;
 mod search_fetch_pin_tests;
 
 #[cfg(test)]
+#[path = "search_catalog_bridge_tests.rs"]
+mod search_catalog_bridge_tests;
+
+#[cfg(test)]
 #[path = "detail_panel_tests.rs"]
 mod detail_panel_tests;
 
@@ -7529,6 +7641,126 @@ mod screen_input_publication_tests {
         bridge.accept_watch_party_notice();
         bridge.retained.screen_inputs.profile = std::sync::Arc::new(CurrentProfile { generation: 3, user: None, stamp: String::new() });
         assert!(!bridge.watch_party_notice_accepted(), "signed out, nobody inherits it");
+    }
+
+    fn seated_bridge(bridge: &mut super::Bridge<'_>, stored: plx_plex::plex::session::Session, user: Option<plx_plex::plex::session::UserRef>) {
+        *bridge.watch_party = crate::app::watch_party::WatchParty::new(crate::app::adapters::watch_party::WatchPartyAdapter::fixture());
+        bridge.retained.live_screen_inputs = true;
+        bridge.retained.screen_inputs.session = std::sync::Arc::new(stored);
+        bridge.retained.screen_inputs.settled = true;
+        bridge.retained.screen_inputs.profile =
+            std::sync::Arc::new(plx_plex::plex::session::CurrentProfile { generation: 1, user, stamp: "account".to_owned() });
+        bridge.accept_watch_party_notice();
+    }
+
+    fn signed_in(title: &str, roster: &[(&str, bool)]) -> plx_plex::plex::session::Session {
+        use plx_plex::plex::session::{HomeUserRef, Session, UserRef};
+        Session {
+            account_token: "account".to_owned(),
+            user: UserRef { title: title.to_owned(), ..UserRef::default() },
+            home_users: roster.iter().map(|&(title, admin)| HomeUserRef { title: title.to_owned(), admin, ..HomeUserRef::default() }).collect(),
+            ..Session::default()
+        }
+    }
+
+    fn room_name(stored: plx_plex::plex::session::Session, user: Option<plx_plex::plex::session::UserRef>, request: plx_appkit::watch_party::WatchPartyReq) -> Result<String, plx_appkit::watch_party::Failure> {
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        seated_bridge(&mut bridge, stored, user);
+        plx_base::devtrig::with_private_triggers(|| {
+            plx_base::devtrig::write_test_file("owprelay", "http://relay.test");
+            bridge.execute_watch_party_request(request, 1000);
+        });
+        bridge.publish_watch_party(1000);
+        let view = &bridge.retained.screen_inputs.watch_party;
+        match view.failure {
+            Some(failure) => Err(failure),
+            None => {
+                let shown = view.name.clone();
+                let key = bridge.watch_party.adapter_mut().fixture_mut().opened.last().expect("a connection to the relay").0;
+                let pong = r#"{"type":"pong","id":1,"serverTime":1000}"#.to_owned();
+                for event in [plx_owp::party::NetEvent::Opened, plx_owp::party::NetEvent::Text(pong)] {
+                    bridge.watch_party.adapter_mut().fixture_mut().arrive(crate::app::adapters::watch_party::Arrival::Net { key, event });
+                    bridge.watch_party.pump(1000);
+                }
+                let sent = &bridge.watch_party.adapter_mut().fixture_mut().sent;
+                let named = format!("\"name\":\"{shown}\"");
+                assert!(sent.iter().any(|(_, message)| message.contains(&named)), "the relay gets the name the page shows: {sent:?}");
+                Ok(shown)
+            }
+        }
+    }
+
+    #[test]
+    fn an_account_without_plex_home_creates_and_joins_under_its_own_name() {
+        use plx_appkit::watch_party::WatchPartyReq;
+        use plx_plex::plex::session::UserRef;
+        let _serial = plx_base::testlock::serial();
+        for request in [WatchPartyReq::Create, WatchPartyReq::Join { code: "K7MQ2X".to_owned() }] {
+            for user in [None, Some(UserRef::default())] {
+                let named = room_name(signed_in("", &[("Ben", false), ("Gleb", true)]), user, request.clone());
+                assert_eq!(named, Ok("Gleb".to_owned()), "{request:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_home_profile_s_own_name_wins_over_the_account_s() {
+        use plx_appkit::watch_party::WatchPartyReq;
+        use plx_plex::plex::session::UserRef;
+        let _serial = plx_base::testlock::serial();
+        let sam = UserRef { uuid: "sam".to_owned(), title: "Sam".to_owned(), ..UserRef::default() };
+        assert_eq!(room_name(signed_in("Ann", &[("Gleb", true)]), Some(sam), WatchPartyReq::Create), Ok("Sam".to_owned()));
+        assert_eq!(room_name(signed_in("Ann", &[("Gleb", true)]), None, WatchPartyReq::Create), Ok("Ann".to_owned()));
+    }
+
+    #[test]
+    fn an_account_with_no_usable_name_is_seen_as_the_app() {
+        use plx_appkit::watch_party::WatchPartyReq;
+        let _serial = plx_base::testlock::serial();
+        for stored in [signed_in("", &[]), signed_in("\u{200e}", &[])] {
+            assert_eq!(room_name(stored, None, WatchPartyReq::Create), Ok("Plyn".to_owned()));
+        }
+    }
+
+    #[test]
+    fn nobody_has_a_name_before_the_stored_session_is_read() {
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        seated_bridge(&mut bridge, signed_in("Ann", &[]), None);
+        bridge.retained.screen_inputs.settled = false;
+        assert_eq!(bridge.seated_name(), None);
+        bridge.retained.screen_inputs.settled = true;
+        assert_eq!(bridge.seated_name().as_deref(), Some("Ann"));
+    }
+
+    #[test]
+    fn a_request_the_app_refuses_leaves_one_line_with_its_code_and_no_name() {
+        use plx_appkit::watch_party::{Asked, Failure, Refusal, WatchPartyReq};
+        let _serial = plx_base::testlock::serial();
+        plx_base::eventlog::with_private_log(|| {
+            let signed_out = plx_plex::plex::session::Session::default();
+            assert_eq!(room_name(signed_out, None, WatchPartyReq::Create), Err(Failure { asked: Asked::Create, refusal: Refusal::Other }));
+            let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+            let mut bridge = owner.bridge();
+            seated_bridge(&mut bridge, signed_in("", &[("Gleb", true)]), None);
+            plx_base::devtrig::with_private_triggers(|| {
+                plx_base::devtrig::write_test_file("owprelay", "relay.test");
+                bridge.execute_watch_party_request(WatchPartyReq::Create, 1000);
+            });
+            bridge.execute_watch_party_request(WatchPartyReq::Lock(true), 1000);
+            let log = std::fs::read_to_string(plx_base::eventlog::events_log()).expect("the private log");
+            let said: Vec<&str> = log.lines().filter_map(|line| line.find("watchparty: ").map(|at| &line[at..])).collect();
+            assert_eq!(
+                said,
+                [
+                    "watchparty: Create refused by the app: no_name",
+                    "watchparty: Create refused by the app: invalid_message",
+                    "watchparty: Lock refused by the app: no_room",
+                ]
+            );
+        });
     }
 
     #[test]
@@ -7940,3 +8172,60 @@ mod server_catalog_write_suppression_tests {
         plx_plex::plex::reset_servers_for_test();
     }
 }
+
+#[cfg(test)]
+mod type_pill_route_tests {
+    use super::*;
+    use plx_data::browse::SecKind;
+    use plx_screens::registry::HomeTab;
+
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) { plx_plex::plex::reset_servers_for_test(); }
+    }
+
+    fn seed_registered(bridge: &mut Bridge<'_>) {
+        plx_plex::plex::reset_servers_for_test();
+        let own = plx_plex::plex::register_for_test("mac-mini", "127.0.0.1", 9, "tok-a", "cid-a");
+        let shared = plx_plex::plex::register_for_test("nas-home", "127.0.0.1", 10, "tok-b", "cid-b");
+        plx_plex::plex::set_current(own);
+        bridge.seed_registered_browse_for_test([own, shared]);
+    }
+
+    #[test]
+    fn the_search_page_offers_a_type_pill_only_for_a_type_the_profile_has() {
+        let _serial = plx_base::testlock::serial();
+        let _cleanup = Cleanup;
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 1_000);
+        let mut bridge = owner.bridge();
+        seed_registered(&mut bridge);
+        assert!(bridge.search_tab_available(HomeTab::Movies));
+        assert!(bridge.search_tab_available(HomeTab::Shows));
+        assert!(!bridge.search_tab_available(HomeTab::Videos), "no Other Videos library yet");
+
+        bridge.stores.browse.borrow_mut().append_section_for_test(0, 3, "Home Videos", SecKind::Video);
+        bridge.refresh_browse_directory();
+        assert!(bridge.search_tab_available(HomeTab::Movies));
+        assert!(bridge.search_tab_available(HomeTab::Shows));
+        assert!(bridge.search_tab_available(HomeTab::Videos), "Videos pill is offered once an Other Videos library is pinned");
+    }
+
+    #[test]
+    fn a_press_on_the_videos_pill_enters_an_other_videos_library() {
+        let _serial = plx_base::testlock::serial();
+        let _cleanup = Cleanup;
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 1_000);
+        let mut dispatcher = Dispatcher::<AppHost>::new();
+        let mut bridge = owner.bridge();
+        seed_registered(&mut bridge);
+        bridge.stores.browse.borrow_mut().append_section_for_test(0, 3, "Home Videos", SecKind::Video);
+        bridge.refresh_browse_directory();
+        nav_tab(&mut dispatcher, &mut bridge, HomeTab::Videos, None, None);
+        assert_eq!(bridge.mounter.library_kind, Some(SecKind::Video));
+        bridge.refresh_browse_directory();
+        let dir = bridge.retained.directory.view();
+        assert_eq!(dir.current().and_then(|i| dir.sections().get(i)).map(|s| (s.kind, s.key)),
+            Some((SecKind::Video, 3)));
+    }
+}
+

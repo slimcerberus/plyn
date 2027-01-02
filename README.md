@@ -6,7 +6,7 @@ A fast, unofficial [Plex](https://www.plex.tv/) client for LG webOS televisions.
 page — the interface is drawn straight on the GPU at 60 fps, and video plays on the TV's own decoder.
 
 **Website: [plyn.tv](https://plyn.tv/)** · [Install guide](https://plyn.tv/install/) ·
-[Troubleshooting](https://plyn.tv/troubleshooting/)
+[Formats & audio](https://plyn.tv/formats/) · [Troubleshooting](https://plyn.tv/troubleshooting/)
 
 <a href="https://trendshift.io/repositories/244171?utm_source=repository-badge&utm_medium=badge&utm_campaign=badge-repository-244171" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/repositories/244171" alt="plyn-tv/plyn | Trendshift" width="250" height="55"/></a>
 
@@ -43,7 +43,7 @@ page. The shelves live on Recommended: what you're partway through, with the tim
 the focused card, and what just landed
 ([pictured here](docs/screenshots/ux-library-grid.jpg)).
 Settings → Libraries → Under posters also has a **Sort value** switch (on by default, per
-profile). In a movie or TV show library sorted by something other than Title or Random (its movies, shows, seasons or
+profile). In a movie, TV show, or Other Videos library sorted by something other than Title or Random (its movies, shows, videos, seasons or
 episodes), every card shows the value it is sorted by on one line under it (a score, a length, a date as Today,
 Yesterday, 27 Oct or Oct 2024), in place of the title and details line; a sort with no value to show, such as
 the Show order of Seasons and Episodes, keeps the usual captions. It uses the existing sort menu; other poster
@@ -69,7 +69,8 @@ itself. (In this capture the frame under it was decoded by the simulator.)
 - **Direct play** H.264 and HEVC — 4K, 10-bit, Dolby Vision profiles 5 and 8, E-AC-3 Atmos, and AV1 or VP9 (10-bit VP9 only on webOS 4 sets)
   on televisions whose codec table lists that decoder — decided against your television's own
   codec table where it publishes one. Anything else the server transcodes, and you can switch a
-  playback to Auto to follow a link whose speed changes.
+  playback to Auto to follow a link whose speed changes. See [Formats & audio](docs/formats-and-audio.md)
+  for the full codec, Dolby Vision, subtitle, and audio routing diagrams.
 - **Everything you expect while watching**: resume, seek and scrub, chapters, audio and subtitle
   tracks (including image subtitles), Skip Intro, Skip Credits, Up Next with auto-advance, and
   progress reported back to your server.
@@ -85,16 +86,20 @@ is off by default, per profile. It applies to original files with Direct Play **
   are not sent in this mode. Over eARC, webOS 6 flags PCM output as linear PCM, so eARC receivers
   or extractors may treat it as 2-channel PCM rather than DTS bitstream.
 - **High-bitrate eARC** sends DTS-HD MA / DTS:X and TrueHD / Atmos over eARC on rooted webOS 6
-  `liblxa` sets. While HBR is active over eARC, plain DTS 5.1 stays on the regular audio path
+  `liblxa` sets, and TrueHD / Atmos alone on rooted webOS 26 sets
+  ([setup](docs/formats-and-audio.md#high-bitrate-earc-on-webos-26-rooted-truehd-only)). While HBR is active over eARC, plain DTS 5.1 stays on the regular audio path
   (native TV decode where restored, or server conversion on stock codecs) instead of PCM-wrapped
-  DTS 5.1 core; optical output and ARC without `earc_route` still use DTS 5.1 core. Set the TV to
+  DTS 5.1 core; on webOS 6, optical output and ARC without `earc_route` still use DTS 5.1 core. webOS 26
+  never offers DTS 5.1 core, so DTS takes the regular audio path on every output there. Set the TV to
   eARC with digital sound output set to Pass Through and install
   [earc_route](https://github.com/Mokto/earc_route) separately on
   the rooted TV: `earc-route-hbr.sh install <app id>` is the supported path (for example
   `com.beb.plxnative` or `com.beb.plxnative.debug`). If you load the module manually with `insmod`,
   pass `es_ch=8 es_rate=192000 es_out=1`. The lease device node must exist inside the app's sandbox
   at `/var/palm/jail/<app id>/dev/earc_route` (`crw-rw-rw-`, `10:53`). Płyń never bundles,
-  downloads, installs or links `earc_route` or creates the jail device node.
+  downloads, installs or links `earc_route` or creates the jail device node. See the
+  [Formats & audio guide](docs/formats-and-audio.md#high-bitrate-earc-setup-rooted-webos-6) for the
+  step-by-step sandbox setup and log checks.
 
 Płyń checks the TV's active sound output before playback and watches it while playing. If the
 output is not suitable (such as TV speakers or simultaneous speaker + optical/ARC output) or

@@ -281,6 +281,12 @@ pub fn person_run(&mut self, cmd: person::PersonCmd, input: &crate::person::Pers
         self.subtitle_search.view()
     }
 
+    /// The catalog page's read (`crate::catalog::CatalogView`): the open title's record and load,
+    /// and the Watchlist's word on it (membership, tile status, the art server).
+    pub fn catalog_view(&self) -> crate::catalog::CatalogView<'_> {
+        self.catalog.view(&self.watchlist)
+    }
+
     /// Pump the Person store; `keys` is the registry's answer as of this call. It does NOT start the
     /// requests it emitted: a caller that returns without [`Stores::take_jobs_of`] and handing the
     /// jobs to a runner has stranded the page's fetches. The one production caller is
@@ -915,6 +921,12 @@ pub enum StoreJob {
     /// out at once, one per source, each answering into its own mailbox slot (the port names it).
     /// Not on the tape.
     Search(plx_machine::job::Job<crate::search::SearchReq>, crate::search::SearchPort),
+    /// The Search screen's catalog read (discussion #1659): Plex's catalog for the settled query,
+    /// matched against the live servers' guids, emitted by the Search pump once per query
+    /// generation and addressed by it. It names no client to launch through: the runner injects
+    /// the registry read the guid match resolves the captured keys with, and the plex.tv read goes
+    /// as the captured identity. One is out at a time. Not on the tape.
+    SearchCatalog(plx_machine::job::Job<crate::search::catalog::SearchCatalogReq>, crate::search::catalog::SearchCatalogPort),
     /// One write of the recent Search terms, emitted by the Search step that edited them
     /// (`SearchCmd::RememberRecent` / `ClearRecents`) and addressed by a sequence of its own. It
     /// carries nothing and answers with nothing: a refusal is remembered, and the next edit asks
@@ -989,6 +1001,7 @@ impl StoreJob {
             | Self::SubtitleSearch(..)
             | Self::ViewReconcile(..)
             | Self::Search(..)
+            | Self::SearchCatalog(..)
             | Self::SaveRecents(..)
             | Self::BrowsePreferences(..)
             | Self::ViewWrite(..)
@@ -1016,7 +1029,7 @@ impl StoreJob {
             Self::ViewReconcile(..) => StoreId::ViewReconcile,
             Self::Hubs(..) => StoreId::Hubs,
             Self::BrowsePreferences(..) | Self::BrowseHubs(..) | Self::BrowseDirectory(..) | Self::BrowsePage(..) | Self::BrowseDiscovery(..) => StoreId::Browse,
-            Self::Search(..) | Self::SaveRecents(..) => StoreId::Search,
+            Self::Search(..) | Self::SearchCatalog(..) | Self::SaveRecents(..) => StoreId::Search,
             Self::ViewWrite(..) => StoreId::ViewState,
         }
     }

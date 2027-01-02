@@ -59,7 +59,7 @@ Scenarios (each a named row; `--only ID,ID` selects, `--quick` is `noop,leaf,siz
   leaf-inc  `leaf` with CARGO_INCREMENTAL=1 in rust-modules/target-fast (the `make test-fast` tree).
   hub-inc   `hub`, incremental. The two -inc rows are skipped with a note when target-fast is
             absent, unless `--cold` (which builds it, untimed, first).
-  tests     the default-feature unit suite (`cargo test --lib -p plxnative-modules -p plx_base -p plx_machine -p plx_os -p plx_gfx -p plx_net -p plx_ui -p plx_plex -p plx_telemetry -p plx_data -p plx_session -p plx_media -p plx_playback_contract -p plx_play_uri -p plx_play_feed -p plx_media_codecs -p plx_appkit -p plx_screens -p plx_shell_sdl -p plx_platform_webos -p plx_platform_desktop -p plx_platform_tizen -p plx_owp`, run through
+  tests     the default-feature unit suite (`cargo test --lib -p plxnative-modules -p plx_base -p plx_machine -p plx_os -p plx_acb -p plx_gfx -p plx_net -p plx_ui -p plx_plex -p plx_telemetry -p plx_data -p plx_session -p plx_media -p plx_playback_contract -p plx_play_uri -p plx_play_feed -p plx_media_codecs -p plx_appkit -p plx_screens -p plx_shell_sdl -p plx_platform_webos -p plx_platform_desktop -p plx_platform_tizen -p plx_owp`, run through
             tools/cargo-test-parallel.py exactly as the Makefile's recipes do) on a warm tree;
             the `test result:` counts of every crate are summed.
   arm       the ARM staticlib line (`cargo rustc ... --crate-type staticlib`) after touching lib.rs,
@@ -161,7 +161,7 @@ SCREENS_PACKAGE = "plx_screens"
 # The cargo subcommand skeletons the Makefile's recipes use. Everything else (toolchain, dirs,
 # feature flags, RUSTFLAGS) comes from `make -s print-bench-config`. ci/test_build_bench.py compares
 # these to the recipes in the Makefile.
-HOST_TEST_ARGS = ("test", "--lib", "-p", "plxnative-modules", "-p", "plx_base", "-p", "plx_machine", "-p", "plx_os", "-p", "plx_gfx", "-p", "plx_net", "-p", "plx_ui", "-p", "plx_plex", "-p", "plx_telemetry", "-p", "plx_data", "-p", "plx_session", "-p", "plx_media", "-p", "plx_playback_contract", "-p", "plx_play_uri", "-p", "plx_play_feed", "-p", "plx_media_codecs", "-p", "plx_appkit", "-p", "plx_screens", "-p", "plx_shell_sdl", "-p", "plx_platform_webos", "-p", "plx_platform_desktop", "-p", "plx_platform_tizen", "-p", "plx_owp")
+HOST_TEST_ARGS = ("test", "--lib", "-p", "plxnative-modules", "-p", "plx_base", "-p", "plx_machine", "-p", "plx_os", "-p", "plx_acb", "-p", "plx_gfx", "-p", "plx_net", "-p", "plx_ui", "-p", "plx_plex", "-p", "plx_telemetry", "-p", "plx_data", "-p", "plx_session", "-p", "plx_media", "-p", "plx_playback_contract", "-p", "plx_play_uri", "-p", "plx_play_feed", "-p", "plx_feed_starfish", "-p", "plx_media_codecs", "-p", "plx_appkit", "-p", "plx_screens", "-p", "plx_shell_sdl", "-p", "plx_platform_webos", "-p", "plx_platform_desktop", "-p", "plx_platform_tizen", "-p", "plx_owp")
 HOST_TEST_BUILD_ARGS = HOST_TEST_ARGS + ("--no-run", "--message-format=json")
 ARM_ARGS_HEAD = ("rustc",)  # then the Makefile's ARM_PROFILE_FLAG (`--release` / `--profile tvdev`)
 ARM_ARGS_TARGET = ("--target",)  # then the target triple
@@ -272,14 +272,32 @@ def parse_swap_pct(swapusage: str) -> float | None:
     return round(100.0 * used / total, 1) if total > 0 else 0.0
 
 
+def parse_proc_meminfo_swap_pct(meminfo: str) -> float | None:
+    """`/proc/meminfo` (`SwapTotal:` / `SwapFree:` in kB) -> used / total in percent."""
+    tot = re.search(r"^SwapTotal:\s*(\d+)\s*kB", meminfo, re.M)
+    free = re.search(r"^SwapFree:\s*(\d+)\s*kB", meminfo, re.M)
+    if not tot or not free:
+        return None
+    total, avail = int(tot.group(1)), int(free.group(1))
+    if total <= 0:
+        return 0.0
+    used = max(0, total - avail)
+    return round(100.0 * used / total, 1)
+
+
 def sample_machine(env: dict[str, str]) -> dict:
     def out(*cmd: str) -> str:
         try:
             return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=20).stdout
         except (OSError, subprocess.SubprocessError):
             return ""
-    return {"load1": parse_load(out("uptime")),
-            "swap_used_pct": parse_swap_pct(out("sysctl", "-n", "vm.swapusage"))}
+    swap = parse_swap_pct(out("sysctl", "-n", "vm.swapusage"))
+    if swap is None and platform.system() == "Linux":
+        try:
+            swap = parse_proc_meminfo_swap_pct(Path("/proc/meminfo").read_text(errors="replace"))
+        except OSError:
+            swap = None
+    return {"load1": parse_load(out("uptime")), "swap_used_pct": swap}
 
 
 def noise_warnings(state: dict, cores: int) -> list[str]:
@@ -824,6 +842,12 @@ def host_info(cores: int) -> dict:
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True,
                                  text=True, timeout=10).stdout.strip()
+    elif platform.system() == "Linux":
+        with contextlib.suppress(OSError):
+            for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
+                if line.startswith("model name") and ":" in line:
+                    cpu = line.split(":", 1)[1].strip()
+                    break
     return {"os": f"{platform.system()} {platform.release()}", "machine": cpu or platform.machine(),
             "cores": cores}
 

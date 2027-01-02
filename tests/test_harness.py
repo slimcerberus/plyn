@@ -463,15 +463,15 @@ class ReplayFixtures(unittest.TestCase):
         """Actual CLI and actual guard, without executing any outbound operation."""
         source = os.path.join(self.FIXTURES, 'v13-owned-input-content')
         expected = {
-            'manifest.json': '0da8c0fe38f6df5b29ea7d0f2c2dd922dd7ea39a6b74b6c88c4f035d49dcefc2',
-            'rec-0000.jsonl': '2cc1408d932e129d57dac35f0828cbcf9a4b0e117039a95d07d97d3652a7de39',
+            'manifest.json': '59092c835e14cd8dce1517787b3a224529ccda900c6840cc2910f8e3bc1a6d82',
+            'rec-0000.jsonl': '218831cb565a723c4be176fe512a93d7babf012233f4696b8ba26e397caf790f',
         }
         for name, digest in expected.items():
             with open(os.path.join(source, name), 'rb') as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest)
         with open(os.path.join(source, 'manifest.json'), encoding='utf-8') as f:
             original = json.load(f)
-        self.assertEqual((original['schema'], original['state_fp']), (3, 3772608885829533727))
+        self.assertEqual((original['schema'], original['state_fp']), (3, 16142053997024491485))
         with tempfile.TemporaryDirectory() as root:
             subprocess.run(['git', 'init', '-q', root], check=True)
             fixtures = os.path.join(root, 'tests', 'fixtures', 'replay')
@@ -708,8 +708,8 @@ class ReplayFixtures(unittest.TestCase):
             '6-settings-family': 4239819007634745513,
             '12-filmography-detail-return': 4239819007634745513,
             '12-filmography-detail-return-current': 13512213413816145485,
-            'v13-owned-input-content': 3772608885829533727,
-            '13-by-id-filmography': 3772608885829533727,
+            'v13-owned-input-content': 16142053997024491485,
+            '13-by-id-filmography': 16142053997024491485,
         })
 
     def _tool(self, *args):
@@ -4398,9 +4398,10 @@ class AbrTraceMetrics(unittest.TestCase):
         ok, why = run.op_audio_enhancement_burn(lines)
         self.assertTrue(ok, why)
 
-    # The side-reader shape (#474): on a local link with a moderate Part bitrate the app reads an
-    # embedded subtitle beside the enhanced remux and draws it itself, so nothing is burned. Lines
-    # are the v0.9.0 TV run's, reduced; ids and the host are placeholders.
+    # The app-drawn shapes: on a local link with a moderate Part bitrate nothing is burned. Either the
+    # enhanced remux carries the track (#1817) or the side reader reads it beside the stream (#474).
+    # `_cold_client` is the v0.9.0 TV run's log, reduced; the carried ones are written from the app's
+    # log calls. Ids and the host are placeholders.
     _CLIENT_REMUX = ("stream: <addr> path=/video/:/transcode/universal/start.mkv?directPlay=0&"
                      "directStream=1&directStreamAudio=1&audioStreamID=11&normalizeLoudness=1&"
                      "subtitleStreamID=0&subtitles=none")
@@ -4414,20 +4415,68 @@ class AbrTraceMetrics(unittest.TestCase):
                 "subside: anchor match=exact part_kf_ms=0 remux_kf_ms=44",
                 "sub cue [4296..7049ms] len=50"]
 
+    _CARRIED = "subside: not needed, the remux carries the track"
+
+    def _asked(self, sid):
+        """The enhanced remux asked to carry track `sid` inside the stream."""
+        return self._CLIENT_REMUX.replace("subtitleStreamID=0&subtitles=none",
+                                          f"subtitleStreamID={sid}&subtitles=embedded")
+
+    def _cold_carried(self):
+        return ["enhancement: applied boost=0 loudness=1",
+                "server-selected subtitle: sid=21 render_idx=0", self._asked(21),
+                self._CARRIED, "sub cue [4296..7049ms] len=50"]
+
     def _live_client(self):
-        remux = self._CLIENT_REMUX.replace("&subtitleStreamID=0&subtitles=none", "")
-        return ["enhancement: applied boost=0 loudness=1", remux,
+        """A mid-play pick: the remux is rebuilt once and carries the track."""
+        return ["enhancement: applied boost=0 loudness=1", self._CLIENT_REMUX,
                 "loop=60 route=player overlay=menu pos=5s play=1000pm",
                 "select streams: part=31 audio=11 sub=24 -> HTTP 200",
-                "subside: open tracks=6 ordinal=3 kbps=26000",
-                "sub cue [4296..7049ms] len=50"]
+                "enhancement: applied boost=0 loudness=1", self._asked(24),
+                self._CARRIED, "sub cue [4296..7049ms] len=50"]
+
+    def _live_fallback(self):
+        """The rebuilt remux came without the track (a format the server leaves out): the reader reads it."""
+        return self._live_client()[:6] + ["subside: open tracks=6 ordinal=3 kbps=26000",
+                                          "sub cue [4296..7049ms] len=50"]
 
     def test_enhancement_subtitle_client_presenter_passes_the_v090_shapes(self):
         """The two v0.9.0 TV failures were this product behaviour graded as a missing burn."""
         ok, why = run.op_audio_enhancement_subtitle(self._cold_client(), "client", live=False)
         self.assertTrue(ok, why)
-        ok, why = run.op_audio_enhancement_subtitle(self._live_client(), "client", live=True)
-        self.assertTrue(ok, why)
+
+    def test_enhancement_subtitle_client_presenter_passes_a_carried_track(self):
+        """The remux carries the track, so the reader never opens the Part. The demuxer pushes cues from
+        the first keyframe, which the reader's own line can come after."""
+        cold, live = self._cold_carried(), self._live_client()
+        for lines, is_live in ((cold, False), (cold[:3] + [cold[4], cold[3]], False),
+                               (live, True), (live[:6] + [live[7], live[6]], True),
+                               (self._live_fallback(), True)):
+            with self.subTest(lines=lines):
+                ok, why = run.op_audio_enhancement_subtitle(lines, "client", live=is_live)
+                self.assertTrue(ok, why)
+
+    def test_the_carried_track_line_is_the_one_the_app_logs(self):
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rust-modules", "play-feed", "src",
+                           "side_reader.rs")
+        with open(src, encoding="utf-8") as f:
+            self.assertIn(f'log("{run.SUBSIDE_CARRIED}")', f.read())
+        self.assertEqual(self._CARRIED, run.SUBSIDE_CARRIED)
+
+    def test_enhancement_subtitle_client_presenter_rejects_a_carried_track_that_is_not_the_wanted_one(self):
+        cold, live = self._cold_carried(), self._live_client()
+        for name, lines, is_live, needle in (
+                ("cold: another track", [ln.replace("StreamID=21", "StreamID=22") for ln in cold], False, "21"),
+                ("cold: none asked for", [self._CLIENT_REMUX if ln == cold[2] else ln for ln in cold], False, "21"),
+                ("live: another track", [ln.replace("StreamID=24", "StreamID=21") for ln in live], True, "24"),
+                ("cold: no cue", cold[:-1], False, "no cue"),
+                ("live: no cue", live[:-1], True, "no cue"),
+                ("live: a cue of the stream before the pick", live[:2] + [live[-1]] + live[2:-1], True, "no cue"),
+                ("live: neither carried nor read", live[:6] + [live[-1]], True, "subside: open")):
+            with self.subTest(name):
+                ok, why = run.op_audio_enhancement_subtitle(lines, "client", live=is_live)
+                self.assertFalse(ok, why)
+                self.assertIn(needle, why)
 
     def test_enhancement_subtitle_client_presenter_rejects_a_burn_or_a_lost_subtitle(self):
         burned = [ln.replace("directStreamAudio=1&", "").replace("subtitles=none", "subtitles=burn")
@@ -4448,16 +4497,22 @@ class AbrTraceMetrics(unittest.TestCase):
         ok, why = run.op_audio_enhancement_subtitle(failed, "client", live=False)
         self.assertFalse(ok, why)
 
-    def test_enhancement_subtitle_live_pick_must_not_rebuild_the_stream(self):
-        """`embedded_pick_on_a_live_remux_queues_no_retranscode`'s device half: the pick starts
-        the reader and leaves the enhanced remux alone."""
+    def test_enhancement_subtitle_live_pick_rebuilds_the_stream_once(self):
+        """`embedded_pick_on_a_live_remux_rebuilds_it_to_carry_the_track`'s device half."""
         lines = self._live_client()
-        rebuilt = lines[:4] + ["enhancement: applied boost=0 loudness=1", lines[1]] + lines[4:]
-        ok, why = run.op_audio_enhancement_subtitle(rebuilt, "client", live=True)
-        self.assertFalse(ok, why)
+        not_rebuilt = lines[:4] + ["subside: open tracks=6 ordinal=3 kbps=26000", lines[-1]]
+        twice = lines[:6] + lines[4:]
+        burned = [ln.replace("directStreamAudio=1&", "").replace("subtitles=embedded", "subtitles=burn")
+                  for ln in lines]
+        dsp_lost = lines[:4] + ["enhancement: applied boost=0 loudness=0"] + lines[5:]
         no_pick = [ln for ln in lines if not ln.startswith("select streams:")]
-        ok, why = run.op_audio_enhancement_subtitle(no_pick, "client", live=True)
-        self.assertFalse(ok, why)
+        for name, bad, needle in (("not rebuilt", not_rebuilt, "did not rebuild"), ("twice", twice, "2 times"),
+                                  ("burned", burned, "subtitles=burn"), ("dsp lost", dsp_lost, "loudness=1"),
+                                  ("no pick", no_pick, "never committed")):
+            with self.subTest(name):
+                ok, why = run.op_audio_enhancement_subtitle(bad, "client", live=True)
+                self.assertFalse(ok, why)
+                self.assertIn(needle, why)
 
     def test_enhancement_subtitle_burn_presenter_is_the_burn_grader(self):
         applied = "enhancement: applied boost=0 loudness=1"
@@ -8933,6 +8988,7 @@ class DepGates(unittest.TestCase):
         "rust-modules/machine/src",
         "rust-modules/net/src",
         "rust-modules/os/src",
+        "rust-modules/acb/src",
         "rust-modules/gfx/src",
         "rust-modules/ui/src",
         "rust-modules/plex/src",
@@ -8940,8 +8996,10 @@ class DepGates(unittest.TestCase):
         "rust-modules/data/src",
         "rust-modules/session/src",
         "rust-modules/media/src",
-        # `SRC_PLAY_FEED`: the fork ledger holds the simulator's sink (`ffi_host.rs`), which lives here.
+        # `SRC_PLAY_FEED` / `SRC_FEED_STARFISH`: the fork ledger holds `play-feed`'s playurl (`parse_playurl`)
+        # and `feed-starfish`'s host sink double (`ffi_host.rs`).
         "rust-modules/play-feed/src",
+        "rust-modules/feed-starfish/src",
         "rust-modules/appkit/src",
         "rust-modules/screens/src",
         # `SRC_PLATFORM_WEBOS` / `SRC_PLATFORM_DESKTOP` / `SRC_PLATFORM_TIZEN`: the platform crates' sources. `fnlen` reads the webOS
@@ -8957,12 +9015,15 @@ class DepGates(unittest.TestCase):
         "rust-modules/data/Cargo.toml",
         "rust-modules/session/Cargo.toml",
         "rust-modules/media/Cargo.toml",
+        "rust-modules/play-feed/Cargo.toml",
+        "rust-modules/feed-starfish/Cargo.toml",
         "rust-modules/appkit/Cargo.toml",
         "rust-modules/appkit/build.rs",
         "rust-modules/screens/Cargo.toml",
         "rust-modules/screens/build.rs",
         "rust-modules/os/Cargo.toml",
         "rust-modules/os/build.rs",
+        "rust-modules/acb/Cargo.toml",
         "rust-modules/gfx/Cargo.toml",
         "rust-modules/gfx/build.rs",
         "rust-modules/ui/Cargo.toml",
@@ -10104,6 +10165,21 @@ impl PersonOwnerGateFixture {
         self.assertIn(base + "alias.rs:1", out)
 
     @_grades("globals")
+    def test_globals_ledger_sees_the_video_remux_only_reader(self):
+        """`serverinfo::video_remux_only_of` reads process-global server facts: a machine takes it as a snapshot value."""
+        r = self._plant_many({
+            "_check_deps_remux_only_direct.rs": "fn read() { plx_plex::plex::serverinfo::video_remux_only_of(sid); }\n",
+            "_check_deps_remux_only_bare.rs": "use plx_plex::plex::serverinfo::video_remux_only_of;\nfn read() { video_remux_only_of(sid); }\n",
+            "_check_deps_remux_only_alias.rs": "use plx_plex::plex::serverinfo::video_remux_only_of as hidden;\nfn read() { hidden(sid); }\n",
+        }, "screens")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        base = "rust-modules/screens/src/_check_deps_remux_only_"
+        self.assertIn(base + "direct.rs::read::", out)
+        self.assertIn(base + "bare.rs::read::video_remux_only_of", out)
+        self.assertIn(base + "alias.rs:1", out)
+
+    @_grades("globals")
     def test_globals_ledger_sees_the_registry_readers_the_old_closed_list_missed(self):
         """RED: the server registry's roster readers (`server_ids`, `server_roster_gen`, `server_facts_gen`,
         `server_probe_result`), the session cache's two readers (`session::peek_settled`, `session::current_gen`)
@@ -10505,10 +10581,10 @@ impl PersonOwnerGateFixture {
     @_grades("sink")
     def test_sink_gate_catches_the_video_sink_named_outside_the_player(self):
         """Step L15: the Starfish/ACB verbs are the player's alone. RED: a module outside
-        `player/`, the platform crates and `tv/` that reaches `tv::sink::installed()` must fail `sink`."""
+        `player/`, `acb/` and the platform-webos native port that reaches `sink::installed()` must fail `sink`."""
         r = self._plant(
             "_check_deps_selftest_sink_out.rs",
-            "pub fn pause_it() {\n    let _ = plx_os::tv::sink::installed();\n}\n",
+            "pub fn pause_it() {\n    let _ = plx_acb::sink::installed();\n}\n",
         )
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, out)
@@ -10520,7 +10596,7 @@ impl PersonOwnerGateFixture {
         """GREEN: the same call from a file under `player/` leaves `sink` (and the script) green."""
         r = self._plant(
             "player/_check_deps_selftest_sink_in.rs",
-            "pub fn pause_it() {\n    let _ = plx_os::tv::sink::installed();\n}\n",
+            "pub fn pause_it() {\n    let _ = plx_acb::sink::installed();\n}\n",
         )
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
@@ -10528,12 +10604,11 @@ impl PersonOwnerGateFixture {
 
     @_grades("sink")
     def test_sink_gate_reads_the_platform_crates_beyond_the_three_files_that_name_it(self):
-        """W7b: the exemption is `platform-webos`'s `webos/` and `port.rs` and `platform-desktop`'s `lib.rs`
-        (what `os/webos/*`, `port.rs` and `platform_desktop.rs` were before the platform crates), not the two
-        crates. RED: the webOS crate's other files (`system.rs`, `keymanager.rs`, `webos.rs` and `lib.rs`
-        sit beside `port.rs`) and the desktop crate's other files (the simulator binary among them) must
+        """W7b/W11a-3: the exemption is `platform-webos`'s `webos/`, `port.rs`, `media.rs` and `dev/`, not the
+        whole platform crates. RED: the webOS crate's other files (`system.rs`, `keymanager.rs`, `webos.rs` and `lib.rs`
+        sit beside `port.rs`) and the desktop crate's files (both `lib.rs` and the simulator binary) must
         still fail `sink`, and each is named."""
-        call = "pub fn f() {\n    let _ = plx_os::tv::sink::installed();\n}\n"
+        call = "pub fn f() {\n    let _ = plx_acb::sink::installed();\n}\n"
         r = self._plant_all([
             ("_check_deps_selftest_sink_webos_root.rs", call, "platform-webos"),
             ("_check_deps_selftest_sink_desktop_root.rs", call, "platform-desktop"),
@@ -10553,7 +10628,7 @@ impl PersonOwnerGateFixture {
         """GREEN: a file under `platform-webos`'s `webos/` (the native port) may name the sink."""
         r = self._plant(
             "webos/_check_deps_selftest_sink_in.rs",
-            "pub fn pause_it() {\n    let _ = plx_os::tv::sink::installed();\n}\n",
+            "pub fn pause_it() {\n    let _ = plx_acb::sink::installed();\n}\n",
             crate_dir="platform-webos",
         )
         out = r.stdout + r.stderr
@@ -11677,8 +11752,8 @@ class FpsMock(unittest.TestCase):
                                  "home-recent-paging-held-remote-wan", "home-hint", "home-cw-row-walk",
                                  *self.PAGING_SURFACES,
                                  "library-shelves-deep", "library-burst", "library-hold",
-                                 "library-recommended",
-                                 "hero-pong", "grid-pong", "home-idle", "item-menu", "library-scroll",
+                                 "library-recommended", "library-recommended-idle",
+                                 "hero-pong", "grid-pong", "home-idle-art", "home-idle-black", "home-idle", "home-deck-fade-idle", "item-menu", "library-scroll",
                                  "library-idle", "collection-page", "person-page", "search-type",
                                  "show-detail", "home-hold", "collection-hold", "home-tap",
                                  "collection-tap", "watchlist-idle", "catalog-idle",
@@ -12581,6 +12656,8 @@ class FpsMock(unittest.TestCase):
         shows = {"triggers": {"plxnative-library": "1"}, "walk": {"landed": "library"}}
         self.assertEqual(self.mf.library_section_index(movies), 0)
         self.assertEqual(self.mf.library_section_index(shows), 1)
+        videos = {"triggers": {"plxnative-library": "2"}, "walk": {"landed": "library"}}
+        self.assertEqual(self.mf.library_section_index(videos), 2, "Other Videos is the third library")
         self.assertEqual(self.mf.library_section_index({"triggers": {"plxnative-library": "0"}}), 0)
         # not the last matching line (that is the Shows section's 4)
         self.assertEqual(self.mf.landed_library(lines, 0), 12)

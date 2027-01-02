@@ -145,6 +145,22 @@ impl MainThread {
     }
 }
 
+/// Exclusive main-thread-issued ownership ticket for releasing/unloading a native media object
+/// (potentially off the main thread).
+///
+/// Only the main thread can [`issue`](Self::issue) one (`&MainThread`), and `ReleaseTicket` is
+/// `Send` and not `Clone`: one ticket authorizes one release/unload worker. Re-exported as the
+/// single canonical `ReleaseTicket` by `plx_playback_contract::{packet_sink, feed}` and
+/// `plx_acb::sink`.
+#[derive(Debug)]
+pub struct ReleaseTicket(());
+
+impl ReleaseTicket {
+    pub fn issue(_mt: &MainThread) -> Self {
+        Self(())
+    }
+}
+
 /// Stack for the short network workers — one HTTP round trip and a decode. The platform default
 /// (2 MB) is pure reserved address space on a 32-bit target, and several of these run at once.
 /// Deliberately NOT used for the demux/decode/encode threads: libavformat wants a real stack.
@@ -293,6 +309,16 @@ pub fn spawn_small(what: &str, f: impl FnOnce() + Send + 'static) -> bool {
 /// [`spawn_small`].
 pub fn spawn_off_frame(what: &str, f: impl FnOnce(&OffFrame) + Send + 'static) -> bool {
     spawn_small(what, move || f(&OffFrame::mint()))
+}
+
+/// [`spawn_off_frame`] on a stack of `stack` bytes, for off-frame work whose planning path is
+/// deeper than the short network workers' [`SMALL_STACK`]. `false` = not spawned.
+pub fn spawn_off_frame_sized(
+    what: &str,
+    stack: usize,
+    f: impl FnOnce(&OffFrame) + Send + 'static,
+) -> bool {
+    spawn_with(what, Some(stack), move || f(&OffFrame::mint())).is_some()
 }
 
 /// [`spawn`] for a long-lived worker that reads the proof, and whose handle the caller keeps

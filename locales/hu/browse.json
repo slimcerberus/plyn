@@ -91,7 +91,7 @@
   "browse.login.slow": "Ez a szokásosnál tovább tart.",
   "browse.login.title": "Bejelentkezés a Plexbe",
   "browse.login.instructions": "Olvassa be a kódot a telefonja kamerájával, vagy párosítsa a TV-t kézzel az itt látható címmel és kóddal.",
-  "browse.search.placeholder": "Keresés a könyvtárban",
+  "browse.search.placeholder": "Filmek és sorozatok keresése",
   "browse.search.one_more": "még egy karakter",
   "browse.search.recents": "LEGUTÓBBI KERESÉSEK",
   "browse.search.clear": "Legutóbbi keresések törlése",
@@ -101,6 +101,7 @@
   "browse.search.results": "TALÁLATOK",
   "browse.search.your_server": "a saját szerver",
   "browse.search.shared_server": "egy megosztott szerver",
+  "browse.search.catalog": "Plex-katalógus",
   "browse.home.loading": "A könyvtár betöltése…",
   "browse.login.failed": "Sikertelen bejelentkezés",
   "browse.login.finding": "A szerver keresése…",
@@ -309,6 +310,13 @@
     "one": "{count} csatorna",
     "other": "{count} csatorna"
   },
+  "browse.kind.other_videos": "Egyéb videók",
+  "browse.kind.videos": "Videók",
+  "browse.library.videos": {
+    "one": "{count} videó",
+    "other": "{count} videó"
+  },
+  "browse.library.no_videos": "Nincs videó itt: {library}",
   "browse.server_setup.title": "Csatlakozás a Plex médiaszerverhez",
   "browse.server_setup.instructions": "Keress szervert a hálózaton, vagy add meg a helyi címét.",
   "browse.server_setup.address": "Szerver címe",
